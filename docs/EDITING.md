@@ -106,21 +106,37 @@ cells are left out or `null`.
   with one empty row.
 - New cells look as those of the last row of data. Where that row has a
   formula, the new rows carry it on. In a column of dates, a text such as
-  `"2026-01-31"` becomes a date.
+  `"2026-01-31"` becomes a date; in a column of times, one such as `"14:30"`
+  becomes a time.
 - The totals row moves down.
 - What names all the data rows of the table by place follows the table, such
   as `B2:B9` or the totals cell `B10`: formulas, defined names, the printed
-  area, conditional formats, rules for input, links, charts, sparklines and
-  the sources of pivot tables. A reference to some of the rows stays as it
-  is. So does, with a warning, one that takes in cells beside the table as
-  well, such as `A2:H9` for a table in `A1:E9`.
-- Inside the rows of data only references with `$` before the last row
-  follow. `SUM(B$2:B9)` in row 9 is a sum up to its own row and stays one.
+  area, conditional formats, rules for input, links inside cells, lists to
+  choose from, charts, sparklines and the sources of pivot tables.
+- A formula in the rows of data, or beside them, may name cells that go along
+  with its row, as `SUM(B$2:B9)` in row 9 does. Heseb compares it with the
+  formula in the row next to it: what both name alike follows the table, what
+  goes along with the row stays. So `=B2/B10` in every row finds the totals
+  where they have gone, in the new rows as well.
+- In a table with one row of data, a chart that shows the one cell of a
+  column shows the whole column afterwards, and a sum in the totals row adds
+  it up. Other formulas and names that name this one cell stay with it.
+
+These stay as they are, and most of them with a warning:
+
+- references to some of the rows, without a warning;
+- references that take in cells beside the table, such as `A2:H9` for a table
+  in `A1:E9`, whole rows such as `2:9`, and cells of several sheets at once;
+- references without `$` in defined names, in the formula kept for a
+  calculated column, and in rules for cells in several rows: they mean other
+  cells for every cell;
+- links on pictures and shapes, without a warning.
 
 The cells below the table have to be empty, as many rows as it grows.
 Nothing else moves: Heseb does not push the rest of the sheet down. A
 chart or picture that lies there stays, and a warning says that it covers
-the new rows. A filter that hides rows is not applied to the new ones.
+the new rows. A filter that hides rows is not applied to the new ones, and
+rows that are hidden stay hidden; warnings say so.
 
 ### `now`
 
@@ -181,7 +197,7 @@ sheets and names, and formulas that need their own result are errors.
   with a warning.
 - Rows for a table that has no room below it: cells with content, merged
   cells, another table, or cells a formula fills. The same holds if a cell of
-  its totals row has a note.
+  its totals row has a note, or takes the inputs of a data table.
 - Files with a sheet whose rows or cells are out of order, files in which
   one part is two things, and files that are not well-formed. Heseb does not repair files.
 - Files protected with a password to open them.

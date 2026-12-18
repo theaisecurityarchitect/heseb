@@ -737,6 +737,16 @@ impl Format {
         self.sections.first().is_some_and(Section::is_date)
     }
 
+    /// Whether numbers in this format are shown as times without a date.
+    fn is_time(&self) -> bool {
+        self.is_date()
+            && self.sections.first().is_some_and(|s| {
+                !s.toks
+                    .iter()
+                    .any(|t| matches!(t, Tok::Year(_) | Tok::Month(_) | Tok::Day(_)))
+            })
+    }
+
     /// Shows a value.
     pub fn render(&self, v: &Value, loc: &Locale) -> Option<String> {
         match v {
@@ -1313,6 +1323,11 @@ pub fn validate(code: &str) -> Result<(), String> {
 /// Whether a format code shows numbers as dates or times.
 pub fn is_date_format(code: &str) -> bool {
     Format::parse(code).is_ok_and(|f| f.is_date())
+}
+
+/// Whether a format code shows numbers as times without a date.
+pub fn is_time_format(code: &str) -> bool {
+    Format::parse(code).is_ok_and(|f| f.is_time())
 }
 
 #[cfg(test)]

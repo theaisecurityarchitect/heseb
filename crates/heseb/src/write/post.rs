@@ -1,6 +1,6 @@
 //! What the writer does not know, added to the file it wrote.
 
-use crate::addr::{CellRef, Range, quote_sheet};
+use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range, quote_sheet};
 use crate::book::relationships;
 use crate::build::{
     ChartRange, Content, Dash, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanPivot,
@@ -9,6 +9,7 @@ use crate::build::{
 use crate::formula::Value;
 use crate::model::{ChartKind, Labels, LineEnd};
 use crate::package::{Package, PackageLimits};
+use crate::steps::Steps;
 use crate::xml::{escape_attr, escape_text};
 
 /// The width of a column in pixels, from its width in characters.
@@ -351,45 +352,37 @@ fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
 
 /// Where the columns and rows of a sheet start, in pixels.
 struct Grid {
-    /// The columns and rows of a size of their own, each with how much
-    /// farther than usual the next one starts, all before it counted in.
-    cols: Vec<(u32, f64)>,
-    rows: Vec<(u32, f64)>,
+    cols: Steps,
+    rows: Steps,
 }
 
 impl Grid {
     fn new(s: &PlanSheet) -> Self {
-        let mut sum = 0.0;
         let cols = s.columns.iter().map(|(at, col)| {
-            sum += match col.width {
+            let size = match col.width {
                 _ if col.hidden => 0.0,
                 Some(w) => column_pixels(w),
                 None => 64.0,
-            } - 64.0;
-            (*at, sum)
+            };
+            (*at, size)
         });
-        let cols = cols.collect();
-        let mut sum = 0.0;
         let rows = s.rows.iter().map(|(at, row)| {
-            sum += match row.height {
+            let size = match row.height {
                 _ if row.hidden => 0.0,
                 Some(h) => h / 0.75,
                 None => 20.0,
-            } - 20.0;
-            (*at, sum)
+            };
+            (*at, size)
         });
-        let rows = rows.collect();
-        Self { cols, rows }
+        Self {
+            cols: Steps::new(64.0, cols),
+            rows: Steps::new(20.0, rows),
+        }
     }
 
     /// The top left corner of a cell.
     fn corner(&self, c: CellRef) -> (f64, f64) {
-        let at = |own: &[(u32, f64)], n: u32, usual: f64| {
-            let before = own.partition_point(|x| x.0 < n);
-            let more = before.checked_sub(1).map_or(0.0, |i| own[i].1);
-            f64::from(n) * usual + more
-        };
-        (at(&self.cols, c.col, 64.0), at(&self.rows, c.row, 20.0))
+        (self.cols.start(c.col), self.rows.start(c.row))
     }
 }
 
@@ -490,23 +483,18 @@ fn shape(grid: &Grid, p: &PlanShape, anchor: &str) -> Option<String> {
     } else if is_line {
         // The writer has a smallest size; a line may be smaller.
         let a = anchor.find("<xdr:from>")?;
-        let b = anchor.find("<xdr:to>")?;
-        let (from, to) = (&anchor[a..b], &anchor[b..]);
-        let end = |cell: &str, off: &str, size: u32| -> Option<(u64, u64)> {
-            let (c1, o1) = (number_in(from, cell)?, number_in(from, off)?);
-            let (c2, o2) = (number_in(to, cell)?, number_in(to, off)?);
-            let less = u64::from(super::SMALLEST.saturating_sub(size)) * PIXEL;
-            Some(if less == 0 {
-                (c2, o2)
-            } else if c2 != c1 && o2 >= less {
-                (c2, o2 - less)
-            } else {
-                (c1, o1 + u64::from(size) * PIXEL)
-            })
+        let from = &anchor[a..anchor.find("<xdr:to>")?];
+        let end = |cell: &str, off: &str, size: u32, steps: &Steps, count: u32| {
+            let (n, more) = (number_in(from, cell)?, number_in(from, off)?);
+            let start = steps.start(u32::try_from(n).ok()?) + more as f64 / PIXEL as f64;
+            let place = start + f64::from(size);
+            let last = steps.at(place, count);
+            let more = (place - steps.start(last)) * PIXEL as f64;
+            Some((u64::from(last), more.round() as u64))
         };
         let (w, h) = (p.body.width, p.body.height);
-        let (col, x) = end("col", "colOff", w)?;
-        let (row, y) = end("row", "rowOff", h)?;
+        let (col, x) = end("col", "colOff", w, &grid.cols, MAX_COLS)?;
+        let (row, y) = end("row", "rowOff", h, &grid.rows, MAX_ROWS)?;
         put("<xdr:to>", "</xdr:to>", &corner("to", col, x, row, y))?;
         let (w, h) = (u64::from(w) * PIXEL, u64::from(h) * PIXEL);
         put("<a:ext ", "/>", &format!("<a:ext cx=\"{w}\" cy=\"{h}\"/>"))?;

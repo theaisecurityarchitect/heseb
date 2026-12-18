@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use super::DateKind;
 use super::patch::set_attributes;
 use crate::book::Book;
-use crate::numfmt::is_date_format;
+use crate::numfmt::{is_date_format, is_time_format};
 use crate::xml::{Reader, Token, attr, local};
 
 /// The most looks a workbook holds, as Excel counts.
@@ -55,6 +55,22 @@ const fn built_in(kind: DateKind) -> u32 {
 /// Whether a built-in format shows dates or times.
 const fn built_in_is_date(id: u32) -> bool {
     matches!(id, 14..=22 | 27..=36 | 45..=47 | 50..=58)
+}
+
+/// Whether a built-in format shows times without a date.
+const fn built_in_is_time(id: u32) -> bool {
+    matches!(id, 18..=21 | 32..=35 | 45..=47)
+}
+
+/// What a look shows numbers as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shows {
+    /// Numbers, or whatever else.
+    Numbers,
+    /// Dates, with or without a time.
+    Dates,
+    /// Times without a date.
+    Times,
 }
 
 fn read(book: &mut Book<'_>) -> Result<Option<Read>, String> {
@@ -129,22 +145,27 @@ fn read(book: &mut Book<'_>) -> Result<Option<Read>, String> {
 }
 
 impl Read {
-    /// Whether the look with an index shows numbers as dates or times.
-    fn dates(&self, look: u32) -> bool {
+    /// What the look with an index shows numbers as.
+    fn shows(&self, look: u32) -> Shows {
         let Some(span) = self.xfs.get(look as usize) else {
-            return false;
+            return Shows::Numbers;
         };
         // The start tag of the look, and the format it names.
         let mut r = Reader::new(&self.text[span.0..span.1]);
         let Ok(Some((Token::Start { attrs, .. }, _))) = r.next_token() else {
-            return false;
+            return Shows::Numbers;
         };
         let id = attr(attrs, "numFmtId")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(0);
-        match self.codes.get(&id) {
-            Some(code) => is_date_format(code),
-            None => built_in_is_date(id),
+        let (time, date) = match self.codes.get(&id) {
+            Some(code) => (is_time_format(code), is_date_format(code)),
+            None => (built_in_is_time(id), built_in_is_date(id)),
+        };
+        match (time, date) {
+            (true, _) => Shows::Times,
+            (_, true) => Shows::Dates,
+            _ => Shows::Numbers,
         }
     }
 }
@@ -159,19 +180,19 @@ impl StyleBook {
         }
     }
 
-    /// Whether a look shows numbers as dates or times.
-    pub(crate) fn shows_dates(
+    /// What a look shows numbers as.
+    pub(crate) fn shows(
         &mut self,
         book: &mut Book<'_>,
         look: Option<u32>,
-    ) -> Result<bool, String> {
+    ) -> Result<Shows, String> {
         if self.read.is_none() {
             self.read = Some(read(book)?);
         }
         let Some(Some(styles)) = self.read.as_ref() else {
-            return Ok(false);
+            return Ok(Shows::Numbers);
         };
-        Ok(styles.dates(look.unwrap_or(0)))
+        Ok(styles.shows(look.unwrap_or(0)))
     }
 
     /// The look for a cell that gets a date: `None` if the look it has
@@ -196,7 +217,7 @@ impl StyleBook {
             .xfs
             .get(old.unwrap_or(0) as usize)
             .map(|s| &styles.text[s.0..s.1]);
-        if styles.dates(old.unwrap_or(0)) {
+        if styles.shows(old.unwrap_or(0)) != Shows::Numbers {
             return Ok(None);
         }
         let id = built_in(kind).to_string();

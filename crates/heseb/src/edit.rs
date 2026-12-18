@@ -246,6 +246,8 @@ struct Source {
     cell: Option<Key>,
     /// Whether it is calculated as an array formula.
     array: bool,
+    /// What an array formula of a newer Excel says more of itself.
+    more: Option<u32>,
 }
 
 type Key = (usize, u32, u32);
@@ -1093,6 +1095,10 @@ impl Work<'_, '_> {
                             };
                             let idx = match why {
                                 Some(why) => eng.set_opaque(si, cell, why),
+                                // As where it was carried on from.
+                                None if from.more.is_some() => {
+                                    eng.set_array(si, cell, e, table, Range::cell(cell))
+                                }
                                 None if from.array => eng.set_single_array(si, cell, e, table),
                                 None => eng.set_plain(si, cell, e, table),
                             };
@@ -1219,7 +1225,8 @@ impl Work<'_, '_> {
                 was,
             };
         }
-        let to = |k: Key| grow::moved(growths, k);
+        let moves = grow::Moves::new(growths);
+        let to = |k: Key| moves.after(k);
         Earlier {
             distrust: distrust.into_iter().map(to).collect(),
             unsure: unsure.into_iter().map(to).collect(),
@@ -1946,6 +1953,10 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             };
             let result = Work::outcome(&after, *key);
             if let Some(from) = op.from {
+                // Nothing shows whether Excel agrees, if nothing did where
+                // it was carried on from.
+                unchecked +=
+                    usize::from(result.is_some() && from.cell.is_none_or(|k| unsure.contains(&k)));
                 results.insert(*key, (result, from.array));
                 continue;
             }
@@ -2031,13 +2042,14 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             clock: w.now.is_some(),
             budget: w.limits.cells.saturating_mul(8).max(1_000_000),
         };
+        let moves = grow::Moves::new(&growths);
         for item in &items {
             let mark = match (&item.new, &item.stored) {
                 (Some(n), Some(s)) if unchanged(&item.key, n, s) => Mark::Clean,
                 (Some(_), _) => Mark::Dirty,
                 // A data table tries out other inputs; what it gives can
                 // change while everything it names gives the same.
-                (None, Some(_)) if !item.table => Mark::Open,
+                (None, Some(_)) if !item.table && !moves.came(item.key) => Mark::Open,
                 (None, _) => Mark::Dirty,
             };
             reach.marks.insert(item.key, mark);
@@ -2082,6 +2094,12 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
         }
         for key in w.ops.keys() {
             reach.hot[key.0].insert((key.1, key.2), Hot::Changed);
+        }
+        // Totals stand in another row now.
+        for g in &growths {
+            for (row, col) in g.totals_now() {
+                reach.hot[g.sheet].insert((row, col), Hot::Changed);
+            }
         }
         for item in &items {
             let (si, row, col) = item.key;
@@ -2181,6 +2199,7 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
                     text: printer.print(&e),
                     result,
                     array: dynamic,
+                    more: op.from.and_then(|f| f.more),
                 }
             }
         };

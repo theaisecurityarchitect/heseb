@@ -624,22 +624,30 @@ impl Engine {
             seen_columns += 1;
             rows.range(..=(range.r2, u32::MAX))
         });
+        let mut need = None;
         for &(_, f) in waiting {
             seen += 1;
             let fm = &self.formulas[f as usize];
             match (fm.state, fm.fills) {
-                (State::New, _) => return Err(Stop::Need(f)),
+                (State::New, _) => {
+                    need = Some(f);
+                    break;
+                }
                 // It waits for the formula that reads here. If it fills
                 // these cells, the two need each other.
-                (State::Running, Some(r)) if r.overlaps(&range) => return Err(Stop::Need(f)),
+                (State::Running, Some(r)) if r.overlaps(&range) => {
+                    need = Some(f);
+                    break;
+                }
                 (State::Running, None) => {
                     self.early.borrow_mut().note(f, range);
                 }
                 _ => {}
             }
         }
+        // Also if it stops here: it comes back and looks again.
         self.tick((seen + seen_columns) / 8)?;
-        Ok(())
+        need.map_or(Ok(()), |f| Err(Stop::Need(f)))
     }
 
     /// The value of a cell during a calculation.

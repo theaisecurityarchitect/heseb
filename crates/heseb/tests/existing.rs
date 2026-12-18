@@ -72,8 +72,8 @@ fn a_workbook_is_read() {
 mod fixture;
 
 use fixture::{
-    ORDERS, ORDERS_RULES, ORDERS_TABLE, cell, excel_book, excel_parts, text, unzip, with_table,
-    with_table_and, zip_of,
+    ORDERS, ORDERS_RULES, ORDERS_TABLE, REL, cell, excel_book, excel_parts, table_parts, text,
+    unzip, with_table, with_table_and, zip_of,
 };
 use heseb::Error;
 use heseb::edit::{Edited, edit, inspect};
@@ -1248,4 +1248,242 @@ fn index_takes_whole_ranges_only_to_pick_from() {
         r#"{ "A1": 8 }"#,
     );
     assert!(cell(&sheet, "F1").contains("<v>8</v>"), "{sheet}");
+}
+
+/// Adds rows to the table on the second sheet and gives that sheet, all
+/// parts and the warnings.
+fn grown(
+    file: &[u8],
+    tables: &str,
+) -> (String, std::collections::BTreeMap<String, Vec<u8>>, Edited) {
+    let done = change(file, &format!(r#"{{ "heseb": 1, "tables": {tables} }}"#));
+    let parts = unzip(&done.xlsx);
+    (text(&parts, "xl/worksheets/sheet2.xml"), parts, done)
+}
+
+fn warned(done: &Edited, what: &str) -> bool {
+    done.warnings.iter().any(|w| w.message.contains(what))
+}
+
+/// A table of shares in A1:C4, its totals in row 5, and what stands beside.
+const SHARES: &str = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Part</t></is></c><c r="C1" t="inlineStr"><is><t>Share</t></is></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>1</v></c><c r="C2"><f>B2/B5</f><v>0.25</v></c><c r="E2"><f>SUM(B$2:B2)</f><v>1</v></c><c r="F2"><f>B2/SUM(B2:B4)</f><v>0.25</v></c></row><row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>1</v></c><c r="C3"><f>B3/B5</f><v>0.25</v></c><c r="E3"><f>SUM(B$2:B3)</f><v>2</v></c><c r="F3"><f>B3/SUM(B2:B4)</f><v>0.25</v></c></row><row r="4"><c r="A4"><v>3</v></c><c r="B4"><v>2</v></c><c r="C4"><f>B4/B5</f><v>0.5</v></c><c r="E4"><f>SUM(B$2:B4)</f><v>4</v></c><c r="F4"><f>B4/SUM(B2:B4)</f><v>0.5</v></c></row><row r="5"><c r="B5"><f>SUM(B2:B4)</f><v>4</v></c></row>"#;
+
+const SHARES_TABLE: &str = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Shares" displayName="Shares" ref="A1:C5" totalsRowCount="1"><tableColumns count="3"><tableColumn id="1" name="Name"/><tableColumn id="2" name="Part" totalsRowFunction="custom"><totalsRowFormula>SUM(B2:B4)</totalsRowFormula></tableColumn><tableColumn id="3" name="Share"/></tableColumns></table>"#;
+
+#[test]
+fn references_without_dollars_follow_or_go_along() {
+    let file = with_table(SHARES, SHARES_TABLE, "");
+    let (sheet, _, done) = grown(&file, r#"{ "Shares": { "add": [[4, 4], [5, 8]] } }"#);
+    let is =
+        |at: &str, inner: &str| assert_eq!(cell(&sheet, at), format!("<c r=\"{at}\">{inner}</c>"));
+    // Every row names the same totals, which have moved; so do the new rows.
+    is("C2", "<f>B2/B7</f><v>0.0625</v>");
+    is("C4", "<f>B4/B7</f><v>0.125</v>");
+    is("C5", "<f>B5/B7</f><v>0.25</v>");
+    is("C6", "<f>B6/B7</f><v>0.5</v>");
+    is("B7", "<f>SUM(B2:B6)</f><v>16</v>");
+    // Sums up to the own row stay what they are, beside the table as well.
+    is("E4", "<f>SUM(B$2:B4)</f><v>4</v>");
+    is("F2", "<f>B2/SUM(B2:B6)</f><v>0.0625</v>");
+    is("F4", "<f>B4/SUM(B2:B6)</f><v>0.125</v>");
+    // Only the other sheet has formulas worth a word.
+    assert_eq!(done.warnings.len(), 1, "{:?}", done.warnings);
+    assert!(!warned(&done, "reference"), "{:?}", done.warnings);
+}
+
+#[test]
+fn a_table_of_one_row_grows() {
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Part</t></is></c><c r="C1" t="inlineStr"><is><t>Share</t></is></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>4</v></c><c r="C2"><f>B2/B3</f><v>1</v></c><c r="E2"><f>SUM(A2:B2)</f><v>5</v></c></row><row r="3"><c r="B3"><f>SUM(B2)</f><v>4</v></c><c r="C3"><f>SUM(C2:C2)</f><v>1</v></c></row><row r="9"><c r="E9"><f>B2*2</f><v>8</v></c><c r="F9"><f>SUM(B2)</f><v>4</v></c><c r="G9"><f>SUM(B2:B2)</f><v>4</v></c></row>"#;
+    let table = SHARES_TABLE
+        .replace("A1:C5", "A1:C3")
+        .replace("SUM(B2:B4)", "SUM(B2)");
+    let chart = r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:ser><c:tx><c:strRef><c:f>Data!$B$1</c:f></c:strRef></c:tx><c:cat><c:numRef><c:f>Data!$A$2</c:f></c:numRef></c:cat><c:val><c:numRef><c:f>Data!$B$2</c:f></c:numRef></c:val></c:ser><c:ser><c:tx><c:strRef><c:f>Data!$A$2</c:f></c:strRef></c:tx><c:val><c:numRef><c:f>Data!$A$2:$B$2</c:f></c:numRef></c:val></c:ser></c:chart>"#;
+    let mut parts = table_parts(rows, &table, "", &[("xl/odd/one.xml", chart)]);
+    for p in &mut parts {
+        let all = String::from_utf8_lossy(&p.1).into_owned();
+        if p.0 == "xl/workbook.xml" {
+            p.1 = all
+                .replace("Data!$B$3:$B$4", "Data!$B$2")
+                .replace("Data!$B$5", "Data!$B$2:$B$2")
+                .into_bytes();
+        } else if p.0 == "[Content_Types].xml" {
+            p.1 = all
+                .replace("</Types>", r#"<Override PartName="/xl/odd/one.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>"#)
+                .into_bytes();
+        }
+    }
+    let (sheet, parts, done) = grown(&zip_of(&parts), r#"{ "Shares": { "add": [[2, 12]] } }"#);
+    let is =
+        |at: &str, inner: &str| assert_eq!(cell(&sheet, at), format!("<c r=\"{at}\">{inner}</c>"));
+    is("C2", "<f>B2/B4</f><v>0.25</v>");
+    is("C3", "<f>B3/B4</f><v>0.75</v>");
+    is("B4", "<f>SUM(B2:B3)</f><v>16</v>");
+    is("C4", "<f>SUM(C2:C3)</f><v>1</v>");
+    is("E2", "<f>SUM(A2:B2)</f><v>5</v>");
+    is("E9", "<f>B2*2</f><v>8</v>");
+    is("F9", "<f>SUM(B2)</f><v>4</v>");
+    is("G9", "<f>SUM(B2:B3)</f><v>16</v>");
+    // Found by what the file says it is; its data follow, its names do not.
+    let chart = text(&parts, "xl/odd/one.xml");
+    for f in [
+        "<c:cat><c:numRef><c:f>Data!$A$2:$A$3<",
+        "<c:val><c:numRef><c:f>Data!$B$2:$B$3<",
+        "<c:strRef><c:f>Data!$A$2<",
+        "<c:val><c:numRef><c:f>Data!$A$2:$B$2<",
+    ] {
+        assert!(chart.contains(f), "{f}: {chart}");
+    }
+    let book = text(&parts, "xl/workbook.xml");
+    assert!(book.contains("\"Nets\">Data!$B$2<"), "{book}");
+    assert!(book.contains("\"Total\">Data!$B$2:$B$3<"), "{book}");
+    assert!(text(&parts, "xl/tables/table1.xml").contains("<totalsRowFormula>SUM(B2:B3)<"));
+    // The name, and the sum far below.
+    assert!(
+        warned(&done, "2 reference(s) name one cell"),
+        "{:?}",
+        done.warnings
+    );
+}
+
+#[test]
+fn rules_links_and_fields_follow_a_table() {
+    let rules = r##"<conditionalFormatting sqref="B3:B4"><cfRule type="colorScale" priority="1"><colorScale><cfvo type="min"/><cfvo type="formula" val="$B$5"/><color rgb="FF000000"/><color rgb="FFFFFFFF"/></colorScale></cfRule></conditionalFormatting><conditionalFormatting sqref="H1"><cfRule type="expression" priority="2"><formula>B5&gt;SUM(B3:B4)</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="H1:H4"><cfRule type="expression" priority="3"><formula>B5&gt;1</formula></cfRule></conditionalFormatting><hyperlinks><hyperlink ref="H1" location="Data!B5"/><hyperlink ref="H2" location="no such place"/></hyperlinks><extLst><ext><x14:conditionalFormattings xmlns:x14="u" xmlns:xm="v"><x14:conditionalFormatting><x14:cfRule type="expression"><xm:f>B5&gt;1</xm:f></x14:cfRule><xm:sqref>H2</xm:sqref></x14:conditionalFormatting><x14:conditionalFormatting><x14:cfRule type="expression"><xm:f>B5&gt;2</xm:f></x14:cfRule><xm:sqref>H2:H3</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"##;
+    let mut parts = table_parts(
+        ORDERS,
+        ORDERS_TABLE,
+        rules,
+        &[(
+            "xl/ctrlProps/ctrlProp1.xml",
+            r#"<formControlPr xmlns="u" objectType="Drop" fmlaLink="$H$9" fmlaRange="$A$3:$A$4"/>"#,
+        )],
+    );
+    for p in &mut parts {
+        if p.0 == "xl/worksheets/_rels/sheet2.xml.rels" {
+            p.1 = String::from_utf8_lossy(&p.1)
+                .replace("</Relationships>", &format!(r#"<Relationship Id="rId9" Type="{REL}/ctrlProp" Target="../ctrlProps/ctrlProp1.xml"/></Relationships>"#))
+                .into_bytes();
+        }
+    }
+    let (sheet, parts, done) = grown(&zip_of(&parts), r#"{ "Orders": { "add": [["a", 1]] } }"#);
+    for part in [
+        r#"<cfvo type="formula" val="$B$6"/>"#,
+        "<formula>B6&gt;SUM(B3:B5)</formula>",
+        // For several rows it means another cell in each.
+        "<formula>B5&gt;1</formula>",
+        r#"location="Data!B6""#,
+        r#"location="no such place""#,
+        "<xm:f>B6&gt;1</xm:f>",
+        "<xm:f>B5&gt;2</xm:f>",
+    ] {
+        assert!(sheet.contains(part), "{part}: {sheet}");
+    }
+    assert!(
+        warned(&done, "2 reference(s) in rules"),
+        "{:?}",
+        done.warnings
+    );
+    assert!(!warned(&done, "cannot be read"), "{:?}", done.warnings);
+    let field = text(&parts, "xl/ctrlProps/ctrlProp1.xml");
+    assert!(field.contains(r#"fmlaRange="$A$3:$A$5""#), "{field}");
+    assert!(field.contains(r#"fmlaLink="$H$9""#), "{field}");
+}
+
+#[test]
+fn what_hangs_on_a_table_that_grows() {
+    let one = r#"{ "Orders": { "add": [["a", 1]] } }"#;
+    // Ranges that start with the totals, whole rows, several sheets.
+    let rows = ORDERS.replace(
+        r#"<c r="A9" t="inlineStr"><is><t>below</t></is></c>"#,
+        r#"<c r="E9"><f>SUM(B5:B8)</f><v>30</v></c><c r="F9"><f>SUM(3:4)</f></c><c r="G9"><f>SUM(Invoice:Data!B3:B4)</f></c>"#,
+    );
+    let (sheet, _, done) = grown(&with_table(&rows, ORDERS_TABLE, ""), one);
+    assert_eq!(
+        cell(&sheet, "E9"),
+        r#"<c r="E9"><f>SUM(B6:B8)</f><v>31</v></c>"#
+    );
+    assert!(
+        warned(&done, "2 reference(s) name whole rows"),
+        "{:?}",
+        done.warnings
+    );
+    // A data table that puts its input into the totals.
+    let rows = ORDERS.replace(
+        r#"<c r="A9" t="inlineStr"><is><t>below</t></is></c>"#,
+        r#"<c r="F9"><f t="dataTable" ref="F9:F10" dt2D="0" dtr="0" r1="B5"/><v>1</v></c>"#,
+    );
+    let got = problems(
+        &with_table(&rows, ORDERS_TABLE, ""),
+        &format!(r#"{{ "heseb": 1, "tables": {one} }}"#),
+    );
+    assert!(got.contains("puts its inputs into B5"), "{got}");
+    // A row that waited for its first content, and a row that is hidden.
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Day</t></is></c></row><row r="2" hidden="1"/>"#;
+    let table = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Days" displayName="Days" ref="A1:A2" insertRow="1"><tableColumns count="1"><tableColumn id="1" name="Day"/></tableColumns></table>"#;
+    let (_, parts, done) = grown(
+        &with_table(rows, table, ""),
+        r#"{ "Days": { "add": [[1]] } }"#,
+    );
+    let table = text(&parts, "xl/tables/table1.xml");
+    assert!(
+        table.contains(r#"ref="A1:A2""#) && table.contains(r#"insertRow="0""#),
+        "{table}"
+    );
+    assert!(warned(&done, "rows that are hidden"), "{:?}", done.warnings);
+    // A picture with a size but no second corner, four rows high.
+    let drawing = r#"<xdr:wsDr xmlns:xdr="d"><xdr:oneCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="609600" cy="HIGH"/><xdr:sp/></xdr:oneCellAnchor></xdr:wsDr>"#;
+    for (high, over) in [("762000", true), ("571500", false)] {
+        let mut parts = table_parts(
+            ORDERS,
+            ORDERS_TABLE,
+            "",
+            &[("xl/drawings/drawing9.xml", &drawing.replace("HIGH", high))],
+        );
+        for p in &mut parts {
+            if p.0 == "xl/worksheets/_rels/sheet2.xml.rels" {
+                p.1 = String::from_utf8_lossy(&p.1)
+                    .replace("</Relationships>", &format!(r#"<Relationship Id="rId9" Type="{REL}/drawing" Target="../drawings/drawing9.xml"/></Relationships>"#))
+                    .into_bytes();
+            }
+        }
+        let (_, _, done) = grown(&zip_of(&parts), one);
+        assert_eq!(
+            warned(&done, "lie over the new rows"),
+            over,
+            "{:?}",
+            done.warnings
+        );
+    }
+}
+
+#[test]
+fn carried_formulas_keep_what_they_say_of_themselves() {
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>N</t></is></c><c r="B1" t="inlineStr"><is><t>M</t></is></c></row><row r="2"><c r="A2"><v>2</v></c><c r="B2" cm="1"><f t="array" ref="B2">SUM(A2*{1,2})</f><v>6</v></c></row><row r="3"><c r="A3"><v>3</v></c><c r="B3" cm="1"><f t="array" ref="B3">SUM(A3*{1,2})</f></c></row>"#;
+    let table = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:B3"><tableColumns count="2"><tableColumn id="1" name="N"/><tableColumn id="2" name="M"/></tableColumns></table>"#;
+    let (sheet, _, done) = grown(&with_table(rows, table, ""), r#"{ "T": { "add": [[4]] } }"#);
+    assert_eq!(
+        cell(&sheet, "B4"),
+        r#"<c r="B4" cm="1"><f t="array" ref="B4">SUM(A4*{1,2})</f><v>12</v></c>"#
+    );
+    // The last row had no result to compare with.
+    assert_eq!(done.unchecked, 2, "{:?}", done.warnings);
+}
+
+#[test]
+fn times_in_new_rows_of_a_table() {
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Day</t></is></c><c r="B1" t="inlineStr"><is><t>From</t></is></c></row><row r="2"><c r="A2"><v>46000</v></c><c r="B2"><v>0.5</v></c></row>"#;
+    let table = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Days" displayName="Days" ref="A1:B2"><tableColumns count="2"><tableColumn id="1" name="Day"/><tableColumn id="2" name="From"/></tableColumns></table>"#;
+    let first = change(
+        &with_table(rows, table, ""),
+        r#"{ "heseb": 1, "tables": { "Days": { "add": [[{ "date": "2026-01-31" }, { "time": "08:00" }]] } } }"#,
+    );
+    let (sheet, _, done) = grown(
+        &first.xlsx,
+        r#"{ "Days": { "add": [["2026-02-01", "12:00"], ["12:00", "36:00"]] } }"#,
+    );
+    assert!(cell(&sheet, "A4").contains("<v>46054</v>"), "{sheet}");
+    assert!(cell(&sheet, "B4").contains("<v>0.5</v>"), "{sheet}");
+    // A time without a day is no date.
+    assert!(cell(&sheet, "A5").contains(">12:00<"), "{sheet}");
+    assert!(cell(&sheet, "B5").contains("<v>1.5</v>"), "{sheet}");
+    assert!(warned(&done, "not a date"), "{:?}", done.warnings);
 }

@@ -46,6 +46,9 @@ pub enum Content {
         result: Option<Value>,
         /// Whether it is calculated as an array formula.
         array: bool,
+        /// What an array formula says more of itself: the number of an
+        /// entry in a list of the workbook.
+        more: Option<u32>,
     },
 }
 
@@ -162,6 +165,7 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
                     text,
                     result,
                     array,
+                    more,
                 } => {
                     let (kind, value) = match result {
                         Some(v) => value_xml(p, v),
@@ -169,6 +173,9 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
                     };
                     if let Some(k) = kind {
                         out.push_str(&format!(" t=\"{k}\""));
+                    }
+                    if let Some(n) = more.filter(|_| *array) {
+                        out.push_str(&format!(" cm=\"{n}\""));
                     }
                     let how = if *array {
                         format!(" t=\"array\" ref=\"{at}\"")
@@ -469,6 +476,8 @@ pub(super) struct Element<'a> {
     pub name: &'a str,
     /// The name of the element around it, without prefix.
     pub parent: &'a str,
+    /// The name of the element around that one, without prefix.
+    pub around: &'a str,
     /// Its attributes, as written.
     pub attrs: &'a str,
     /// Its text, as written, if it holds nothing else.
@@ -539,6 +548,7 @@ pub(super) fn map_elements(
             depth: open.len(),
             name: local(name),
             parent: open.last().copied().unwrap_or_default(),
+            around: open.iter().rev().nth(1).copied().unwrap_or_default(),
             attrs,
             text,
         });

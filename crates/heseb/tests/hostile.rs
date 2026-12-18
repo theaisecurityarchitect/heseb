@@ -1326,6 +1326,56 @@ fn many_formulas_that_wait_for_each_other() {
 }
 
 #[test]
+fn wide_tables_and_waiting_columns_are_bounded() {
+    let start = std::time::Instant::now();
+    // Thousands of calculated columns, none with a formula in its rows.
+    let (mut heads, mut columns, mut data) = (String::new(), String::new(), String::new());
+    let name = |c: usize| heseb::addr::col_name(c as u32);
+    for c in 0..4000 {
+        heads.push_str(&format!(
+            "<c r=\"{}1\" t=\"inlineStr\"><is><t>c{c}</t></is></c>",
+            name(c)
+        ));
+        columns.push_str(&format!(
+            "<tableColumn id=\"{}\" name=\"c{c}\"><calculatedColumnFormula>1+1</calculatedColumnFormula></tableColumn>",
+            c + 1
+        ));
+    }
+    for r in 2..=20_000 {
+        data.push_str(&format!("<row r=\"{r}\"><c r=\"A{r}\"><v>1</v></c></row>"));
+    }
+    let table = format!(
+        "<table xmlns=\"{}\" id=\"1\" name=\"T\" displayName=\"T\" ref=\"A1:{}20000\"><tableColumns count=\"4000\">{columns}</tableColumns></table>",
+        fixture::MAIN,
+        name(3999)
+    );
+    let file = fixture::with_table(&format!("<row r=\"1\">{heads}</row>{data}"), &table, "");
+    let add = r#"{ "heseb": 1, "tables": { "T": { "add": [[]] } } }"#;
+    let done = edit(&file, add, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(done.rows_added, 1);
+    // Formulas one below the other that fill nobody knows how many cells,
+    // each of which needs the next one.
+    let cells: Vec<String> = (1..20_000)
+        .map(|r| {
+            format!(
+                "\"A{r}\": \"=SEQUENCE(C{r})\", \"C{r}\": \"=SUM(A{}:B{})\"",
+                r + 1,
+                r + 1
+            )
+        })
+        .collect();
+    let limits = Limits {
+        calc_steps: 20_000_000,
+        ..Limits::default()
+    };
+    let _ = heseb::plan(
+        &sheet(&format!("\"cells\": {{ {} }}", cells.join(","))),
+        &limits,
+    );
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
 fn adding_up_pivot_tables_is_bounded() {
     // Many fields on both sides make very many groups of few rows.
     let heads: Vec<String> = (0..24).map(|i| format!("\"f{i}\"")).collect();
