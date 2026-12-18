@@ -1667,6 +1667,11 @@ fn shapes_that_are_turned_down() {
         (r#"{ "shape": "line", "to": "ZZZZ1" }"#, "not a cell"),
         (r#"{ "shape": "rect", "width": 1e9 }"#, "pixels"),
         (r#"{ "dash": "dased" }"#, "dashed"),
+        (
+            r#"{ "shape": "line", "width": 9, "rotate": 5 }"#,
+            "not turned",
+        ),
+        (r#"{ "rotate": 361 }"#, "-360 to 360"),
     ] {
         let json =
             format!(r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "shapes": [{shape}] }}] }}"#);
@@ -1675,6 +1680,67 @@ fn shapes_that_are_turned_down() {
             Err(e) => assert!(e.to_string().contains(message), "{shape}: {e}"),
         }
     }
+}
+
+#[test]
+fn shapes_are_turned() {
+    let p = render(
+        r#"{ "heseb": 1, "sheets": [{ "name": "S", "shapes": [
+            { "shape": "arrow_right", "at": "E10", "width": 128, "height": 40, "rotate": 30 },
+            { "shape": "heart", "at": "E10", "width": 128, "height": 40, "rotate": -90 },
+            { "shape": "star", "at": "A1", "width": 128, "height": 40, "rotate": 90.5 },
+            { "shape": "plus", "at": "H1", "rotate": 360 }
+        ] }] }"#,
+    );
+    let d = &p["xl/drawings/drawing1.xml"];
+    let anchor = |mark: &str| {
+        d.split("<xdr:twoCellAnchor")
+            .find(|a| a.contains(mark))
+            .unwrap_or_else(|| panic!("{mark}: {d}"))
+    };
+    let at = |name: &str, c: u32, x: u32, r: u32, y: u32| {
+        format!(
+            "<xdr:{name}><xdr:col>{c}</xdr:col><xdr:colOff>{x}</xdr:colOff><xdr:row>{r}</xdr:row><xdr:rowOff>{y}</xdr:rowOff></xdr:{name}>"
+        )
+    };
+    // Turned a little, the corners are those it had.
+    let a = anchor("rightArrow");
+    assert!(a.contains("<a:xfrm rot=\"1800000\">"), "{a}");
+    assert!(
+        a.contains(&at("from", 4, 0, 9, 0)) && a.contains(&at("to", 6, 0, 11, 0)),
+        "{a}"
+    );
+    // On its side it is 40 wide and 128 high around the same middle, here
+    // moved by 25 pixels as the second thing in its cell.
+    let h = anchor("\"heart\"");
+    assert!(h.contains("rot=\"16200000\""), "{h}");
+    assert!(h.contains("<a:ext cx=\"1219200\" cy=\"381000\"/>"), "{h}");
+    let (x, y) = (256 + 44, 180 - 44);
+    let moved = {
+        let a = h.find("<a:off x=\"").expect("a place") + 10;
+        let x: u32 = h[a..a + h[a..].find('"').expect("an end")]
+            .parse()
+            .expect("a number");
+        x / 9525 - 256
+    };
+    let place = |name: &str, x: u32, y: u32| at(name, x / 64, x % 64 * 9525, y / 20, y % 20 * 9525);
+    assert!(
+        h.contains(&place("from", x + moved, y + moved)),
+        "{moved} {h}"
+    );
+    assert!(
+        h.contains(&place("to", x + moved + 40, y + moved + 128)),
+        "{h}"
+    );
+    // At the top of the sheet it is moved down.
+    let s = anchor("star5");
+    assert!(s.contains("rot=\"5430000\""), "{s}");
+    assert!(
+        s.contains(&place("from", 44, 0)) && s.contains(&place("to", 84, 128)),
+        "{s}"
+    );
+    assert!(s.contains("<a:off x=\"0\" y=\"419100\"/>"), "{s}");
+    assert!(!anchor("\"plus\"").contains("rot="));
 }
 
 #[test]

@@ -3,8 +3,8 @@
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range, quote_sheet};
 use crate::book::relationships;
 use crate::build::{
-    ChartRange, Content, Dash, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanPivot,
-    PlanSeries, PlanShape, PlanSheet, PlanTable, PlanTheme,
+    ChartRange, Content, DEGREE, Dash, FilterOp, FilterRule, FilterValue, Plan, PlanChart,
+    PlanPivot, PlanSeries, PlanShape, PlanSheet, PlanTable, PlanTheme,
 };
 use crate::formula::Value;
 use crate::model::{ChartKind, Labels, LineEnd};
@@ -422,6 +422,9 @@ fn shape(grid: &Grid, p: &PlanShape, anchor: &str) -> Option<String> {
         },
     )?;
     let mut flips = String::new();
+    if p.turn > 0 {
+        flips.push_str(&format!(" rot=\"{}\"", p.turn));
+    }
     if p.flip_h {
         flips.push_str(" flipH=\"1\"");
     }
@@ -498,6 +501,41 @@ fn shape(grid: &Grid, p: &PlanShape, anchor: &str) -> Option<String> {
         put("<xdr:to>", "</xdr:to>", &corner("to", col, x, row, y))?;
         let (w, h) = (u64::from(w) * PIXEL, u64::from(h) * PIXEL);
         put("<a:ext ", "/>", &format!("<a:ext cx=\"{w}\" cy=\"{h}\"/>"))?;
+    }
+    if p.turn > 0 {
+        // The corners are those of the shape before it is turned. If it lies
+        // rather on its side, they are those it has after a quarter turn,
+        // around the same middle.
+        let a = anchor.find("<xdr:from>")?;
+        let from = &anchor[a..anchor.find("<xdr:to>")?];
+        let start = |cell: &str, off: &str, steps: &Steps| {
+            let n = u32::try_from(number_in(from, cell)?).ok()?;
+            Some(steps.start(n) + number_in(from, off)? as f64 / PIXEL as f64)
+        };
+        let (w, h) = (f64::from(p.body.width), f64::from(p.body.height));
+        let mut x = start("col", "colOff", &grid.cols)?;
+        let mut y = start("row", "rowOff", &grid.rows)?;
+        let eighth = p.turn / (45 * DEGREE);
+        if matches!(eighth, 1 | 2 | 5 | 6) {
+            let (left, top) = (x + (w - h) / 2.0, y + (h - w) / 2.0);
+            // Nothing stands outside the sheet: there it is moved in.
+            (x, y) = (x + (left.max(0.0) - left), y + (top.max(0.0) - top));
+            let (left, top) = (left.max(0.0), top.max(0.0));
+            let at = |name: &str, x: f64, y: f64| {
+                let (col, row) = (grid.cols.at(x, MAX_COLS), grid.rows.at(y, MAX_ROWS));
+                let off = |v: f64| (v * PIXEL as f64).round() as u64;
+                let (dx, dy) = (x - grid.cols.start(col), y - grid.rows.start(row));
+                corner(name, col.into(), off(dx), row.into(), off(dy))
+            };
+            put("<xdr:from>", "</xdr:from>", &at("from", left, top))?;
+            put("<xdr:to>", "</xdr:to>", &at("to", left + h, top + w))?;
+        }
+        let emu = |v: f64| (v * PIXEL as f64).round() as i64;
+        put(
+            "<a:off ",
+            "/>",
+            &format!("<a:off x=\"{}\" y=\"{}\"/>", emu(x), emu(y)),
+        )?;
     }
     if is_line {
         let a = xml.find("<xdr:txBody>")?;

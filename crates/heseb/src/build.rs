@@ -37,7 +37,7 @@ mod extras;
 mod filter;
 mod pivot;
 mod pivot_fill;
-pub use drawings::{Dash, PlanImage, PlanShape, PlanTextBox};
+pub use drawings::{DEGREE, Dash, PlanImage, PlanShape, PlanTextBox};
 pub use extras::{
     Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
     PlanSparkline, PlanValidation, ValidationRule,

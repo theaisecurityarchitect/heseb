@@ -1211,6 +1211,8 @@ object! {
         pub width: Option<f64>,
         /// The height in pixels, by default 96, for a line 0.
         pub height: Option<f64>,
+        /// How far the shape is turned around its middle, clockwise in degrees, from -360 to 360. A line has "to" instead.
+        pub rotate: Option<f64>,
         /// The font family.
         pub font: Option<String>,
         /// The font size in points.

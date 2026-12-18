@@ -378,8 +378,13 @@ A `line` runs from the top left corner of the cell `at` to that of the cell
 `to`, in any direction, and moves with these cells. Instead of `to` it can have
 a `width` and a `height` in pixels; without a height it is level. `start` and
 `end` are `none`, `arrow`, `triangle`, `circle` or `diamond`. The colour of a
-line is `line`; it has no text and no properties of text. Shapes cannot be
-turned yet.
+line is `line`; it has no text and no properties of text.
+
+`rotate` turns a shape with its text around its middle, clockwise in degrees:
+`"rotate": 90` stands it on its right side. `at`, `width` and `height` are
+those before it is turned. A shape that would then stand above or left of
+the sheet is moved in, as far as a quarter turn needs it. A line is not turned;
+it says where it ends.
 
 ## Rules for input
 

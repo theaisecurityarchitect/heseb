@@ -53,6 +53,9 @@ pub struct PlanShape {
     pub flip_h: bool,
     /// Whether a line runs upwards.
     pub flip_v: bool,
+    /// How far it is turned clockwise, in 60,000ths of a degree, less than
+    /// a full turn.
+    pub turn: u32,
     /// How its line is broken.
     pub dash: Dash,
     /// What the start of a line looks like.
@@ -60,6 +63,9 @@ pub struct PlanShape {
     /// What its end looks like.
     pub end: LineEnd,
 }
+
+/// A degree as a drawing counts it.
+pub const DEGREE: u32 = 60_000;
 
 /// The shapes with a word of their own.
 const SHAPES: [(&str, &str); 19] = [
@@ -478,6 +484,29 @@ impl Builder<'_> {
             );
             return None;
         }
+        let turn = match s.rotate {
+            None => 0,
+            Some(_) if is_line => {
+                self.err(
+                    &format!("{path}/rotate"),
+                    "a line is not turned",
+                    Some("say where it ends, with \"to\" or \"width\" and \"height\"".into()),
+                );
+                return None;
+            }
+            Some(d) if (-360.0..=360.0).contains(&d) => (d * f64::from(DEGREE))
+                .round()
+                .rem_euclid(360.0 * f64::from(DEGREE))
+                as u32,
+            Some(_) => {
+                self.err(
+                    &format!("{path}/rotate"),
+                    "a shape is turned by -360 to 360 degrees",
+                    None,
+                );
+                return None;
+            }
+        };
         let dash = match &s.dash {
             None => Dash::Solid,
             Some(d) => match d.trim().to_ascii_lowercase().replace('_', "-").as_str() {
@@ -574,6 +603,7 @@ impl Builder<'_> {
             to,
             flip_h,
             flip_v,
+            turn,
             dash,
             start: s.start,
             end: s.end,
