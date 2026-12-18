@@ -46,7 +46,8 @@ enum Content {
 /// A workbook file opened as a package.
 #[derive(Debug, Clone)]
 pub struct Package<'a> {
-    source: &'a [u8],
+    /// The archive, with its directory read once.
+    zip: ZipArchive<Cursor<&'a [u8]>>,
     limits: PackageLimits,
     /// The parts in the order of the file; new ones at the end. `None`
     /// marks a part that was taken out.
@@ -101,14 +102,16 @@ impl<'a> Package<'a> {
             }
             if file.is_dir() {
                 // Folders carry nothing; they are left out when writing.
-                order.push((name, None));
                 continue;
             }
             if name.is_empty() || name.len() > 1024 || name.contains('\0') {
                 return Err("a part of the file has a name that cannot be used".into());
             }
             // Part names count the same whatever their case.
-            if index.insert(name.to_ascii_lowercase(), i).is_some() {
+            if index
+                .insert(name.to_ascii_lowercase(), order.len())
+                .is_some()
+            {
                 return Err(format!("the file has two parts named {name}"));
             }
             if file.size() > limits.part_bytes {
@@ -121,7 +124,7 @@ impl<'a> Package<'a> {
             order.push((name, Some(Content::Stored(i))));
         }
         Ok(Self {
-            source,
+            zip,
             limits: limits.clone(),
             order,
             index,
@@ -158,9 +161,7 @@ impl<'a> Package<'a> {
         match &self.order[slot].1 {
             Some(Content::New(data)) => Ok(data.clone()),
             Some(Content::Stored(i)) => {
-                let mut zip =
-                    ZipArchive::new(Cursor::new(self.source)).map_err(|e| zip_error(&e))?;
-                let file = zip.by_index(*i).map_err(|e| zip_error(&e))?;
+                let file = self.zip.by_index(*i).map_err(|e| zip_error(&e))?;
                 let left = self.limits.total_bytes.saturating_sub(self.spent);
                 let cap = self.limits.part_bytes.min(left);
                 let mut data = Vec::new();
@@ -221,13 +222,13 @@ impl<'a> Package<'a> {
     pub fn changed(&self) -> bool {
         self.order
             .iter()
-            .any(|(n, c)| !n.ends_with('/') && !matches!(c, Some(Content::Stored(_))))
+            .any(|(_, c)| !matches!(c, Some(Content::Stored(_))))
     }
 
     /// Writes the package as a file. Parts that were not changed are copied
     /// as they were stored. The same package gives the same bytes.
     pub fn finish(&self) -> Result<Vec<u8>, String> {
-        let mut zip = ZipArchive::new(Cursor::new(self.source)).map_err(|e| zip_error(&e))?;
+        let mut zip = self.zip.clone();
         let mut out = ZipWriter::new(Cursor::new(Vec::new()));
         let fresh = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)

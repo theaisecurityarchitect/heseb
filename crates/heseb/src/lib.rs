@@ -6,6 +6,7 @@ pub mod build;
 pub mod color;
 pub mod date;
 pub mod decode;
+pub mod edit;
 pub mod embedded;
 pub mod files;
 pub mod formula;
@@ -40,6 +41,8 @@ pub enum Error {
     Invalid(Vec<Problem>),
     /// The file could not be written.
     Output(String),
+    /// An existing workbook could not be read.
+    Input(String),
 }
 
 impl std::fmt::Display for Error {
@@ -62,7 +65,7 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Self::Output(e) => write!(f, "{e}"),
+            Self::Output(e) | Self::Input(e) => write!(f, "{e}"),
         }
     }
 }
@@ -91,6 +94,7 @@ impl Error {
                 "error": "invalid", "problems": problems_json(problems)
             }),
             Self::Output(e) => serde_json::json!({ "error": "output", "message": e }),
+            Self::Input(e) => serde_json::json!({ "error": "input", "message": e }),
         }
     }
 }

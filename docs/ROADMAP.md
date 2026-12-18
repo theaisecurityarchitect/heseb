@@ -60,6 +60,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Defined names, document properties
 
 ## 7. Templates and existing files
-- [ ] Start from a given XLSX or XLTX and fill it
-- [ ] Change an existing XLSX by JSON instructions and leave everything else in it untouched
+- [ ] Placeholders in a given XLSX or XLTX filled, and its rows repeated, with data
+- [ ] Rows added to the tables of an existing XLSX
+- [x] Change an existing XLSX by JSON instructions and leave everything else in it untouched
 - [x] Workbooks to start from, under `examples`: budget, invoice list, project plan, financial model, dashboard, report

@@ -5,7 +5,7 @@
 //! the tables. For every cell the place in the text of its part is kept,
 //! so that a change touches that cell and nothing else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
 use crate::package::{Package, PackageLimits, rels_of, resolve};
@@ -99,6 +99,8 @@ pub struct BookTable {
     pub totals: bool,
     /// The names of its columns.
     pub columns: Vec<String>,
+    /// The cells of its filter, if the filter hides rows.
+    pub filter: Option<Range>,
     /// The part that holds it.
     pub part: String,
 }
@@ -153,8 +155,11 @@ pub enum FormulaKind {
         /// The cells it fills.
         range: Option<Range>,
     },
-    /// Part of a data table; left alone.
-    DataTable,
+    /// A data table, with the cells it fills; left alone.
+    DataTable {
+        /// The cells it fills.
+        range: Option<Range>,
+    },
 }
 
 /// The formula of a cell.
@@ -206,6 +211,8 @@ pub struct RowIx {
     pub inner: Option<(u32, u32)>,
     /// Its cells, as a span of indexes into [`SheetIndex::cells`].
     pub cells: (u32, u32),
+    /// Whether it is hidden.
+    pub hidden: bool,
 }
 
 /// Where the rows of a sheet stand.
@@ -234,6 +241,8 @@ pub struct SheetIndex {
     pub dimension: Option<(u32, u32)>,
     /// The merged ranges.
     pub merges: Vec<Range>,
+    /// The cells of the filter of the sheet, if the filter hides rows.
+    pub filter: Option<Range>,
     /// Whether rows and cells stand in rising order, as they should.
     pub ordered: bool,
 }
@@ -246,10 +255,34 @@ impl SheetIndex {
 
     /// The cell at a place, if the sheet has one there.
     pub fn cell(&self, row: u32, col: u32) -> Option<&CellIx> {
-        let r = self.rows.iter().find(|r| r.row == row)?;
-        self.cells[r.cells.0 as usize..r.cells.1 as usize]
-            .iter()
-            .find(|c| c.col == col)
+        if !self.ordered {
+            let r = self.rows.iter().find(|r| r.row == row)?;
+            return self.cells[r.cells.0 as usize..r.cells.1 as usize]
+                .iter()
+                .find(|c| c.col == col);
+        }
+        let r = &self.rows[self.rows.binary_search_by_key(&row, |r| r.row).ok()?];
+        let cells = &self.cells[r.cells.0 as usize..r.cells.1 as usize];
+        cells
+            .binary_search_by_key(&col, |c| c.col)
+            .ok()
+            .map(|i| &cells[i])
+    }
+
+    /// The rows of a range that the file has. Only for a sheet in order.
+    pub fn rows_in(&self, r: Range) -> &[RowIx] {
+        let from = self.rows.partition_point(|x| x.row < r.r1);
+        let to = self.rows.partition_point(|x| x.row <= r.r2);
+        self.rows.get(from..to).unwrap_or_default()
+    }
+
+    /// The cells of a row that stand between two columns. Only for a sheet
+    /// in order.
+    pub fn cells_in(&self, row: &RowIx, c1: u32, c2: u32) -> &[CellIx] {
+        let cells = &self.cells[row.cells.0 as usize..row.cells.1 as usize];
+        let from = cells.partition_point(|x| x.col < c1);
+        let to = cells.partition_point(|x| x.col <= c2);
+        cells.get(from..to).unwrap_or_default()
     }
 }
 
@@ -475,7 +508,34 @@ impl<'a> Book<'a> {
         };
         book.read_strings()?;
         book.read_tables()?;
+        book.check_roles()?;
         Ok(book)
+    }
+
+    /// Every part has one role. In a file where one part is two things,
+    /// changing it as the one would break it as the other.
+    fn check_roles(&self) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        let all = [
+            Some(&self.workbook_part),
+            self.strings_part.as_ref(),
+            self.styles_part.as_ref(),
+            self.chain_part.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.sheets.iter().map(|s| &s.part))
+        .chain(self.tables.iter().map(|t| &t.part));
+        for part in all {
+            let part_lower = part.to_ascii_lowercase();
+            if part_lower == "[content_types].xml" || part_lower.ends_with(".rels") {
+                return Err(format!("the file uses the part {part} for something else"));
+            }
+            if !seen.insert(part_lower) {
+                return Err(format!("the file uses the part {part} for two things"));
+            }
+        }
+        Ok(())
     }
 
     /// The index of a sheet by its name, without regard to case.
@@ -541,6 +601,7 @@ impl<'a> Book<'a> {
                 let text = self.pkg.read_text(&target)?;
                 let mut r = Reader::new(&text);
                 let mut table: Option<BookTable> = None;
+                let mut filter = None;
                 while let Some((t, _)) = r.next_token().map_err(|e| bad(&target, e))? {
                     let Token::Start { name, attrs, .. } = t else {
                         continue;
@@ -564,15 +625,23 @@ impl<'a> Book<'a> {
                                 header: rows("headerRowCount", 1) > 0,
                                 totals: rows("totalsRowCount", 0) > 0,
                                 columns: Vec::new(),
+                                filter: None,
                                 part: target.clone(),
                             });
+                        }
+                        "autoFilter" => {
+                            filter = attr(attrs, "ref").and_then(|v| Range::parse(&v));
+                        }
+                        "filterColumn" => {
+                            if let Some(t) = table.as_mut() {
+                                t.filter = filter;
+                            }
                         }
                         "tableColumn" => {
                             if let (Some(t), Some(n)) = (table.as_mut(), attr(attrs, "name")) {
                                 if t.columns.len() < MAX_COLS as usize {
                                     // Line breaks in headers are stored as _x000a_.
-                                    t.columns
-                                        .push(n.replace("_x000a_", "\n").replace("_x000A_", "\n"));
+                                    t.columns.push(unescape_x(&n));
                                 }
                             }
                         }
@@ -635,16 +704,17 @@ fn string_item(r: &mut Reader<'_>) -> Result<(String, usize), crate::xml::XmlErr
         if out.len() > 1 << 20 {
             // A cell holds 32767 characters; anything far beyond is not a
             // text of a workbook.
-            out.truncate(1 << 20);
-            while !out.is_char_boundary(out.len()) {
-                out.pop();
+            let mut end = 1 << 20;
+            while !out.is_char_boundary(end) {
+                end -= 1;
             }
+            out.truncate(end);
         }
     }
 }
 
 /// Excel stores characters XML cannot hold as `_xHHHH_`.
-fn unescape_x(s: &str) -> String {
+pub(crate) fn unescape_x(s: &str) -> String {
     if !s.contains("_x") {
         return s.to_owned();
     }
@@ -681,6 +751,8 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
     let mut data: Option<SheetData> = None;
     let mut dimension = None;
     let mut merges: Vec<Range> = Vec::new();
+    let mut filter_at = None;
+    let mut filter = None;
     let mut prefix = String::new();
     let mut ordered = true;
     let mut next_row = 0u32;
@@ -705,6 +777,10 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                             Some((base + a.start as u32, base + (a.start + a.raw.len()) as u32));
                     }
                 }
+                (1, "autoFilter") => {
+                    filter_at = attr(attrs, "ref").and_then(|v| Range::parse(&v));
+                }
+                (2, "filterColumn") => filter = filter_at,
                 (2, "mergeCell") => {
                     if let Some(m) = attr(attrs, "ref").and_then(|v| Range::parse(&v)) {
                         if merges.len() < 1_000_000 {
@@ -753,6 +829,7 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                                 next_row = row + 1;
                                 let first_cell = cells.len() as u32;
                                 let row_attrs = attrs_at(attrs);
+                                let hidden = flag(attrs, "hidden").unwrap_or(false);
                                 if empty {
                                     rows.push(RowIx {
                                         row,
@@ -760,6 +837,7 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                                         attrs: row_attrs,
                                         inner: None,
                                         cells: (first_cell, first_cell),
+                                        hidden,
                                     });
                                     continue;
                                 }
@@ -778,6 +856,7 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                                                 attrs: row_attrs,
                                                 inner: Some((row_inner, span.start as u32)),
                                                 cells: (first_cell, cells.len() as u32),
+                                                hidden,
                                             });
                                             break;
                                         }
@@ -903,7 +982,7 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                                                                             (None, _) => FormulaKind::Normal,
                                                                         },
                                                                         Some("array") => FormulaKind::Array { range },
-                                                                        Some("dataTable") => FormulaKind::DataTable,
+                                                                        Some("dataTable") => FormulaKind::DataTable { range },
                                                                         _ => FormulaKind::Normal,
                                                                     };
                                                                     cell.formula =
@@ -965,6 +1044,7 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
         cells,
         dimension,
         merges,
+        filter,
         ordered,
     })
 }

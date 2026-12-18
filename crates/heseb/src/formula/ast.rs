@@ -344,7 +344,7 @@ impl BinOp {
 }
 
 /// A formula as a tree.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum Expr {
     /// A number.
     Num(f64),
@@ -372,6 +372,84 @@ pub enum Expr {
     Array(Vec<Vec<Expr>>),
     /// An expression in parentheses.
     Paren(Box<Expr>),
+}
+
+/// A chain such as `A1+A1+…` is a tree as deep as the chain is long. It is
+/// copied along its left side in a loop, so that a long one does not
+/// exhaust the stack.
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        let mut spine: Vec<&Self> = Vec::new();
+        let mut e = self;
+        while let Self::Unary(_, a) | Self::Paren(a) | Self::Binary(_, a, _) = e {
+            spine.push(e);
+            e = a;
+        }
+        let mut out = match e {
+            Self::Num(n) => Self::Num(*n),
+            Self::Str(s) => Self::Str(s.clone()),
+            Self::Bool(b) => Self::Bool(*b),
+            Self::Error(k) => Self::Error(*k),
+            Self::Ref(r) => Self::Ref(r.clone()),
+            Self::Name(n) => Self::Name(n.clone()),
+            Self::Table(t) => Self::Table(t.clone()),
+            Self::Call(n, args) => Self::Call(n.clone(), args.clone()),
+            Self::Array(rows) => Self::Array(rows.clone()),
+            // The others are on the left side, which ended here.
+            _ => Self::Missing,
+        };
+        for e in spine.into_iter().rev() {
+            out = match e {
+                Self::Unary(op, _) => Self::Unary(*op, Box::new(out)),
+                Self::Binary(op, _, b) => Self::Binary(*op, Box::new(out), b.clone()),
+                _ => Self::Paren(Box::new(out)),
+            };
+        }
+        out
+    }
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some(pair) = stack.pop() {
+            let same = match pair {
+                (Self::Num(a), Self::Num(b)) => a == b,
+                (Self::Str(a), Self::Str(b)) | (Self::Name(a), Self::Name(b)) => a == b,
+                (Self::Bool(a), Self::Bool(b)) => a == b,
+                (Self::Error(a), Self::Error(b)) => a == b,
+                (Self::Missing, Self::Missing) => true,
+                (Self::Ref(a), Self::Ref(b)) => a == b,
+                (Self::Table(a), Self::Table(b)) => a == b,
+                (Self::Paren(a), Self::Paren(b)) => {
+                    stack.push((a, b));
+                    true
+                }
+                (Self::Unary(p, a), Self::Unary(q, b)) => {
+                    stack.push((a, b));
+                    p == q
+                }
+                (Self::Binary(p, a, b), Self::Binary(q, c, d)) => {
+                    stack.push((a, c));
+                    stack.push((b, d));
+                    p == q
+                }
+                (Self::Call(n, a), Self::Call(m, b)) => {
+                    stack.extend(a.iter().zip(b));
+                    n == m && a.len() == b.len()
+                }
+                (Self::Array(a), Self::Array(b)) => {
+                    stack.extend(a.iter().flatten().zip(b.iter().flatten()));
+                    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len())
+                }
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Expr {
@@ -503,8 +581,15 @@ impl Printer<'_> {
                     self.expr(a, out, scopes);
                 }
                 UnOp::Percent => {
-                    self.expr(a, out, scopes);
-                    out.push('%');
+                    // 5%%% leans to the left as well.
+                    let mut inner = a;
+                    let mut more = 1;
+                    while let Expr::Unary(UnOp::Percent, a) = &**inner {
+                        inner = a;
+                        more += 1;
+                    }
+                    self.expr(inner, out, scopes);
+                    out.extend(std::iter::repeat_n('%', more));
                 }
                 UnOp::Implicit => {
                     if self.dialect == Dialect::File {

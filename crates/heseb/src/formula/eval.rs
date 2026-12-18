@@ -1,6 +1,7 @@
 //! Calculates one formula.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, TableRef, UnOp};
@@ -86,9 +87,20 @@ impl<'e> Cx<'e> {
                     data,
                 })))
             }
-            Expr::Unary(op, a) => {
-                let v = self.eval(a)?;
-                self.unary(*op, v)
+            Expr::Unary(..) => {
+                // So do chains such as 5%%%.
+                let mut ops = Vec::new();
+                let mut cur = e;
+                while let Expr::Unary(op, a) = cur {
+                    ops.push(*op);
+                    cur = a;
+                }
+                let mut v = self.eval(cur)?;
+                for op in ops.into_iter().rev() {
+                    self.eng.tick(1)?;
+                    v = self.unary(op, v)?;
+                }
+                Ok(v)
             }
             Expr::Binary(..) => {
                 // Chains lean to the left; walk that side in a loop.
@@ -225,8 +237,8 @@ impl<'e> Cx<'e> {
         let (c1, c2) = match &t.columns {
             None => (full.c1, full.c2),
             Some((a, b)) => {
-                let a = info.column(a).ok_or(ErrKind::Ref)?;
-                let b = info.column(b).ok_or(ErrKind::Ref)?;
+                let a = self.eng.table_column(idx, a).ok_or(ErrKind::Ref)?;
+                let b = self.eng.table_column(idx, b).ok_or(ErrKind::Ref)?;
                 (full.c1 + a.min(b), full.c1 + a.max(b))
             }
         };
@@ -817,49 +829,57 @@ impl<'e> Cx<'e> {
     }
 
     /// The areas a formula names outright, for the order of calculation.
-    pub fn static_areas(&self, e: &Expr, out: &mut Vec<AreaRef>, depth: u32) {
-        let mut stack: Vec<&Expr> = vec![e];
-        while let Some(e) = stack.pop() {
-            match e {
-                Expr::Ref(r) => match self.resolve_ref(r) {
-                    Value::Ref(a) => out.push(a),
-                    Value::Refs(areas) => out.extend(areas.iter().copied()),
-                    _ => {}
-                },
-                Expr::Table(t) => {
-                    if let Ok(a) = self.table_area(t) {
-                        out.push(a);
-                    }
-                }
-                Expr::Name(n) => {
-                    if depth < 8 {
-                        if let Some(def) = self.eng.name(n, self.sheet) {
-                            let home = def.scope.unwrap_or(self.sheet);
-                            let cx = Cx::new(self.eng, home, self.cell, self.table);
-                            cx.static_areas(&def.expr, out, depth + 1);
+    pub fn static_areas(&self, e: &Expr, out: &mut Vec<AreaRef>) -> R<()> {
+        // Each name is followed once, however often it occurs: names that
+        // name names could otherwise unfold without end.
+        let mut seen: HashSet<(usize, u32)> = HashSet::new();
+        let mut homes: Vec<(&Expr, u32)> = vec![(e, self.sheet)];
+        while let Some((e, home)) = homes.pop() {
+            let cx = Cx::new(self.eng, home, self.cell, self.table);
+            let mut stack: Vec<&Expr> = vec![e];
+            while let Some(e) = stack.pop() {
+                self.eng.tick(1)?;
+                match e {
+                    Expr::Ref(r) => match cx.resolve_ref(r) {
+                        Value::Ref(a) => out.push(a),
+                        Value::Refs(areas) => out.extend(areas.iter().copied()),
+                        _ => {}
+                    },
+                    Expr::Table(t) => {
+                        if let Ok(a) = cx.table_area(t) {
+                            out.push(a);
                         }
                     }
+                    Expr::Name(n) => {
+                        if let Some(def) = self.eng.name(n, home) {
+                            let home = def.scope.unwrap_or(home);
+                            if seen.insert((Arc::as_ptr(&def.expr) as usize, home)) {
+                                homes.push((&def.expr, home));
+                            }
+                        }
+                    }
+                    Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
+                    Expr::Binary(_, a, b) => {
+                        stack.push(a);
+                        stack.push(b);
+                    }
+                    Expr::Call(name, args) => match name.as_str() {
+                        // These ask where a reference is, not what it holds.
+                        "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "SHEET" | "SHEETS"
+                        | "ISREF" | "FORMULATEXT" | "ISFORMULA" => {}
+                        "OFFSET" => stack.extend(args.iter().skip(1)),
+                        _ => stack.extend(args.iter()),
+                    },
+                    Expr::Array(_)
+                    | Expr::Num(_)
+                    | Expr::Str(_)
+                    | Expr::Bool(_)
+                    | Expr::Error(_)
+                    | Expr::Missing => {}
                 }
-                Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
-                Expr::Binary(_, a, b) => {
-                    stack.push(a);
-                    stack.push(b);
-                }
-                Expr::Call(name, args) => match name.as_str() {
-                    // These ask where a reference is, not what it holds.
-                    "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "SHEET" | "SHEETS"
-                    | "ISREF" | "FORMULATEXT" | "ISFORMULA" => {}
-                    "OFFSET" => stack.extend(args.iter().skip(1)),
-                    _ => stack.extend(args.iter()),
-                },
-                Expr::Array(_)
-                | Expr::Num(_)
-                | Expr::Str(_)
-                | Expr::Bool(_)
-                | Expr::Error(_)
-                | Expr::Missing => {}
             }
         }
+        Ok(())
     }
 }
 

@@ -1,6 +1,8 @@
 //! Checks a formula without calculating it: known functions, the right
 //! number of arguments, and references that exist.
 
+use std::collections::HashSet;
+
 use super::ast::{ErrKind, Expr, SheetRef, TableItem};
 use super::engine::Engine;
 use super::functions;
@@ -32,9 +34,26 @@ pub fn check(
     cell: CellRef,
     table: Option<u32>,
 ) -> Vec<Finding> {
+    look(expr, eng, sheet, cell, table, true)
+}
+
+/// Whether the formula in a cell passes the check. This does not look for
+/// the hints an author needs, which takes long in a large workbook.
+pub fn sound(expr: &Expr, eng: &Engine, sheet: u32, cell: CellRef, table: Option<u32>) -> bool {
+    look(expr, eng, sheet, cell, table, false).is_empty()
+}
+
+fn look(
+    expr: &Expr,
+    eng: &Engine,
+    sheet: u32,
+    cell: CellRef,
+    table: Option<u32>,
+    hints: bool,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     // Names bound by LET and LAMBDA anywhere in the formula.
-    let mut bound: Vec<&str> = Vec::new();
+    let mut bound: HashSet<String> = HashSet::new();
     expr.walk(|e| {
         if let Expr::Call(name, args) = e {
             match name.as_str() {
@@ -42,7 +61,7 @@ pub fn check(
                     for pair in args.chunks(2) {
                         if pair.len() == 2 {
                             if let Expr::Name(n) = &pair[0] {
-                                bound.push(n);
+                                bound.insert(n.to_ascii_lowercase());
                             }
                         }
                     }
@@ -50,7 +69,7 @@ pub fn check(
                 "LAMBDA" => {
                     for p in &args[..args.len().saturating_sub(1)] {
                         if let Expr::Name(n) = p {
-                            bound.push(n);
+                            bound.insert(n.to_ascii_lowercase());
                         }
                     }
                 }
@@ -58,8 +77,12 @@ pub fn check(
             }
         }
     });
-    let is_bound = |n: &str| bound.iter().any(|b| b.eq_ignore_ascii_case(n));
-    let sheet_names: Vec<&str> = eng.sheets.iter().map(|s| s.name.as_str()).collect();
+    let is_bound = |n: &str| !bound.is_empty() && bound.contains(&n.to_ascii_lowercase());
+    let sheet_names: Vec<&str> = if hints {
+        eng.sheets.iter().map(|s| s.name.as_str()).collect()
+    } else {
+        Vec::new()
+    };
     let check_sheet = |name: &str, out: &mut Vec<Finding>| {
         if eng.sheet_by_name(name).is_none() {
             out.push(finding(
@@ -70,6 +93,8 @@ pub fn check(
         }
     };
     expr.walk(|e| match e {
+        // One finding is enough where nobody reads them.
+        _ if !hints && !out.is_empty() => {}
         Expr::Ref(r) => match &r.sheet {
             Some(SheetRef::One(s)) => check_sheet(s, &mut out),
             Some(SheetRef::Span(a, b)) => {
@@ -91,6 +116,10 @@ pub fn check(
                     check_sheet(s, &mut out);
                     return;
                 }
+            }
+            if !hints {
+                out.push(finding(String::new(), None));
+                return;
             }
             let names: Vec<String> = eng.names().map(|d| d.name.clone()).collect();
             let hint = did_you_mean(n, names.iter().map(String::as_str))
@@ -114,6 +143,10 @@ pub fn check(
             } else {
                 match eng.table_by_name(&t.table) {
                     Some(i) => i,
+                    None if !hints => {
+                        out.push(finding(String::new(), None));
+                        return;
+                    }
                     None => {
                         let names: Vec<&str> = eng.tables.iter().map(|x| x.name.as_str()).collect();
                         out.push(finding(
@@ -127,7 +160,11 @@ pub fn check(
             let info = &eng.tables[idx as usize];
             if let Some((a, b)) = &t.columns {
                 for c in [a, b] {
-                    if info.column(c).is_none() {
+                    if eng.table_column(idx, c).is_none() {
+                        if !hints {
+                            out.push(finding(String::new(), None));
+                            return;
+                        }
                         out.push(finding(
                             format!("the table \"{}\" has no column \"{c}\"", info.name),
                             did_you_mean(c, info.columns.iter().map(String::as_str))
@@ -167,6 +204,10 @@ pub fn check(
             }
             let Some(def) = functions::lookup(name) else {
                 if eng.name(name, sheet).is_some() {
+                    return;
+                }
+                if !hints {
+                    out.push(finding(String::new(), None));
                     return;
                 }
                 let names = functions::names();

@@ -1,4 +1,4 @@
-//! Existing workbooks: read, filled and changed.
+//! Existing workbooks: read and changed.
 
 use heseb::Limits;
 use heseb::book::{Book, CellKind, FormulaKind, ReadLimits};
@@ -29,24 +29,726 @@ fn a_workbook_is_read() {
         let xml = sheet.slice(c.span);
         assert!(xml.starts_with("<c r=\""), "{xml}");
         assert!(xml.ends_with("</c>") || xml.ends_with("/>"), "{xml}");
-        assert!(xml.contains(&format!("r=\"{}\"", heseb::addr::CellRef::new(c.row, c.col))), "{xml}");
+        assert!(
+            xml.contains(&format!(
+                "r=\"{}\"",
+                heseb::addr::CellRef::new(c.row, c.col)
+            )),
+            "{xml}"
+        );
         if let Some(f) = &c.formula {
             formulas += 1;
-            assert!(sheet.slice(f.span).starts_with("<f"), "{}", sheet.slice(f.span));
-            assert!(matches!(f.kind, FormulaKind::Normal | FormulaKind::Array { .. }));
+            assert!(
+                sheet.slice(f.span).starts_with("<f"),
+                "{}",
+                sheet.slice(f.span)
+            );
+            assert!(matches!(
+                f.kind,
+                FormulaKind::Normal | FormulaKind::Array { .. }
+            ));
             assert!(!f.text.is_empty());
         }
         if c.kind == CellKind::Shared {
-            let i: usize = sheet.slice(c.value.expect("an index")).parse().expect("a number");
+            let i: usize = sheet
+                .slice(c.value.expect("an index"))
+                .parse()
+                .expect("a number");
             assert!(i < book.strings.len());
         }
     }
     assert!(formulas > 10, "{formulas}");
     // The header of the table reads as the table says.
-    let head = sheet.cell(table.range.r1, table.range.c1).expect("the first header");
+    let head = sheet
+        .cell(table.range.r1, table.range.c1)
+        .expect("the first header");
     let i: usize = sheet.slice(head.value.expect("v")).parse().expect("index");
     assert_eq!(book.strings[i].text, table.columns[0]);
     for r in &sheet.rows {
         assert!(sheet.slice(r.span).starts_with("<row "));
     }
+}
+
+mod fixture;
+
+use fixture::{cell, excel_book, excel_parts, text, unzip, zip_of};
+use heseb::Error;
+use heseb::edit::{Edited, edit, inspect};
+
+fn change(file: &[u8], json: &str) -> Edited {
+    edit(file, json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn problems(file: &[u8], json: &str) -> String {
+    match edit(file, json, &Limits::default()) {
+        Err(Error::Invalid(p)) => p.iter().map(|p| format!("{p}\n")).collect::<String>(),
+        other => panic!("expected problems, got {other:?}"),
+    }
+}
+
+const CHANGES: &str = r#"{
+  "heseb": 1,
+  "cells": { "Invoice": { "B1": { "date": "2026-12-18" }, "B3": 20, "A5": null, "C4": { "formula": "=C3*10" } } },
+  "names": { "TaxRate": 0.07 }
+}"#;
+
+#[test]
+fn a_workbook_is_changed_and_calculated_again() {
+    let file = excel_book();
+    let before = unzip(&file);
+    let done = change(&file, CHANGES);
+    let after = unzip(&done.xlsx);
+    let sheet = text(&after, "xl/worksheets/sheet1.xml");
+    let data = text(&after, "xl/worksheets/sheet2.xml");
+
+    // The new content.
+    assert_eq!(cell(&sheet, "B3"), r#"<c r="B3"><v>20</v></c>"#);
+    assert!(
+        !sheet.contains(r#"<c r="A5""#),
+        "an emptied cell without a look goes"
+    );
+    assert_eq!(cell(&sheet, "C4"), r#"<c r="C4"><f>C3*10</f><v>25</v></c>"#);
+    assert_eq!(cell(&data, "B1"), r#"<c r="B1"><v>0.07</v></c>"#);
+    // A date is a number with a look that shows dates, and keeps the bold
+    // font the cell had.
+    let serial = heseb::date::parse_iso("2026-12-18").expect("a date");
+    assert_eq!(
+        cell(&sheet, "B1"),
+        format!(r#"<c r="B1" s="2"><v>{serial}</v></c>"#)
+    );
+    let styles = text(&after, "xl/styles.xml");
+    assert!(
+        styles.contains(r#"<cellXfs count="3">"#)
+            && styles.contains(r#"<xf fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" numFmtId="14" applyNumberFormat="1"><alignment horizontal="left"/></xf></cellXfs>"#),
+        "{styles}"
+    );
+    // The formulas give what the new numbers make.
+    assert_eq!(
+        cell(&sheet, "D3"),
+        r#"<c r="D3"><f t="shared" ref="D3:D5" si="0">B3*C3</f><v>50</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "D4"),
+        r#"<c r="D4"><f t="shared" si="0"/><v>50</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "D5"),
+        r#"<c r="D5"><f t="shared" si="0"/><v>6</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "D6"),
+        r#"<c r="D6" s="1"><f>SUM(D3:D5)</f><v>106</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "D7"),
+        r#"<c r="D7"><f>D6*TaxRate</f><v>7.420000000000001</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "D8"),
+        r#"<c r="D8"><f>D6+D7</f><v>113.42</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "A10"),
+        r#"<c r="A10" t="str"><f>A3&amp;"!"</f><v>Paper!</v></c>"#
+    );
+
+    // A formula Heseb cannot calculate keeps its result while nothing it
+    // reads has changed, and loses it otherwise. So does a formula that
+    // Heseb does not calculate as the file says.
+    assert_eq!(
+        cell(&sheet, "D9"),
+        r#"<c r="D9"><f>CUBEVALUE("a","b")</f><v>5</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "E9"),
+        r#"<c r="E9"><f>CUBEVALUE("a",Data!B2)</f><v>8</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "E13"),
+        r#"<c r="E13"><f>E9*2</f><v>16</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "D10"),
+        r#"<c r="D10"><f>CUBEVALUE("a",D8)</f></c>"#
+    );
+    assert_eq!(cell(&sheet, "D11"), r#"<c r="D11"><f>D10+1</f></c>"#);
+    assert_eq!(cell(&sheet, "D12"), r#"<c r="D12"><f>B3+1</f></c>"#);
+    assert_eq!(cell(&sheet, "D13"), r#"<c r="D13"><f>D12*2</f></c>"#);
+    assert_eq!(done.changed, 5);
+    assert_eq!(done.left_to_excel, 4);
+    assert_eq!(done.kept, 3);
+    assert!(
+        done.warnings
+            .iter()
+            .any(|w| w.message.contains("Invoice!D10")),
+        "{:?}",
+        done.warnings
+    );
+
+    // Excel calculates everything when it opens the file, and the list
+    // with the old order of calculation is gone, with all that named it.
+    let workbook = text(&after, "xl/workbook.xml");
+    assert!(
+        workbook.contains(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#),
+        "{workbook}"
+    );
+    assert!(!after.contains_key("xl/calcChain.xml"));
+    assert!(!text(&after, "xl/_rels/workbook.xml.rels").contains("calcChain"));
+    assert!(!text(&after, "[Content_Types].xml").contains("calcChain"));
+
+    // Everything else is as it was, byte for byte.
+    for name in [
+        "_rels/.rels",
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        "xl/sharedStrings.xml",
+        "xl/drawings/drawing1.xml",
+        "customData/item1.bin",
+    ] {
+        assert_eq!(before[name], after[name], "{name}");
+    }
+    let start = |s: &str| s[..s.find("<sheetData>").expect("rows")].to_owned();
+    assert_eq!(
+        start(&sheet),
+        start(&text(&before, "xl/worksheets/sheet1.xml"))
+    );
+    assert!(
+        sheet.contains(r#"<row r="1" x14ac:dyDescent="0.25">"#),
+        "the spans go, the rest stays"
+    );
+
+    // The result reads as a workbook again.
+    let mut book = Book::open(&done.xlsx, &ReadLimits::default()).expect("a workbook");
+    for i in 0..book.sheets.len() {
+        assert!(book.sheet(i).expect("a sheet").ordered);
+    }
+}
+
+#[test]
+fn what_a_workbook_holds() {
+    let seen = inspect(&excel_book(), &Limits::default()).expect("a workbook");
+    assert_eq!(seen["kind"], "workbook");
+    assert_eq!(seen["sheets"][0]["name"], "Invoice");
+    assert_eq!(seen["sheets"][0]["used"], "A1:E13");
+    assert_eq!(seen["sheets"][0]["formulas"], 14);
+    assert_eq!(seen["names"][0]["name"], "TaxRate");
+    assert_eq!(seen["names"][0]["refers"], "Data!$B$1");
+}
+
+#[test]
+fn a_formula_that_cells_share_is_given_to_each() {
+    let done = change(
+        &excel_book(),
+        r#"{ "heseb": 1, "cells": { "Invoice": { "D3": 1 } } }"#,
+    );
+    let after = unzip(&done.xlsx);
+    let sheet = text(&after, "xl/worksheets/sheet1.xml");
+    assert_eq!(cell(&sheet, "D3"), r#"<c r="D3"><v>1</v></c>"#);
+    assert_eq!(cell(&sheet, "D4"), r#"<c r="D4"><f>B4*C4</f><v>60</v></c>"#);
+    assert_eq!(cell(&sheet, "D5"), r#"<c r="D5"><f>B5*C5</f><v>6</v></c>"#);
+    assert_eq!(
+        cell(&sheet, "D6"),
+        r#"<c r="D6" s="1"><f>SUM(D3:D5)</f><v>67</v></c>"#
+    );
+}
+
+#[test]
+fn ranges_kinds_and_new_cells() {
+    let done = change(
+        &excel_book(),
+        r##"{ "heseb": 1, "now": "2026-12-18T09:00:00", "cells": {
+            "Invoice": {
+              "F3:F5": { "formula": "=B3*2" },
+              "G20": "=not a formula",
+              "H1": true,
+              "H2": { "error": "#N/A" },
+              "H3": { "time": "14:30" },
+              "H4": { "datetime": "2026-12-18T14:30:00" },
+              "H5": { "duration": "36:15:00" },
+              "H6": { "formula": "=TODAY()" },
+              "H7": { "formula": "=A3&\" & <co>\"" },
+              "H8": "  two\nlines "
+            },
+            "Data": { "A1": "Rate" }
+        } }"##,
+    );
+    let after = unzip(&done.xlsx);
+    let sheet = text(&after, "xl/worksheets/sheet1.xml");
+    assert_eq!(cell(&sheet, "F3"), r#"<c r="F3"><f>B3*2</f><v>20</v></c>"#);
+    assert_eq!(cell(&sheet, "F5"), r#"<c r="F5"><f>B5*2</f><v>10</v></c>"#);
+    assert_eq!(
+        cell(&sheet, "G20"),
+        r#"<c r="G20" t="inlineStr"><is><t xml:space="preserve">=not a formula</t></is></c>"#
+    );
+    assert!(
+        done.warnings
+            .iter()
+            .any(|w| w.message.contains("stays text"))
+    );
+    assert_eq!(cell(&sheet, "H1"), r#"<c r="H1" t="b"><v>1</v></c>"#);
+    assert_eq!(cell(&sheet, "H2"), r#"<c r="H2" t="e"><v>#N/A</v></c>"#);
+    assert!(cell(&sheet, "H3").starts_with(r#"<c r="H3" s="2"><v>0.6041666"#));
+    assert!(cell(&sheet, "H4").starts_with(r#"<c r="H4" s="3"><v>"#));
+    assert_eq!(
+        cell(&sheet, "H5"),
+        r#"<c r="H5" s="4"><v>1.5104166666666667</v></c>"#
+    );
+    let today = heseb::date::parse_iso("2026-12-18").expect("a date");
+    assert_eq!(
+        cell(&sheet, "H6"),
+        format!(r#"<c r="H6"><f>TODAY()</f><v>{today}</v></c>"#)
+    );
+    assert_eq!(
+        cell(&sheet, "H7"),
+        r#"<c r="H7" t="str"><f>A3&amp;" &amp; &lt;co&gt;"</f><v>Paper &amp; &lt;co&gt;</v></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "H8"),
+        "<c r=\"H8\" t=\"inlineStr\"><is><t xml:space=\"preserve\">  two\nlines </t></is></c>"
+    );
+    assert!(
+        sheet.contains(r#"<dimension ref="A1:H20"/>"#),
+        "the sheet grew"
+    );
+    let styles = text(&after, "xl/styles.xml");
+    assert!(styles.contains(r#"<cellXfs count="5">"#), "{styles}");
+    for id in [20, 22, 46] {
+        assert!(
+            styles.contains(&format!(r#" numFmtId="{id}" applyNumberFormat="1"/>"#)),
+            "{id}"
+        );
+    }
+    let data = text(&after, "xl/worksheets/sheet2.xml");
+    assert_eq!(
+        cell(&data, "A1"),
+        r#"<c r="A1" t="inlineStr"><is><t xml:space="preserve">Rate</t></is></c>"#
+    );
+    // Rows stay in rising order.
+    let mut book = Book::open(&done.xlsx, &ReadLimits::default()).expect("a workbook");
+    assert!(book.sheet(0).expect("a sheet").ordered);
+}
+
+#[test]
+fn a_template_becomes_a_workbook() {
+    let file = zip_of(&excel_parts(fixture::CT_TEMPLATE, fixture::SHEET1));
+    let seen = inspect(&file, &Limits::default()).expect("a template");
+    assert_eq!(seen["kind"], "template");
+    let done = change(&file, r#"{ "heseb": 1, "cells": { "Data": { "B2": 8 } } }"#);
+    let types = text(&unzip(&done.xlsx), "[Content_Types].xml");
+    assert!(types.contains(fixture::CT_BOOK) && !types.contains(fixture::CT_TEMPLATE));
+}
+
+#[test]
+fn nothing_to_do_changes_nothing() {
+    let file = excel_book();
+    let done = change(&file, r#"{ "heseb": 1 }"#);
+    assert_eq!(unzip(&file), unzip(&done.xlsx));
+    assert!(
+        done.warnings
+            .iter()
+            .any(|w| w.message.contains("change nothing"))
+    );
+}
+
+#[test]
+fn changes_that_are_turned_down() {
+    let file = excel_book();
+    let no = |json: &str, want: &str| {
+        let got = problems(&file, json);
+        assert!(got.contains(want), "{json}\nexpected: {want}\ngot: {got}");
+    };
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoic": { "A1": 1 } } }"#,
+        "no sheet \"Invoic\"",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoic": { "A1": 1 } } }"#,
+        "Invoice",
+    );
+    no(
+        r#"{ "heseb": 1, "names": { "Tax": 1 } }"#,
+        "no name \"Tax\"",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "B13": 1 } } }"#,
+        "merged",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "A1": { "formula": "=SUM(" } } } }"#,
+        "cannot be read",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "A1": { "formula": "=NOSUCH(1)" } } } }"#,
+        "NOSUCH",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "A1": { "value": 1, "formula": "=1" } } } }"#,
+        "exactly one",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "A1:XFD1048576": 1 } } }"#,
+        "at a time",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "ZZZ0": 1 } } }"#,
+        "not a cell or a range",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "D6": { "formula": "=D8" } } } }"#,
+        "its own result",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "K1": { "formula": "=SEQUENCE(3)" } } } }"#,
+        "fills several cells",
+    );
+    no(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "K1": { "date": "2026-02-30" } } } }"#,
+        "not a date",
+    );
+    no(r#"{ "heseb": 2 }"#, "version");
+    no(r#"{ "heseb": 1, "cell": {} }"#, "cells");
+    assert!(matches!(
+        edit(b"not a workbook", r#"{ "heseb": 1 }"#, &Limits::default()),
+        Err(Error::Input(_))
+    ));
+    assert!(matches!(
+        edit(&file, "{", &Limits::default()),
+        Err(Error::Syntax { .. })
+    ));
+}
+
+#[test]
+fn a_workbook_of_heseb_is_changed() {
+    let file = example("budget");
+    let seen = inspect(&file, &Limits::default()).expect("a workbook");
+    let first = seen["sheets"][0]["name"]
+        .as_str()
+        .expect("a name")
+        .to_owned();
+    let json = serde_json::json!({ "heseb": 1, "cells": { first: { "Z99": 5, "Z100": { "formula": "=Z99*2" } } } });
+    let done = change(&file, &json.to_string());
+    let after = unzip(&done.xlsx);
+    let before = unzip(&file);
+    let mut differ: Vec<&String> = after
+        .keys()
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    differ.sort();
+    // The workbook already tells Excel to calculate on opening.
+    assert_eq!(differ, ["xl/worksheets/sheet1.xml"]);
+    let sheet = text(&after, "xl/worksheets/sheet1.xml");
+    assert_eq!(
+        cell(&sheet, "Z100"),
+        r#"<c r="Z100"><f>Z99*2</f><v>10</v></c>"#
+    );
+    // Heseb calculates its own workbooks as they say: nothing is left to
+    // Excel.
+    assert_eq!(done.left_to_excel, 0, "{:?}", done.warnings);
+}
+
+/// The first sheet with an array formula in F1 that fills F1:F3.
+fn with_array() -> Vec<u8> {
+    let sheet = fixture::SHEET1
+        .replacen(
+            r#"<c r="B1" s="1" t="s"><v>1</v></c>"#,
+            r#"<c r="B1" s="1" t="s"><v>1</v></c><c r="F1"><f t="array" ref="F1:F3">B3:B5*2</f><v>20</v></c>"#,
+            1,
+        )
+        .replacen(
+            r#"<c r="D2" t="s"><v>5</v></c>"#,
+            r#"<c r="D2" t="s"><v>5</v></c><c r="F2"><v>4</v></c>"#,
+            1,
+        )
+        .replacen(
+            r#"<f t="shared" ref="D3:D5" si="0">B3*C3</f><v>25</v></c>"#,
+            r#"<f t="shared" ref="D3:D5" si="0">B3*C3</f><v>25</v></c><c r="F3"><v>10</v></c><c r="G3"><f>SUM(F1:F3)</f><v>34</v></c>"#,
+            1,
+        );
+    zip_of(&excel_parts(fixture::CT_BOOK, &sheet))
+}
+
+#[test]
+fn array_formulas_fill_their_cells_again() {
+    let file = with_array();
+    let done = change(
+        &file,
+        r#"{ "heseb": 1, "cells": { "Invoice": { "B4": 100 } } }"#,
+    );
+    let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml");
+    assert_eq!(
+        cell(&sheet, "F1"),
+        r#"<c r="F1"><f t="array" ref="F1:F3">B3:B5*2</f><v>20</v></c>"#
+    );
+    assert_eq!(cell(&sheet, "F2"), r#"<c r="F2"><v>200</v></c>"#);
+    assert_eq!(cell(&sheet, "F3"), r#"<c r="F3"><v>10</v></c>"#);
+    assert_eq!(
+        cell(&sheet, "G3"),
+        r#"<c r="G3"><f>SUM(F1:F3)</f><v>230</v></c>"#
+    );
+    // The two formulas Heseb cannot calculate that read the changed total.
+    assert_eq!(done.left_to_excel, 2, "{:?}", done.warnings);
+
+    // One cell of the three cannot be changed alone; all three can.
+    let got = problems(
+        &file,
+        r#"{ "heseb": 1, "cells": { "Invoice": { "F2": 1 } } }"#,
+    );
+    assert!(got.contains("array formula in F1"), "{got}");
+    let done = change(
+        &file,
+        r#"{ "heseb": 1, "cells": { "Invoice": { "F1:F3": 1 } } }"#,
+    );
+    let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml");
+    assert_eq!(cell(&sheet, "F1"), r#"<c r="F1"><v>1</v></c>"#);
+    assert_eq!(
+        cell(&sheet, "G3"),
+        r#"<c r="G3"><f>SUM(F1:F3)</f><v>3</v></c>"#
+    );
+}
+
+/// The second sheet with these rows in place of its own.
+fn with_data(rows: &str, more: &str) -> Vec<u8> {
+    let sheet = format!(
+        r#"<worksheet xmlns="{}"><sheetData>{rows}</sheetData>{more}</worksheet>"#,
+        fixture::MAIN
+    );
+    with_part("xl/worksheets/sheet2.xml", &sheet)
+}
+
+fn with_part(name: &str, content: &str) -> Vec<u8> {
+    let mut parts = excel_parts(fixture::CT_BOOK, fixture::SHEET1);
+    let part = parts.iter_mut().find(|p| p.0 == name).expect("a part");
+    part.1 = content.as_bytes().to_vec();
+    zip_of(&parts)
+}
+
+/// What the second sheet says after a change to it.
+fn data_after(file: &[u8], cells: &str) -> (String, Edited) {
+    let done = change(
+        file,
+        &format!(r#"{{ "heseb": 1, "cells": {{ "Data": {cells} }} }}"#),
+    );
+    let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    (sheet, done)
+}
+
+#[test]
+fn readers_of_filled_cells_know_when_they_change() {
+    // An array formula of which only the second cell changes, and a formula
+    // Heseb cannot calculate that reads that cell.
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="array" ref="B1:B3">A1:A3*2</f><v>2</v></c>"#,
+        r#"<c r="C1"><f>CUBEVALUE("a",B2)</f><v>7</v></c><c r="D1"><f>CUBEVALUE("a",B3)</f><v>8</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>4</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>6</v></c></row>"#
+    );
+    let (s, _) = data_after(&with_data(rows, ""), r#"{ "A2": 5 }"#);
+    assert_eq!(cell(&s, "B2"), r#"<c r="B2"><v>10</v></c>"#);
+    assert!(!cell(&s, "C1").contains("<v>"), "{s}");
+    assert!(cell(&s, "D1").contains("<v>8</v>"), "{s}");
+
+    // An array formula Heseb cannot calculate: its cells are unknown, and
+    // so is what reads them.
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="array" ref="B1:B3">CUBESET("a",A1:A3)</f><v>2</v></c>"#,
+        r#"<c r="C1" t="str"><f>IF(B3&gt;100,"big","small")</f><v>small</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>4</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>6</v></c></row>"#
+    );
+    let file = with_data(rows, "");
+    let (s, _) = data_after(&file, r#"{ "A2": 5 }"#);
+    for at in ["B1", "C1"] {
+        assert!(!cell(&s, at).contains("<v>"), "{at}: {s}");
+    }
+    assert!(!s.contains(r#"<c r="B3""#), "{s}");
+    // Nothing they read changed: all keep what they had.
+    let (s, _) = data_after(&file, r#"{ "Z1": 5 }"#);
+    assert!(cell(&s, "B3").contains("<v>6</v>") && cell(&s, "C1").contains("small"));
+
+    // An array formula that fills more cells than are followed.
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="array" ref="B1:B300000">A1*ROW(1:300000)</f><v>1</v></c>"#,
+        r#"<c r="C1"><f>SUM(B2:B3)</f><v>5</v></c></row>"#,
+        r#"<row r="2"><c r="B2"><v>2</v></c></row><row r="3"><c r="B3"><v>3</v></c></row>"#
+    );
+    let (s, _) = data_after(&with_data(rows, ""), r#"{ "A1": 2 }"#);
+    for at in ["B1", "C1"] {
+        assert!(!cell(&s, at).contains("<v>"), "{at}: {s}");
+    }
+    assert!(
+        !s.contains(r#"<c r="B2""#) && !s.contains(r#"<c r="B3""#),
+        "{s}"
+    );
+}
+
+#[test]
+fn an_array_formula_is_trusted_only_as_a_whole() {
+    // The second cell holds what Heseb would not have given.
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="array" ref="B1:B2">A1:A2*2</f><v>2</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>99</v></c></row>"#
+    );
+    let (s, done) = data_after(&with_data(rows, ""), r#"{ "A1": 5 }"#);
+    assert!(!cell(&s, "B1").contains("<v>"), "{s}");
+    assert!(!s.contains(r#"<c r="B2""#), "{s}");
+    assert!(done.left_to_excel >= 1);
+}
+
+#[test]
+fn data_tables_are_left_to_excel() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>5</v></c><c r="B2"><f t="dataTable" ref="B2:B3" dt2D="0" dtr="0" r1="A1"/><v>10</v></c><c r="C2"><f>B3+1</f><v>13</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>6</v></c><c r="B3" s="1"><v>12</v></c></row>"#
+    );
+    let file = with_data(rows, "");
+    let (s, _) = data_after(&file, r#"{ "A3": 7 }"#);
+    assert!(cell(&s, "B2").contains("dataTable") && !cell(&s, "B2").contains("<v>"));
+    assert_eq!(cell(&s, "B3"), r#"<c r="B3" s="1"/>"#);
+    assert!(!cell(&s, "C2").contains("<v>"), "{s}");
+    for at in ["B2", "B3"] {
+        let got = problems(
+            &file,
+            &format!(r#"{{ "heseb": 1, "cells": {{ "Data": {{ "{at}": 1 }} }} }}"#),
+        );
+        assert!(got.contains("data table"), "{got}");
+    }
+}
+
+#[test]
+fn what_a_formula_reads_is_found_behind_names_and_ranges() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>3</v></c>"#,
+        // Not what Heseb calculates, so each stands or falls with its inputs.
+        r#"<c r="C1"><f>Taxed(2)</f><v>77</v></c>"#,
+        r#"<c r="D1"><f>SUM(A1:INDEX(A:A,3))</f><v>77</v></c>"#,
+        r#"<c r="E1"><f>SUMIF(A1:A3,"&gt;0",B1)</f><v>77</v></c>"#,
+        r#"<c r="F1"><f>Beside+0</f><v>77</v></c>"#,
+        r#"<c r="G1"><f>A1+0</f><v>77</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>4</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><v>5</v></c></row>"#
+    );
+    let mut parts = excel_parts(fixture::CT_BOOK, fixture::SHEET1);
+    for p in &mut parts {
+        let t = String::from_utf8_lossy(&p.1).into_owned();
+        if p.0 == "xl/workbook.xml" {
+            p.1 = t
+                .replace(
+                    "</definedNames>",
+                    "<definedName name=\"Taxed\">LAMBDA(x,x*Data!$B$1)</definedName><definedName name=\"Beside\">Data!B1</definedName></definedNames>",
+                )
+                .into_bytes();
+        } else if p.0 == "xl/worksheets/sheet2.xml" {
+            p.1 = format!(
+                r#"<worksheet xmlns="{}"><sheetData>{rows}</sheetData></worksheet>"#,
+                fixture::MAIN
+            )
+            .into_bytes();
+        }
+    }
+    let file = zip_of(&parts);
+    let lost = |cells: &str| -> Vec<&str> {
+        let (s, _) = data_after(&file, cells);
+        ["C1", "D1", "E1", "F1", "G1"]
+            .into_iter()
+            .filter(|at| !cell(&s, at).contains("<v>77</v>"))
+            .collect()
+    };
+    // B1 is read by the function behind the name. What the range, the sum
+    // and the moving name read cannot be told, so they go with any change.
+    assert_eq!(lost(r#"{ "B1": 9 }"#), ["C1", "D1", "E1", "F1"]);
+    assert_eq!(lost(r#"{ "A2": 9 }"#), ["D1", "E1", "F1"]);
+    let got = problems(&file, r#"{ "heseb": 1, "names": { "Beside": 1 } }"#);
+    assert!(got.contains("another cell for every cell"), "{got}");
+}
+
+#[test]
+fn formulas_without_a_stored_result_are_calculated_and_named() {
+    let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f></c><c r="C1"><f>B1+1</f><v>3</v></c></row>"#;
+    let (s, done) = data_after(&with_data(rows, ""), r#"{ "A1": 5 }"#);
+    assert_eq!(cell(&s, "B1"), r#"<c r="B1"><f>A1*2</f><v>10</v></c>"#);
+    assert_eq!(cell(&s, "C1"), r#"<c r="C1"><f>B1+1</f><v>11</v></c>"#);
+    assert_eq!(done.unchecked, 1);
+    assert!(
+        done.warnings
+            .iter()
+            .any(|w| w.message.contains("could not be compared"))
+    );
+}
+
+#[test]
+fn cells_that_do_not_say_where_they_stand() {
+    let rows = r#"<row r="1"><c><v>1</v></c><c><v>2</v></c><c><f>A1+B1</f><v>3</v></c></row>"#;
+    let (s, _) = data_after(&with_data(rows, ""), r#"{ "A1": null }"#);
+    assert_eq!(
+        &s[s.find("<row").expect("a row")..s.find("</row>").expect("an end")],
+        r#"<row r="1"><c r="A1"/><c><v>2</v></c><c><f>A1+B1</f><v>2</v></c>"#
+    );
+}
+
+#[test]
+fn texts_that_look_like_codes_stay_what_they_are() {
+    let file = excel_book();
+    let (s, done) = data_after(&file, r#"{ "C1": "_x0041_", "C2": "a\u0001b" }"#);
+    assert!(cell(&s, "C1").contains(">_x005F_x0041_</t>"), "{s}");
+    assert!(cell(&s, "C2").contains(">a_x0001_b</t>"), "{s}");
+    let mut book = Book::open(&done.xlsx, &ReadLimits::default()).expect("a workbook");
+    let sheet = book.sheet(1).expect("a sheet");
+    let read = |r, c| sheet.cell(r, c).and_then(|c| c.inline.as_deref());
+    assert_eq!(read(0, 2), Some("_x0041_"));
+    assert_eq!(read(1, 2), Some("a\u{1}b"));
+}
+
+#[test]
+fn hidden_rows_count_in_subtotals_as_in_the_file() {
+    // Row 2 is hidden by a filter: SUBTOTAL leaves it out, SUM does not.
+    let rows = concat!(
+        r#"<row r="1"><c r="A1" t="inlineStr"><is><t>n</t></is></c><c r="C1"><f>SUBTOTAL(9,A2:A4)</f><v>101</v></c><c r="D1"><f>SUM(A2:A4)</f><v>111</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>1</v></c></row>"#,
+        r#"<row r="3" hidden="1"><c r="A3"><v>10</v></c></row>"#,
+        r#"<row r="4"><c r="A4"><v>100</v></c></row>"#
+    );
+    let filter = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><filters><filter val="1"/><filter val="100"/></filters></filterColumn></autoFilter>"#;
+    let (s, done) = data_after(&with_data(rows, filter), r#"{ "A2": 2 }"#);
+    assert!(cell(&s, "C1").contains("<v>102</v>"), "{s}");
+    assert!(cell(&s, "D1").contains("<v>112</v>"), "{s}");
+    assert_eq!(done.left_to_excel, 0, "{:?}", done.warnings);
+}
+
+#[test]
+fn headers_of_tables_are_not_renamed() {
+    let file = example("invoices");
+    let book = Book::open(&file, &ReadLimits::default()).expect("a workbook");
+    let t = &book.tables[0];
+    let at = heseb::addr::CellRef::new(t.range.r1, t.range.c1);
+    let json = |v: &str| {
+        serde_json::json!({ "heseb": 1, "cells": { &book.sheets[t.sheet].name: { at.to_string(): v } } })
+            .to_string()
+    };
+    let got = problems(&file, &json("Other"));
+    assert!(got.contains("header of a column"), "{got}");
+    change(&file, &json(&t.columns[0]));
+}
+
+#[test]
+fn formulas_that_ask_for_the_time_keep_their_results() {
+    // The state of an invoice depends on TODAY(), and each stands in a
+    // table whose rows read only themselves.
+    let file = example("invoices");
+    let sheet = |json: &str| {
+        let done = change(&file, json);
+        (text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml"), done)
+    };
+    let (_, done) = sheet(r#"{ "heseb": 1, "cells": { "Rechnungen": { "Z99": 1 } } }"#);
+    assert_eq!(done.left_to_excel, 0, "{:?}", done.warnings);
+    assert!(done.kept > 0);
+    // With a moment given they are calculated, and counted as unchecked.
+    let (s, done) =
+        sheet(r#"{ "heseb": 1, "now": "2030-01-01", "cells": { "Rechnungen": { "Z99": 1 } } }"#);
+    assert!(
+        cell(&s, "I16").contains("überfällig"),
+        "{}",
+        cell(&s, "I16")
+    );
+    assert_eq!(done.left_to_excel, 0, "{:?}", done.warnings);
+    assert!(done.unchecked > 0);
 }

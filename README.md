@@ -35,6 +35,26 @@ heseb render report.json -o report.xlsx --file logo.png   # with a picture
 The format is described in [docs/FORMAT.md](docs/FORMAT.md); there are
 workbooks to start from in [examples](examples).
 
+## Existing workbooks
+
+Heseb also changes workbooks and templates that already exist. The changes
+name cells or defined names; everything else in the file stays as it is, and
+the formulas are calculated again.
+
+```sh
+heseb inspect invoice.xltx                                 # sheets, names, tables
+heseb edit invoice.xltx changes.json -o invoice-0042.xlsx  # change
+heseb schema edit                                          # the JSON Schema of the changes
+```
+
+```json
+{ "heseb": 1,
+  "cells": { "Invoice": { "B1": { "date": "2026-12-18" }, "B3": 20, "C4": { "formula": "=C3*10" } } },
+  "names": { "TaxRate": 0.07 } }
+```
+
+See [docs/EDITING.md](docs/EDITING.md), also for what is left to Excel.
+
 ## As a library
 
 ```rust
@@ -43,7 +63,8 @@ let rendered = heseb::render(&json, &heseb::Limits::default())?;
 std::fs::write("budget.xlsx", &rendered.xlsx)?;
 ```
 
-`heseb::plan` checks and calculates without writing a file. Pictures are
+`heseb::edit::edit` changes an existing workbook, given as bytes, and
+`heseb::edit::inspect` says what it holds. `heseb::plan` checks and calculates without writing a file. Pictures are
 handed over in a `heseb::Files` (`render_with_files`); the library itself
 opens no files.
 

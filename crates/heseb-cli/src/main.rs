@@ -1,4 +1,4 @@
-//! The `heseb` command: `render`, `check` and `schema`.
+//! The `heseb` command: `render`, `check`, `edit`, `inspect` and `schema`.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -9,7 +9,9 @@ heseb - write Excel workbooks from JSON
 Usage:
   heseb render <input.json> -o <output.xlsx> [--file [name=]<file>]... [--json]
   heseb check  <input.json> [--file [name=]<file>]... [--json]
-  heseb schema
+  heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [--json]
+  heseb inspect <workbook.xlsx>
+  heseb schema [edit]
 
 <input.json> may be - to read standard input; -o - writes to standard output.
 check reads the workbook, checks every formula and calculates it, and
@@ -17,6 +19,10 @@ writes nothing.
 --file hands over a picture the workbook may name, under its file name or
 under the name in front of \"=\". Heseb reads no other files and never uses
 the network.
+edit changes an existing workbook or template: the cells the changes name
+get new content, formulas are calculated again, and everything else stays
+as it is. inspect prints what a workbook holds: sheets, names and tables.
+schema edit prints the schema of the changes.
 --json prints problems and warnings as JSON for programs that correct
 their own workbooks.
 
@@ -41,6 +47,10 @@ macro_rules! err {
 }
 
 fn read_input(path: &str) -> Result<String, String> {
+    String::from_utf8(read_bytes(path)?).map_err(|_| format!("{path} is not UTF-8 text"))
+}
+
+fn read_bytes(path: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     if path == "-" {
         std::io::stdin()
@@ -56,12 +66,36 @@ fn read_input(path: &str) -> Result<String, String> {
     if buf.len() as u64 > MAX_FILE_BYTES {
         return Err(format!("{path} is larger than {MAX_FILE_BYTES} bytes"));
     }
-    String::from_utf8(buf).map_err(|_| format!("{path} is not UTF-8 text"))
+    Ok(buf)
+}
+
+fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
+    if output == "-" {
+        std::io::stdout()
+            .write_all(bytes)
+            .map_err(|e| format!("cannot write standard output: {e}"))
+    } else {
+        std::fs::write(output, bytes).map_err(|e| format!("cannot write {output}: {e}"))
+    }
+}
+
+/// Reports an error and gives the exit status for it.
+fn failed(e: &heseb::Error, json: bool) -> ExitCode {
+    if json {
+        err!("{}", e.to_json());
+    } else {
+        err!("{e}");
+    }
+    match e {
+        heseb::Error::Output(_) | heseb::Error::Input(_) => ExitCode::from(2),
+        _ => ExitCode::from(1),
+    }
 }
 
 struct Args {
     command: String,
     input: Option<String>,
+    second: Option<String>,
     output: Option<String>,
     json: bool,
     files: Vec<String>,
@@ -73,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
     let mut out = Args {
         command,
         input: None,
+        second: None,
         output: None,
         json: false,
         files: Vec::new(),
@@ -84,9 +119,11 @@ fn parse_args() -> Result<Args, String> {
             "--file" => out
                 .files
                 .push(args.next().ok_or("--file needs a file name")?),
-            "-" => out.input = Some(a),
+            "-" if out.input.is_none() => out.input = Some(a),
+            "-" if out.second.is_none() => out.second = Some(a),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             _ if out.input.is_none() => out.input = Some(a),
+            _ if out.second.is_none() => out.second = Some(a),
             _ => return Err(format!("unexpected argument {a}")),
         }
     }
@@ -131,9 +168,17 @@ fn print_warnings(warnings: &[heseb::Problem]) {
 fn run() -> Result<ExitCode, String> {
     let args = parse_args()?;
     let limits = heseb::Limits::default();
+    if let (Some(extra), false) = (&args.second, args.command == "edit") {
+        return Err(format!("unexpected argument {extra}"));
+    }
     match args.command.as_str() {
         "schema" => {
-            let text = serde_json::to_string_pretty(&heseb::schema()).map_err(|e| e.to_string())?;
+            let schema = match args.input.as_deref() {
+                None => heseb::schema(),
+                Some("edit") => heseb::edit::schema(),
+                Some(other) => return Err(format!("unknown schema {other}")),
+            };
+            let text = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
             out(&text);
             Ok(ExitCode::SUCCESS)
         }
@@ -158,14 +203,7 @@ fn run() -> Result<ExitCode, String> {
             match result {
                 Ok((plan, bytes)) => {
                     if let (Some(bytes), Some(output)) = (bytes, output) {
-                        if output == "-" {
-                            std::io::stdout()
-                                .write_all(&bytes)
-                                .map_err(|e| format!("cannot write standard output: {e}"))?;
-                        } else {
-                            std::fs::write(&output, &bytes)
-                                .map_err(|e| format!("cannot write {output}: {e}"))?;
-                        }
+                        write_output(&output, &bytes)?;
                     }
                     if args.json {
                         let report = serde_json::json!({
@@ -179,17 +217,49 @@ fn run() -> Result<ExitCode, String> {
                     }
                     Ok(ExitCode::SUCCESS)
                 }
-                Err(e) => {
+                Err(e) => Ok(failed(&e, args.json)),
+            }
+        }
+        "edit" => {
+            let workbook = args.input.ok_or("no workbook given")?;
+            let changes = args.second.ok_or("no changes given")?;
+            let output = args.output.ok_or("edit needs -o <output.xlsx>")?;
+            if workbook == "-" && changes == "-" {
+                return Err("only one of the two inputs can be standard input".into());
+            }
+            let xlsx = read_bytes(&workbook)?;
+            let json = read_input(&changes)?;
+            match heseb::edit::edit(&xlsx, &json, &limits) {
+                Ok(done) => {
+                    write_output(&output, &done.xlsx)?;
                     if args.json {
-                        err!("{}", e.to_json());
+                        let report = serde_json::json!({
+                            "ok": true,
+                            "changed": done.changed,
+                            "recalculated": done.recalculated,
+                            "unchecked": done.unchecked,
+                            "kept": done.kept,
+                            "left_to_excel": done.left_to_excel,
+                            "warnings": heseb::warnings_json(&done.warnings),
+                        });
+                        err!("{report}");
                     } else {
-                        err!("{e}");
+                        print_warnings(&done.warnings);
                     }
-                    Ok(match e {
-                        heseb::Error::Output(_) => ExitCode::from(2),
-                        _ => ExitCode::from(1),
-                    })
+                    Ok(ExitCode::SUCCESS)
                 }
+                Err(e) => Ok(failed(&e, args.json)),
+            }
+        }
+        "inspect" => {
+            let workbook = args.input.ok_or("no workbook given")?;
+            let xlsx = read_bytes(&workbook)?;
+            match heseb::edit::inspect(&xlsx, &limits) {
+                Ok(seen) => {
+                    out(&serde_json::to_string_pretty(&seen).map_err(|e| e.to_string())?);
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => Ok(failed(&e, args.json)),
             }
         }
         "help" | "--help" | "-h" => {

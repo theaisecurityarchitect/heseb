@@ -792,3 +792,417 @@ fn pivot_tables_are_bounded() {
         assert!(text.contains("&lt;"), "{text}");
     }
 }
+
+mod fixture;
+
+use fixture::{CT_BOOK, SHEET1, excel_parts, unzip, zip_of};
+use heseb::book::{Book, ReadLimits};
+use heseb::edit::{edit, inspect};
+
+const CHANGES: &str = r#"{
+  "heseb": 1,
+  "cells": { "Invoice": { "B1": { "date": "2026-12-18" }, "B3": 20, "C4": { "formula": "=C3*10" }, "D3": 7, "J9:K12": "x" } },
+  "names": { "TaxRate": 0.07 }
+}"#;
+
+/// A workbook whose first sheet is `sheet`.
+fn with_sheet(sheet: &str) -> Vec<u8> {
+    zip_of(&excel_parts(CT_BOOK, sheet))
+}
+
+fn refused(file: &[u8], want: &str) {
+    match edit(file, CHANGES, &Limits::default()) {
+        Err(heseb::Error::Input(e)) => assert!(e.contains(want), "expected {want}, got {e}"),
+        Err(heseb::Error::Invalid(p)) => {
+            let all: String = p.iter().map(|p| format!("{p}\n")).collect();
+            assert!(all.contains(want), "expected {want}, got {all}");
+        }
+        other => panic!("expected a refusal with {want}, got {other:?}"),
+    }
+}
+
+#[test]
+fn existing_workbooks_that_are_broken() {
+    refused(b"", "");
+    refused(b"PK\x03\x04 and then nothing", "");
+    refused(&zip_of(&[("a.txt".into(), b"hello".to_vec())]), "");
+    // A document type is where XML attacks begin.
+    refused(
+        &with_sheet(&SHEET1.replacen(
+            "<worksheet",
+            "<!DOCTYPE x [<!ENTITY a \"aaaa\">]><worksheet",
+            1,
+        )),
+        "",
+    );
+    // Rows out of order cannot be changed in place.
+    let a = SHEET1.find("<row r=\"12\"").expect("a row");
+    let b = SHEET1.find("<row r=\"13\"").expect("a row");
+    let end = SHEET1.find("</sheetData>").expect("the end");
+    let swapped = format!(
+        "{}{}{}{}",
+        &SHEET1[..a],
+        &SHEET1[b..end],
+        &SHEET1[a..b],
+        &SHEET1[end..]
+    );
+    refused(&with_sheet(&swapped), "rising order");
+    refused(
+        &with_sheet(&SHEET1.replacen("<row r=\"2\"", "<row r=\"99999999\"", 1)),
+        "",
+    );
+    refused(
+        &with_sheet(&SHEET1.replacen("<c r=\"B2\"", "<c r=\"ZZZZZ2\"", 1)),
+        "",
+    );
+    refused(&with_sheet(&SHEET1.replace("</sheetData>", "")), "");
+    refused(&with_sheet(&SHEET1[..SHEET1.len() / 2]), "");
+    // Bytes that are not text.
+    let mut parts = excel_parts(CT_BOOK, SHEET1);
+    parts[4].1 = vec![0xff, 0xfe, 0x00, 0x3c];
+    refused(&zip_of(&parts), "");
+}
+
+#[test]
+fn existing_workbooks_with_traps() {
+    let limits = Limits::default();
+    // An array formula said to fill the whole sheet is not followed cell
+    // by cell, and its cells cannot be changed.
+    let wide = SHEET1.replacen(
+        "<c r=\"D6\" s=\"1\"><f>SUM(D3:D5)</f>",
+        "<c r=\"D6\" s=\"1\"><f t=\"array\" ref=\"A1:XFD1048576\">SUM(D3:D5)</f>",
+        1,
+    );
+    let start = std::time::Instant::now();
+    refused(&with_sheet(&wide), "too many for Heseb to change");
+    let ok = edit(
+        &with_sheet(&wide.replacen("A1:XFD1048576", "D6:XFD1048576", 1)),
+        r#"{ "heseb": 1, "cells": { "Invoice": { "B3": 20 } } }"#,
+        &limits,
+    )
+    .expect("a change outside the array formula");
+    assert!(ok.left_to_excel >= 1);
+    // A formula that many cells share, pointing far away.
+    let far = SHEET1.replacen("ref=\"D3:D5\"", "ref=\"D3:XFD1048576\"", 1);
+    edit(&with_sheet(&far), CHANGES, &limits).expect("a shared formula with a large range");
+    // Formulas that need each other are the file's own trouble: they are
+    // left to Excel, and the change goes through.
+    let circle = SHEET1.replacen("<f>D6+D7</f>", "<f>D8+D13</f>", 1);
+    let done = edit(&with_sheet(&circle), CHANGES, &limits).expect("a file with a circle");
+    assert!(done.left_to_excel >= 1);
+    // A shared text that does not exist.
+    let lost = SHEET1.replacen(
+        "<v>6</v></c><c r=\"B3\">",
+        "<v>4000000000</v></c><c r=\"B3\">",
+        1,
+    );
+    edit(&with_sheet(&lost), CHANGES, &limits).expect("a text that is missing");
+    // Many merged cells and many changes: the work is bounded.
+    let mut merges = String::from("<mergeCells count=\"20000\">");
+    for i in 0..20_000 {
+        merges.push_str(&format!("<mergeCell ref=\"A{0}:B{0}\"/>", 100 + i));
+    }
+    merges.push_str("</mergeCells>");
+    let many = SHEET1.replacen(
+        "<mergeCells count=\"1\"><mergeCell ref=\"A12:B13\"/></mergeCells>",
+        &merges,
+        1,
+    );
+    let mut cells = String::new();
+    for i in 0..200 {
+        cells.push_str(&format!("\"AA{}:DZ1000\": 1,", i + 1));
+    }
+    let json = format!(r#"{{ "heseb": 1, "cells": {{ "Invoice": {{ {cells} "A1": 1 }} }} }}"#);
+    match edit(&with_sheet(&many), &json, &limits) {
+        Err(heseb::Error::Invalid(p)) => assert!(p[0].message.contains("too many cells"), "{p:?}"),
+        other => panic!("{:?}", other.map(|d| d.changed)),
+    }
+    // Bounds of the reader hold for the editor.
+    let small = Limits {
+        cells: 10,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        edit(&with_sheet(SHEET1), CHANGES, &small),
+        Err(heseb::Error::Input(_))
+    ));
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+}
+
+/// A small generator of numbers that gives the same numbers every time.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n.max(1) as u64) as usize
+    }
+}
+
+#[test]
+fn damaged_workbooks_never_crash() {
+    const SNIPPETS: &[&str] = &[
+        "<",
+        ">",
+        "\"",
+        "/",
+        "&",
+        "&amp;",
+        "=",
+        " ",
+        "0",
+        "9",
+        "-1",
+        "1048577",
+        "XFD1048576",
+        "A1:XFD1048576",
+        "t=\"s\"",
+        "t=\"e\"",
+        "t=\"inlineStr\"",
+        "t=\"shared\"",
+        "t=\"array\"",
+        "ref=\"A1:ZZ99\"",
+        "si=\"0\"",
+        "<f>",
+        "</f>",
+        "<v>",
+        "</v>",
+        "<c r=\"A1\">",
+        "</c>",
+        "<row r=\"1\">",
+        "</row>",
+        "{{",
+        "}}",
+        "<c>",
+        "t=\"dataTable\"",
+        "hidden=\"1\"",
+        "<is><t>",
+        "#REF!",
+        "1e308",
+        "<mergeCell ref=\"A1:C3\"/>",
+        "\u{0}",
+        "é",
+        "<!--",
+        "]]>",
+        "<![CDATA[",
+        "<?x ?>",
+    ];
+    let base = excel_parts(CT_BOOK, SHEET1);
+    let limits = Limits {
+        calc_steps: 2_000_000,
+        ..Limits::default()
+    };
+    let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
+    let (mut opened, mut changed) = (0, 0);
+    for round in 0..1500 {
+        let mut parts = base.clone();
+        // One to three wounds, mostly in the parts with the most structure.
+        for _ in 0..=dice.roll(3) {
+            let which = match dice.roll(10) {
+                0..=4 => 4,
+                5 => 2,
+                6 => 8,
+                7 => 7,
+                _ => dice.roll(parts.len()),
+            };
+            let data = &mut parts[which].1;
+            if data.is_empty() {
+                continue;
+            }
+            let at = dice.roll(data.len());
+            match dice.roll(5) {
+                0 => {
+                    let end = (at + dice.roll(40)).min(data.len());
+                    data.drain(at..end);
+                }
+                1 => {
+                    let end = (at + dice.roll(80)).min(data.len());
+                    let piece = data[at..end].to_vec();
+                    let to = dice.roll(data.len());
+                    data.splice(to..to, piece);
+                }
+                2 => data[at] = (dice.roll(256)) as u8,
+                _ => {
+                    let piece = SNIPPETS[dice.roll(SNIPPETS.len())].as_bytes().to_vec();
+                    let end = if dice.roll(2) == 0 {
+                        at
+                    } else {
+                        (at + dice.roll(12)).min(data.len())
+                    };
+                    data.splice(at..end, piece);
+                }
+            }
+        }
+        let file = zip_of(&parts);
+        if inspect(&file, &limits).is_ok() {
+            opened += 1;
+        }
+        if let Ok(done) = edit(&file, CHANGES, &limits) {
+            changed += 1;
+            // What was written reads as a workbook, sheet by sheet.
+            let mut book = Book::open(&done.xlsx, &ReadLimits::default())
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            for i in 0..book.sheets.len() {
+                if book.sheets[i].cells {
+                    let sheet = book
+                        .sheet(i)
+                        .unwrap_or_else(|e| panic!("round {round}: {e}"));
+                    assert!(sheet.ordered, "round {round}");
+                }
+            }
+            assert!(unzip(&done.xlsx).contains_key("[Content_Types].xml"));
+        }
+    }
+    // The test is worth something only if both ways are taken.
+    assert!(
+        opened > 100 && changed > 50,
+        "{opened} opened, {changed} changed"
+    );
+    assert!(opened < 1500, "every damaged file opened");
+}
+
+/// The workbook with the second sheet, or another part, replaced.
+fn with_part(name: &str, content: &str) -> Vec<u8> {
+    let mut parts = excel_parts(CT_BOOK, SHEET1);
+    let part = parts.iter_mut().find(|p| p.0 == name).expect("a part");
+    part.1 = content.as_bytes().to_vec();
+    zip_of(&parts)
+}
+
+fn data_sheet(rows: &str) -> Vec<u8> {
+    with_part(
+        "xl/worksheets/sheet2.xml",
+        &format!(
+            "<worksheet xmlns=\"{}\"><sheetData>{rows}</sheetData></worksheet>",
+            fixture::MAIN
+        ),
+    )
+}
+
+#[test]
+fn existing_workbooks_with_traps_found_in_review() {
+    let limits = Limits::default();
+    let start = std::time::Instant::now();
+    // A text that is cut in the middle of a character.
+    let long = format!("<sst><si><t>{}é</t></si></sst>", "a".repeat((1 << 20) - 1));
+    inspect(&with_part("xl/sharedStrings.xml", &long), &limits).expect("a long text");
+    // Two formulas that claim the same group, one of them unreadable.
+    let rows = "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"0\" ref=\"A1:A2\">B1+1</f></c></row>\
+        <row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"0\" ref=\"A2:A3\">((</f></c></row>\
+        <row r=\"3\"><c r=\"A3\"><f t=\"shared\" si=\"0\"/></c></row>";
+    match edit(
+        &data_sheet(rows),
+        r#"{ "heseb": 1, "cells": { "Data": { "A1": 1 } } }"#,
+        &limits,
+    ) {
+        Err(heseb::Error::Invalid(p)) => assert!(p[0].message.contains("share"), "{p:?}"),
+        other => panic!("{:?}", other.map(|d| d.changed)),
+    }
+    // One part that is two things.
+    let mut parts = excel_parts(CT_BOOK, SHEET1);
+    for p in &mut parts {
+        if p.0 == "xl/_rels/workbook.xml.rels" {
+            let t = String::from_utf8_lossy(&p.1).into_owned();
+            p.1 = t
+                .replace("worksheets/sheet2.xml", "worksheets/sheet1.xml")
+                .into_bytes();
+        }
+    }
+    refused(&zip_of(&parts), "for two things");
+    // Array formulas that all fill the same cells.
+    let mut rows = String::new();
+    for r in 1..=2000 {
+        rows.push_str(&format!(
+            "<row r=\"{r}\"><c r=\"A{r}\"><f t=\"array\" ref=\"A1:Z9000\">1</f></c></row>"
+        ));
+    }
+    refused(&data_sheet(&rows), "fill the same cell");
+    // Names that unfold without end, asked for by the order of calculation
+    // and by the search for what a formula reads.
+    let mut names =
+        String::from("<definedNames><definedName name=\"TaxRate\">Data!$B$1</definedName>");
+    for i in 1..12 {
+        let body = vec![format!("N_{}", i + 1); 900].join("+");
+        names.push_str(&format!("<definedName name=\"N_{i}\">{body}</definedName>"));
+    }
+    names.push_str("<definedName name=\"N_12\">Data!$B$2</definedName></definedNames>");
+    let mut parts = excel_parts(
+        CT_BOOK,
+        &SHEET1.replacen("<f>B3+1</f>", "<f>CUBEVALUE(\"a\",N_1)</f>", 1),
+    );
+    for p in &mut parts {
+        if p.0 == "xl/workbook.xml" {
+            let t = String::from_utf8_lossy(&p.1).into_owned();
+            let (a, b) = (
+                t.find("<definedNames>").expect("names"),
+                t.find("</definedNames>").expect("names") + 15,
+            );
+            p.1 = format!("{}{names}{}", &t[..a], &t[b..]).into_bytes();
+        }
+    }
+    edit(&zip_of(&parts), CHANGES, &limits).expect("names of names");
+    let few = Limits {
+        calc_steps: 3_000_000,
+        ..Limits::default()
+    };
+    for p in &mut parts {
+        if p.0 == "xl/worksheets/sheet1.xml" {
+            p.1 = SHEET1.replacen("<f>B3+1</f>", "<f>N_1</f>", 1).into_bytes();
+        }
+    }
+    edit(&zip_of(&parts), CHANGES, &few).expect("names of names that are calculated");
+    // A long formula that very many cells share.
+    let long = vec!["B1"; 2700].join("+");
+    let mut rows = format!(
+        "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" si=\"0\" ref=\"A1:A60000\">{long}</f><v>0</v></c></row>"
+    );
+    for r in 2..=60_000 {
+        rows.push_str(&format!(
+            "<row r=\"{r}\"><c r=\"A{r}\"><f t=\"shared\" si=\"0\"/><v>0</v></c></row>"
+        ));
+    }
+    edit(&data_sheet(&rows), CHANGES, &few).expect("a shared formula");
+    // One long text for very many cells.
+    let json = serde_json::json!({ "heseb": 1, "cells": { "Data": { "D1:D100000": "x".repeat(32_767) } } });
+    match edit(&with_sheet(SHEET1), &json.to_string(), &limits) {
+        Err(heseb::Error::Invalid(p)) => assert!(p[0].message.contains("bytes"), "{p:?}"),
+        other => panic!("{:?}", other.map(|d| d.changed)),
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(90),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn long_chains_do_not_exhaust_the_stack() {
+    let run = || {
+        let chains = [
+            vec!["B1"; 2700].join("+"),
+            format!("1{}", "%".repeat(8000)),
+            format!("{}1", "-".repeat(60)),
+            vec!["\"a\""; 2000].join("&"),
+        ];
+        for chain in &chains {
+            let e = heseb::formula::parse(chain).expect("a formula");
+            let moved = heseb::build::shift(&e, 1, 0).expect("a moved formula");
+            assert_eq!(moved, moved.clone());
+            let text = heseb::formula::ast::display(&moved);
+            assert!(text.len() >= chain.len());
+            let json = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S",
+                "cells": { "A1": { "formula": format!("={chain}") }, "B1": 1 },
+                "tables": [{ "at": "D1", "columns": ["a", { "name": "b", "formula": format!("={chain}") }], "rows": [[1, null]] }]
+            }] });
+            heseb::render(&json.to_string(), &Limits::default()).expect("a workbook");
+        }
+    };
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(run)
+        .expect("a thread")
+        .join()
+        .expect("no overflow");
+}

@@ -183,3 +183,82 @@ fn schema_and_usage() {
     let o = heseb().arg("--help").output().expect("the command runs");
     assert!(o.status.success() && text(&o.stdout).contains("Usage:"));
 }
+
+#[test]
+fn an_existing_workbook_is_inspected_and_changed() {
+    let dir = scratch("edit");
+    let first = dir.join("budget.xlsx");
+    let out = heseb()
+        .arg("render")
+        .arg(root().join("examples/budget.json"))
+        .arg("-o")
+        .arg(&first)
+        .output()
+        .expect("the command runs");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let seen = heseb()
+        .arg("inspect")
+        .arg(&first)
+        .output()
+        .expect("the command runs");
+    assert!(seen.status.success(), "{}", text(&seen.stderr));
+    let seen: serde_json::Value = serde_json::from_slice(&seen.stdout).expect("JSON");
+    assert_eq!(seen["sheets"][0]["name"], "Budget");
+
+    // The changes come from standard input, the report goes to standard
+    // error.
+    let second = dir.join("changed.xlsx");
+    let mut cmd = heseb();
+    cmd.arg("edit")
+        .arg(&first)
+        .arg("-")
+        .arg("-o")
+        .arg(&second)
+        .arg("--json");
+    let done = with_input(
+        cmd,
+        r#"{ "heseb": 1, "cells": { "Budget": { "B5:M5": 5000 } } }"#,
+    );
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&done.stderr).expect("JSON");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["changed"], 12);
+    assert_eq!(report["left_to_excel"], 0);
+    assert!(report["recalculated"].as_u64().expect("a count") > 12);
+    assert!(std::fs::read(&second).expect("a file").starts_with(b"PK"));
+
+    // Problems with the changes give status 1, a file that is no workbook
+    // status 2; neither writes a file.
+    let third = dir.join("never.xlsx");
+    let mut cmd = heseb();
+    cmd.arg("edit").arg(&first).arg("-").arg("-o").arg(&third);
+    let bad = with_input(cmd, r#"{ "heseb": 1, "cells": { "Budgte": { "A1": 1 } } }"#);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        text(&bad.stderr).contains("Budget"),
+        "{}",
+        text(&bad.stderr)
+    );
+    let mut cmd = heseb();
+    cmd.arg("edit")
+        .arg(root().join("examples/budget.json"))
+        .arg("-")
+        .arg("-o")
+        .arg(&third);
+    let bad = with_input(cmd, r#"{ "heseb": 1 }"#);
+    assert_eq!(bad.status.code(), Some(2), "{}", text(&bad.stderr));
+    assert!(!third.exists());
+
+    let schema = heseb()
+        .args(["schema", "edit"])
+        .output()
+        .expect("the command runs");
+    let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).expect("JSON");
+    assert!(schema.to_string().contains("TaxRate"));
+    let extra = heseb()
+        .args(["check", "a.json", "b.json"])
+        .output()
+        .expect("the command runs");
+    assert_eq!(extra.status.code(), Some(2));
+}

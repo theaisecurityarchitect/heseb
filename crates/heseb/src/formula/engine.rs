@@ -6,7 +6,7 @@
 //! budget, so hostile input cannot keep it busy for ever.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,6 +40,9 @@ pub type R<T> = Result<T, Stop>;
 /// The most cells one array may hold during a calculation.
 pub const MAX_ARRAY_CELLS: usize = 1_000_000;
 
+/// How the reason ends when a formula asks for the time and has no clock.
+pub const NO_CLOCK: &str = ", and none was given";
+
 /// A cell with content.
 #[derive(Debug, Clone)]
 pub struct Slot {
@@ -62,8 +65,9 @@ pub struct SheetData {
     pub used_rows: u32,
     /// The number of columns in use.
     pub used_cols: u32,
-    /// Formulas that may spill and are not calculated yet.
-    pending_spills: Vec<u32>,
+    /// Formulas that may spill and are not calculated yet, by row and
+    /// column.
+    pending_spills: BTreeSet<(u32, u32, u32)>,
     /// The rows that are not shown, and whether a filter hides them.
     /// `SUBTOTAL` and `AGGREGATE` leave such rows out.
     pub hidden_rows: HashMap<u32, bool>,
@@ -183,6 +187,8 @@ pub struct Formula {
     may_spill: bool,
     /// Never calculated.
     opaque: bool,
+    /// The cells its result has to fill, for an array formula of a file.
+    fills: Option<Range>,
 }
 
 impl Formula {
@@ -211,6 +217,8 @@ pub struct Engine {
     /// The tables.
     pub tables: Vec<TableInfo>,
     table_index: HashMap<String, u32>,
+    /// The columns of each table by their names in lower case.
+    column_index: Vec<HashMap<String, u32>>,
     /// The formulas.
     pub formulas: Vec<Formula>,
     /// The moment `NOW` and `TODAY` give, as a serial number. Without it
@@ -293,10 +301,11 @@ impl Engine {
             state: State::New,
             may_spill,
             opaque: false,
+            fills: None,
         });
         let s = &mut self.sheets[sheet as usize];
         if may_spill {
-            s.pending_spills.push(idx);
+            s.pending_spills.insert((cell.row, cell.col, idx));
         }
         s.put(
             cell.row,
@@ -326,6 +335,7 @@ impl Engine {
             state: State::Done,
             may_spill: false,
             opaque: true,
+            fills: None,
         });
         self.sheets[sheet as usize].put(
             cell.row,
@@ -339,12 +349,63 @@ impl Engine {
         idx
     }
 
+    /// Puts an array formula of a file into its first cell. Its result has
+    /// to fill `fills`, no more and no less; if it does not, it counts as
+    /// unknown, and so do all the cells it fills.
+    pub fn set_array(
+        &mut self,
+        sheet: u32,
+        cell: CellRef,
+        expr: Arc<Expr>,
+        table: Option<u32>,
+        fills: Range,
+    ) -> u32 {
+        let idx = self.set_formula(sheet, cell, expr, table);
+        let f = &mut self.formulas[idx as usize];
+        f.fills = Some(fills);
+        f.may_spill = true;
+        self.sheets[sheet as usize]
+            .pending_spills
+            .insert((cell.row, cell.col, idx));
+        idx
+    }
+
+    /// Says that a cell is filled by a formula: its value is unknown as
+    /// long as that of the formula is. A cell with content is left alone.
+    pub fn set_filled(&mut self, sheet: u32, cell: CellRef, by: u32) {
+        let s = &mut self.sheets[sheet as usize];
+        if s.slot(cell.row, cell.col).is_none() {
+            s.put(
+                cell.row,
+                cell.col,
+                Slot {
+                    value: Value::Empty,
+                    formula: None,
+                    spill_of: Some(by),
+                },
+            );
+        }
+    }
+
     /// Adds a table and gives its index.
     pub fn add_table(&mut self, t: TableInfo) -> u32 {
         let idx = self.tables.len() as u32;
         self.table_index.insert(t.name.to_lowercase(), idx);
+        let mut columns = HashMap::with_capacity(t.columns.len());
+        for (i, c) in t.columns.iter().enumerate() {
+            columns.entry(c.to_lowercase()).or_insert(i as u32);
+        }
+        self.column_index.push(columns);
         self.tables.push(t);
         idx
+    }
+
+    /// The place of a column in a table, without regard to case.
+    pub fn table_column(&self, table: u32, name: &str) -> Option<u32> {
+        self.column_index
+            .get(table as usize)?
+            .get(&name.to_lowercase())
+            .copied()
     }
 
     /// The index of a table by its name.
@@ -437,12 +498,14 @@ impl Engine {
     /// Stops if a formula that may spill into `range` is not calculated yet.
     fn spills_ready(&self, sheet: u32, range: Range) -> R<()> {
         let s = &self.sheets[sheet as usize];
-        for &f in &s.pending_spills {
-            let fm = &self.formulas[f as usize];
-            if fm.state == State::New && fm.cell.row <= range.r2 && fm.cell.col <= range.c2 {
+        let mut seen = 0u64;
+        for &(_, col, f) in s.pending_spills.range(..=(range.r2, u32::MAX, u32::MAX)) {
+            seen += 1;
+            if col <= range.c2 && self.formulas[f as usize].state == State::New {
                 return Err(Stop::Need(f));
             }
         }
+        self.tick(seen / 8)?;
         Ok(())
     }
 
@@ -661,17 +724,37 @@ impl Engine {
         let fm = &mut self.formulas[f as usize];
         fm.outcome = outcome;
         fm.state = State::Done;
+        let (sheet, cell) = (fm.sheet, fm.cell);
         if fm.may_spill {
-            let sheet = fm.sheet as usize;
-            self.sheets[sheet].pending_spills.retain(|&x| x != f);
+            let key = (cell.row, cell.col, f);
+            self.sheets[sheet as usize].pending_spills.remove(&key);
+        }
+        // What an array formula fills is as unknown as the formula.
+        if let (Some(r), Outcome::Unknown(_)) = (fm.fills, &fm.outcome) {
+            for row in r.r1..=r.r2 {
+                for col in r.c1..=r.c2 {
+                    self.set_filled(sheet, CellRef::new(row, col), f);
+                }
+            }
         }
     }
 
     fn commit(&mut self, f: u32, v: Value) {
-        let (sheet, cell) = {
+        let (sheet, cell, fills) = {
             let fm = &self.formulas[f as usize];
-            (fm.sheet as usize, fm.cell)
+            (fm.sheet as usize, fm.cell, fm.fills)
         };
+        const SIZE: &str = "its result does not fill the cells the file says";
+        if let Some(r) = fills {
+            let (rows, cols) = match &v {
+                Value::Array(a) => (a.rows as u64, a.cols as u64),
+                _ => (1, 1),
+            };
+            if (rows, cols) != (u64::from(r.rows()), u64::from(r.cols())) {
+                self.finish(f, Outcome::Unknown(SIZE.into()));
+                return;
+            }
+        }
         let scalar = |v: &Value| match v {
             Value::Empty => Value::Num(0.0),
             Value::Lambda(_) => Value::Err(ErrKind::Calc),
@@ -725,6 +808,10 @@ impl Engine {
             Value::Array(a) => scalar(a.get(0, 0)),
             other => scalar(other),
         };
+        if fills.is_some() && self.formulas[f as usize].spill != fills {
+            self.finish(f, Outcome::Unknown(SIZE.into()));
+            return;
+        }
         if let Some(slot) = self.sheets[sheet]
             .cols
             .get_mut(&cell.col)
@@ -762,7 +849,10 @@ impl Engine {
         }
         for s in &mut self.sheets {
             for rows in s.cols.values_mut() {
-                rows.retain(|_, slot| slot.spill_of.is_none());
+                rows.retain(|_, slot| {
+                    slot.spill_of
+                        .is_none_or(|f| self.formulas[f as usize].opaque)
+                });
             }
             s.pending_spills.clear();
         }
@@ -776,7 +866,9 @@ impl Engine {
             f.circular = false;
             f.state = State::New;
             if f.may_spill {
-                self.sheets[f.sheet as usize].pending_spills.push(i as u32);
+                self.sheets[f.sheet as usize]
+                    .pending_spills
+                    .insert((f.cell.row, f.cell.col, i as u32));
             }
         }
         self.calculate();
@@ -787,7 +879,7 @@ impl Engine {
         let fm = &self.formulas[f as usize];
         let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
         let mut areas = Vec::new();
-        cx.static_areas(&fm.expr, &mut areas, 0);
+        cx.static_areas(&fm.expr, &mut areas)?;
         let mut out = Vec::new();
         for a in areas {
             let s = &self.sheets[a.sheet as usize];

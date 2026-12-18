@@ -1,0 +1,2222 @@
+//! Existing workbooks, changed.
+//!
+//! A workbook or a template is read, some of its cells get new content,
+//! and the file is written again. Whatever the instructions do not name
+//! stays as it is, byte for byte: looks, charts, pictures, macros, and all
+//! the parts Heseb does not know.
+//!
+//! Formulas are calculated again, so that the file shows right numbers
+//! also where no calculator runs. Heseb trusts its own result for a
+//! formula only if, before the change, it gave the value the file had
+//! stored for it. A formula it cannot calculate, or does not calculate as
+//! the file says, loses its stored result and is left to Excel, which
+//! calculates everything when it opens the file. A formula the file has no
+//! result for cannot be compared; Heseb calculates it and says so.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Value as Json, json};
+
+use crate::addr::{CellRef, Range};
+use crate::book::{Book, BookKind, CellIx, CellKind, FormulaKind, ReadLimits, SheetIndex};
+use crate::build::shift;
+use crate::decode::{Cx, Decode, Defs, decode_object, suggest};
+use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
+use crate::formula::check::{check, sound};
+use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
+use crate::formula::eval::Cx as EvalCx;
+use crate::formula::functions::{self, file_prefix};
+use crate::formula::{Value, parse};
+use crate::object;
+use crate::{Error, Limits, Problem, date};
+
+pub mod patch;
+mod styles;
+
+use patch::{Content, Write};
+
+object! {
+    /// The new content of a cell, as an object. Give exactly one of the properties.
+    pub struct EditCell {
+        /// A text, a number, true or false.
+        pub value: Option<Json>,
+        /// A formula as in Excel in English, such as "=SUM(B2:B9)".
+        pub formula: Option<String>,
+        /// A date, such as "2026-01-31".
+        pub date: Option<String>,
+        /// A time of day, such as "14:30".
+        pub time: Option<String>,
+        /// A date with a time, such as "2026-01-31T14:30:00".
+        pub datetime: Option<String>,
+        /// A length of time, such as "36:15:00".
+        pub duration: Option<String>,
+        /// An error value, such as "#N/A".
+        pub error: Option<String>,
+    }
+}
+
+/// The new content of a cell: null to empty it, a text, a number, true or
+/// false, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditCellSpec {
+    /// Nothing: the cell is emptied and keeps its look.
+    Empty,
+    /// A plain value.
+    Value(Json),
+    /// An object.
+    Full(Box<EditCell>),
+}
+
+impl Decode for EditCellSpec {
+    fn decode(v: &Json, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Json::Null => Some(Self::Empty),
+            Json::String(_) | Json::Bool(_) => Some(Self::Value(v.clone())),
+            Json::Number(n) => {
+                if n.as_f64().is_some_and(f64::is_finite) {
+                    Some(Self::Value(v.clone()))
+                } else {
+                    cx.expected("a number a cell can hold", v);
+                    None
+                }
+            }
+            Json::Object(_) => decode_object::<EditCell>(v, cx).map(|c| Self::Full(Box::new(c))),
+            Json::Array(_) => {
+                cx.error("a cell cannot be an array", None);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Json {
+        json!({
+            "description": "The new content of a cell: null to empty it, a text, a number, true or false, or an object with a formula or a date.",
+            "anyOf": [{ "type": "null" }, { "type": "string" }, { "type": "number" }, { "type": "boolean" }, EditCell::schema(defs)]
+        })
+    }
+}
+
+object! {
+    /// What to change in an existing workbook.
+    pub struct Edit {
+        /// The version of the format: 1.
+        pub heseb: u32,
+        /// New content for cells, by sheet and place: { "Invoice": { "B2": 42, "C5:C9": null } }.
+        pub cells: BTreeMap<String, BTreeMap<String, EditCellSpec>>,
+        /// New content for the cells defined names stand for: { "TaxRate": 0.19 }.
+        pub names: BTreeMap<String, EditCellSpec>,
+        /// The moment NOW() and TODAY() give, such as "2026-01-31T14:30:00". Without it formulas that ask for the time are left to Excel.
+        pub now: Option<String>,
+    }
+    required(heseb)
+}
+
+/// The JSON Schema of the instructions for changing a workbook.
+pub fn schema() -> Json {
+    let mut defs = Defs::default();
+    let root = Edit::schema(&mut defs);
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Heseb: changes to an existing workbook",
+        "allOf": [root],
+        "$defs": defs.into_map(),
+    })
+}
+
+/// A changed workbook.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edited {
+    /// The bytes of the file.
+    pub xlsx: Vec<u8>,
+    /// What the author should know, though the file was written.
+    pub warnings: Vec<Problem>,
+    /// The cells that got new content.
+    pub changed: usize,
+    /// The formulas whose stored results were worked out again.
+    pub recalculated: usize,
+    /// The formulas Heseb calculated though the file had no result to
+    /// compare with, so that nothing shows whether Excel agrees.
+    pub unchecked: usize,
+    /// The formulas Heseb does not calculate that keep their stored
+    /// results, since nothing they read has changed.
+    pub kept: usize,
+    /// The formulas left without a stored result, for Excel to calculate.
+    pub left_to_excel: usize,
+}
+
+/// The most cells of one array formula that Heseb follows one by one.
+const MAX_ARRAY_FILL: u64 = 250_000;
+/// The most cells of all array formulas together.
+const MAX_ARRAY_CELLS: usize = 2_000_000;
+/// The most array formulas that fill more than that.
+const MAX_WIDE: usize = 1000;
+/// The most work that grows with the file times the changes.
+const MAX_WORK: u64 = 200_000_000;
+/// The most cells one key such as "A1:C9" may name.
+const MAX_RANGE: u64 = 100_000;
+/// The longest text of a cell, counted as Excel does.
+const MAX_TEXT: usize = 32_767;
+/// The most bytes the new content may have in all cells together.
+const MAX_NEW_BYTES: usize = 256 << 20;
+/// The most parts all formulas of a workbook may have together. A formula
+/// that many cells share takes little room in a file and much here.
+const MAX_NODES: u64 = 12_000_000;
+
+/// What kind of date a value is, for the look of its cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DateKind {
+    Date,
+    Time,
+    TimeSeconds,
+    DateTime,
+    Duration,
+}
+
+/// New content, before formulas are calculated.
+#[derive(Debug, Clone)]
+enum Body {
+    Blank,
+    Value(Value),
+    Formula(Arc<Expr>),
+}
+
+#[derive(Debug, Clone)]
+struct SetOp {
+    body: Body,
+    date: Option<DateKind>,
+    path: Arc<str>,
+}
+
+type Key = (usize, u32, u32);
+
+fn esc(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+fn same_number(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
+}
+
+/// Whether two values are the same for a reader of the workbook.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => same_number(*x, *y),
+        (Value::Empty, Value::Num(x)) | (Value::Num(x), Value::Empty) => *x == 0.0,
+        (Value::Empty, Value::Text(t)) | (Value::Text(t), Value::Empty) => t.is_empty(),
+        (Value::Empty, Value::Empty) => true,
+        (Value::Text(x), Value::Text(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Err(x), Value::Err(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn scalar(v: Value) -> Value {
+    match v {
+        Value::Num(_) | Value::Text(_) | Value::Bool(_) | Value::Err(_) => v,
+        Value::Empty => Value::Num(0.0),
+        _ => Value::Err(ErrKind::Value),
+    }
+}
+
+struct Work<'a, 'l> {
+    book: Book<'a>,
+    limits: &'l Limits,
+    sheets: Vec<Option<SheetIndex>>,
+    problems: Vec<Problem>,
+    warnings: Vec<Problem>,
+    ops: BTreeMap<Key, SetOp>,
+    now: Option<f64>,
+    /// The cells that array formulas and data tables fill, without the
+    /// cells of the formulas themselves, each with the cell of its formula.
+    members: HashMap<Key, Key>,
+    /// The array formulas that fill several cells, and which.
+    arrays: HashMap<Key, Range>,
+    /// What is not followed: array formulas that fill very many cells, and
+    /// data tables (true). Only the cells the file has are in `members`.
+    wide: Vec<(usize, Range, bool)>,
+    /// Work done so far that grows with the file times the changes.
+    work: u64,
+    /// The bytes of the new content so far.
+    bytes: usize,
+}
+
+/// The formulas that groups of cells of a sheet share: where each stands
+/// and what it says. `None` for one that cannot be read, or if two formulas
+/// claim the same group.
+fn shared_formulas(sheet: &SheetIndex) -> HashMap<u32, (CellRef, Option<Expr>)> {
+    let mut out: HashMap<u32, (CellRef, Option<Expr>)> = HashMap::new();
+    for c in &sheet.cells {
+        let Some(FormulaKind::SharedMaster { group, .. }) = c.formula.as_ref().map(|f| &f.kind)
+        else {
+            continue;
+        };
+        let text = c.formula.as_ref().map_or("", |f| f.text.as_str());
+        out.entry(*group)
+            .and_modify(|m| m.1 = None)
+            .or_insert_with(|| (CellRef::new(c.row, c.col), parse(text).ok()));
+    }
+    out
+}
+
+/// Whether every reference in an expression is fixed with `$`. In a defined
+/// name one that is not means another cell for every cell that uses the
+/// name.
+fn fixed(e: &Expr) -> bool {
+    let mut ok = true;
+    e.walk(|e| {
+        if let Expr::Ref(r) = e {
+            let a = &r.area.abs;
+            ok &= match r.area.kind {
+                AreaKind::Cell => a[0] && a[1],
+                AreaKind::Range => a.iter().all(|x| *x),
+                AreaKind::Cols => a[0] && a[2],
+                AreaKind::Rows => a[1] && a[3],
+            };
+        }
+    });
+    ok
+}
+
+/// The tables of a sheet, asked for cell by cell in rising order of rows.
+struct TableSweep {
+    /// By first row, the last one first.
+    waiting: Vec<(Range, u32)>,
+    here: Vec<(Range, u32)>,
+    row: Option<u32>,
+}
+
+impl TableSweep {
+    fn new(eng: &Engine, sheet: u32) -> Self {
+        let mut waiting: Vec<(Range, u32)> = eng
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.sheet == sheet)
+            .map(|(i, t)| (t.range, i as u32))
+            .collect();
+        waiting.sort_by_key(|(r, i)| std::cmp::Reverse((r.r1, *i)));
+        Self {
+            waiting,
+            here: Vec::new(),
+            row: None,
+        }
+    }
+
+    fn at(&mut self, cell: CellRef) -> Option<u32> {
+        if self.row != Some(cell.row) {
+            self.row = Some(cell.row);
+            while let Some(t) = self.waiting.pop_if(|t| t.0.r1 <= cell.row) {
+                self.here.push(t);
+            }
+            self.here.retain(|t| t.0.r2 >= cell.row);
+        }
+        self.here.iter().find(|t| t.0.contains(cell)).map(|t| t.1)
+    }
+}
+
+/// The workbook loaded into the calculator.
+struct Loaded {
+    eng: Engine,
+    /// The formula of the calculator for a cell.
+    at: HashMap<Key, u32>,
+    /// The formulas that are not calculated, as far as they can be read.
+    exprs: HashMap<Key, Option<Arc<Expr>>>,
+}
+
+impl Work<'_, '_> {
+    fn err(&mut self, path: &str, message: impl Into<String>, hint: Option<String>) {
+        if self.problems.len() < 100 {
+            self.problems.push(Problem {
+                path: path.to_owned(),
+                message: message.into(),
+                hint,
+            });
+        }
+    }
+
+    fn warn(&mut self, path: &str, message: impl Into<String>, hint: Option<String>) {
+        if self.warnings.len() < 100 {
+            self.warnings.push(Problem {
+                path: path.to_owned(),
+                message: message.into(),
+                hint,
+            });
+        }
+    }
+
+    fn place(&self, key: Key) -> String {
+        format!(
+            "{}!{}",
+            crate::addr::quote_sheet(&self.book.sheets[key.0].name),
+            CellRef::new(key.1, key.2)
+        )
+    }
+
+    /// The new content a piece of JSON stands for.
+    fn spec(&mut self, spec: &EditCellSpec, path: &str) -> Option<SetOp> {
+        let path_arc: Arc<str> = Arc::from(path);
+        let text = |w: &mut Self, s: &str| -> Option<Value> {
+            let s = if s.contains('\r') {
+                s.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                s.to_owned()
+            };
+            if utf16_len(&s) > MAX_TEXT {
+                w.err(
+                    path,
+                    format!(
+                        "the text has {} characters; a cell holds {MAX_TEXT}",
+                        utf16_len(&s)
+                    ),
+                    None,
+                );
+                return None;
+            }
+            Some(Value::text(s))
+        };
+        let plain = |w: &mut Self, v: &Json| -> Option<Body> {
+            match v {
+                Json::Null => Some(Body::Blank),
+                Json::Bool(b) => Some(Body::Value(Value::Bool(*b))),
+                Json::Number(n) => match n.as_f64().filter(|f| f.is_finite()) {
+                    Some(f) => Some(Body::Value(Value::Num(f))),
+                    None => {
+                        w.err(path, "the number is too large for a cell", None);
+                        None
+                    }
+                },
+                Json::String(s) => {
+                    let v = text(w, s)?;
+                    if s.starts_with('=') && s.len() > 1 {
+                        w.warn(
+                            path,
+                            format!(
+                                "the text \"{}\" looks like a formula and stays text",
+                                s.chars().take(40).collect::<String>()
+                            ),
+                            Some("to calculate it, write { \"formula\": \"=…\" }".into()),
+                        );
+                    }
+                    Some(Body::Value(v))
+                }
+                _ => {
+                    w.err(path, "a value is a text, a number, true or false", None);
+                    None
+                }
+            }
+        };
+        match spec {
+            EditCellSpec::Empty => Some(SetOp {
+                body: Body::Blank,
+                date: None,
+                path: path_arc,
+            }),
+            EditCellSpec::Value(v) => {
+                let body = plain(self, v)?;
+                Some(SetOp {
+                    body,
+                    date: None,
+                    path: path_arc,
+                })
+            }
+            EditCellSpec::Full(c) => {
+                let given = [
+                    c.value.is_some(),
+                    c.formula.is_some(),
+                    c.date.is_some(),
+                    c.time.is_some(),
+                    c.datetime.is_some(),
+                    c.duration.is_some(),
+                    c.error.is_some(),
+                ]
+                .iter()
+                .filter(|g| **g)
+                .count();
+                if given != 1 {
+                    self.err(
+                        path,
+                        "give exactly one of \"value\", \"formula\", \"date\", \"time\", \"datetime\", \"duration\" and \"error\"",
+                        Some("to empty a cell, write null".into()),
+                    );
+                    return None;
+                }
+                let offset = if self.book.date1904 { 1462.0 } else { 0.0 };
+                let (body, date) = if let Some(v) = &c.value {
+                    (plain(self, v)?, None)
+                } else if let Some(f) = &c.formula {
+                    let body = f.trim_start();
+                    let body = body.strip_prefix('=').unwrap_or(body);
+                    if body.trim().is_empty() {
+                        self.err(path, "the formula is empty", None);
+                        return None;
+                    }
+                    if utf16_len(body) > crate::formula::parse::MAX_FORMULA_LEN {
+                        self.err(
+                            path,
+                            format!(
+                                "a formula has up to {} characters",
+                                crate::formula::parse::MAX_FORMULA_LEN
+                            ),
+                            None,
+                        );
+                        return None;
+                    }
+                    match parse(body) {
+                        Ok(e) => (Body::Formula(Arc::new(e)), None),
+                        Err(e) => {
+                            let shown: String = body.chars().take(80).collect();
+                            self.err(
+                                path,
+                                format!(
+                                    "the formula ={shown} cannot be read: {} (at character {})",
+                                    e.message,
+                                    e.pos + 1
+                                ),
+                                e.hint,
+                            );
+                            return None;
+                        }
+                    }
+                } else if let Some(s) = &c.date {
+                    match date::parse_iso(s).filter(|n| n.fract() == 0.0) {
+                        Some(n) => (Body::Value(Value::Num(n - offset)), Some(DateKind::Date)),
+                        None => {
+                            self.err(
+                                path,
+                                format!("\"{s}\" is not a date Excel can hold"),
+                                Some("write a date as \"2026-01-31\"".into()),
+                            );
+                            return None;
+                        }
+                    }
+                } else if let Some(s) = &c.time {
+                    match date::parse_time(s) {
+                        Some(n) => (
+                            Body::Value(Value::Num(n)),
+                            Some(if s.matches(':').count() >= 2 {
+                                DateKind::TimeSeconds
+                            } else {
+                                DateKind::Time
+                            }),
+                        ),
+                        None => {
+                            self.err(
+                                path,
+                                format!("\"{s}\" is not a time of day"),
+                                Some("write a time as \"14:30\" or \"14:30:15\"".into()),
+                            );
+                            return None;
+                        }
+                    }
+                } else if let Some(s) = &c.datetime {
+                    match date::parse_iso(s) {
+                        Some(n) => (
+                            Body::Value(Value::Num(n - offset)),
+                            Some(DateKind::DateTime),
+                        ),
+                        None => {
+                            self.err(
+                                path,
+                                format!("\"{s}\" is not a date with a time"),
+                                Some("write it as \"2026-01-31T14:30:00\"".into()),
+                            );
+                            return None;
+                        }
+                    }
+                } else if let Some(s) = &c.duration {
+                    match date::parse_duration(s) {
+                        Some(n) => (Body::Value(Value::Num(n)), Some(DateKind::Duration)),
+                        None => {
+                            self.err(
+                                path,
+                                format!("\"{s}\" is not a length of time"),
+                                Some("write it as \"36:15:00\"".into()),
+                            );
+                            return None;
+                        }
+                    }
+                } else {
+                    let s = c.error.as_deref().unwrap_or_default();
+                    match ErrKind::parse(s.trim()) {
+                        Some(k) => (Body::Value(Value::Err(k)), None),
+                        None => {
+                            let all: Vec<&str> = ErrKind::ALL.iter().map(|k| k.as_str()).collect();
+                            self.err(
+                                path,
+                                format!("\"{s}\" is not an error value"),
+                                Some(format!("one of {}", all.join(", "))),
+                            );
+                            return None;
+                        }
+                    }
+                };
+                Some(SetOp {
+                    body,
+                    date,
+                    path: path_arc,
+                })
+            }
+        }
+    }
+
+    /// Notes new content for a cell, if that cell can take it.
+    fn set(&mut self, key: Key, op: SetOp) {
+        let path = Arc::clone(&op.path);
+        let Some(sheet) = self.sheets[key.0].as_ref() else {
+            let name = self.book.sheets[key.0].name.clone();
+            self.err(&path, format!("\"{name}\" is not a sheet of cells"), None);
+            return;
+        };
+        let at = CellRef::new(key.1, key.2);
+        let work = self
+            .work
+            .saturating_add((sheet.merges.len() + self.wide.len() + self.book.tables.len()) as u64);
+        if work > MAX_WORK {
+            self.err(
+                &path,
+                "the changes name too many cells for a workbook with this many merged cells and tables",
+                None,
+            );
+            return;
+        }
+        self.work = work;
+        if let Some((_, r, table)) = self
+            .wide
+            .iter()
+            .find(|(s, r, _)| *s == key.0 && r.contains(at))
+        {
+            let (a, b) = (r.first(), r.last());
+            let place = self.place(key);
+            let message = if *table {
+                format!("{place} belongs to a data table ({a}:{b}), which Heseb does not change")
+            } else {
+                format!(
+                    "{place} is one of the cells an array formula fills ({a}:{b}), too many for Heseb to change"
+                )
+            };
+            self.err(&path, message, None);
+            return;
+        }
+        // Excel repairs a file whose table and header cells disagree.
+        let header =
+            self.book.tables.iter().find(|t| {
+                t.sheet == key.0 && t.header && t.range.r1 == key.1 && t.range.contains(at)
+            });
+        if let Some(t) = header {
+            let name = t.columns.get((key.2 - t.range.c1) as usize);
+            let same = matches!((&op.body, name), (Body::Value(Value::Text(new)), Some(old)) if **new == **old);
+            if !same {
+                let table = t.name.clone();
+                let place = self.place(key);
+                self.err(
+                    &path,
+                    format!("{place} is the header of a column of the table \"{table}\", which Heseb does not rename"),
+                    None,
+                );
+                return;
+            }
+        }
+        if let Some(m) = sheet
+            .merges
+            .iter()
+            .find(|m| m.contains(at) && (m.r1, m.c1) != (key.1, key.2))
+        {
+            let first = CellRef::new(m.r1, m.c1);
+            let place = self.place(key);
+            self.err(
+                &path,
+                format!("{place} lies inside merged cells and shows nothing of its own"),
+                Some(format!("set {first}, the first cell of the merged range")),
+            );
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(match &op.body {
+            Body::Blank => 0,
+            Body::Value(Value::Text(t)) => t.len(),
+            Body::Value(_) => 16,
+            Body::Formula(e) => {
+                let mut nodes = 0usize;
+                e.walk(|_| nodes += 1);
+                nodes * 16
+            }
+        });
+        if self.bytes > MAX_NEW_BYTES {
+            self.err(
+                &path,
+                format!("the new content of all cells has more than {MAX_NEW_BYTES} bytes"),
+                None,
+            );
+            return;
+        }
+        if self.ops.len() as u64 >= self.limits.cells {
+            self.err(
+                &path,
+                format!("the changes name more than {} cells", self.limits.cells),
+                None,
+            );
+            return;
+        }
+        self.ops.insert(key, op);
+    }
+
+    /// Notes which cells the array formulas and data tables of the file
+    /// fill.
+    fn index_arrays(&mut self) -> Result<(), String> {
+        let mut members: HashMap<Key, Key> = HashMap::new();
+        let mut work = 0u64;
+        for (si, sheet) in self.sheets.iter().enumerate() {
+            let Some(sheet) = sheet else {
+                continue;
+            };
+            let twice = || {
+                format!(
+                    "two formulas of the sheet \"{}\" fill the same cell",
+                    self.book.sheets[si].name
+                )
+            };
+            for c in &sheet.cells {
+                let Some(f) = &c.formula else {
+                    continue;
+                };
+                let at = CellRef::new(c.row, c.col);
+                let (r, table) = match &f.kind {
+                    FormulaKind::Array { range: Some(r) } if r.area() > 1 => (*r, false),
+                    FormulaKind::DataTable { range } => (range.unwrap_or(Range::cell(at)), true),
+                    _ => continue,
+                };
+                let owner = (si, c.row, c.col);
+                if !table
+                    && r.area() <= MAX_ARRAY_FILL
+                    && members.len() + r.area() as usize <= MAX_ARRAY_CELLS
+                    && r.contains(at)
+                {
+                    self.arrays.insert(owner, r);
+                    for row in r.r1..=r.r2 {
+                        for col in r.c1..=r.c2 {
+                            if (row, col) != (c.row, c.col)
+                                && members.insert((si, row, col), owner).is_some()
+                            {
+                                return Err(twice());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if self.wide.len() >= MAX_WIDE {
+                    return Err(
+                        "the workbook has more large array formulas and data tables than Heseb follows"
+                            .into(),
+                    );
+                }
+                self.wide.push((si, r, table));
+                for row in sheet.rows_in(r) {
+                    work += 1;
+                    if work > MAX_WORK {
+                        return Err("the array formulas of the workbook fill too many rows".into());
+                    }
+                    for m in sheet.cells_in(row, r.c1, r.c2) {
+                        if m.formula.is_none()
+                            && members.insert((si, m.row, m.col), owner).is_some()
+                        {
+                            return Err(twice());
+                        }
+                    }
+                }
+            }
+            // A cell with a formula of its own is not filled by another.
+            for c in sheet.cells.iter().filter(|c| c.formula.is_some()) {
+                members.remove(&(si, c.row, c.col));
+            }
+        }
+        self.members = members;
+        Ok(())
+    }
+
+    /// The value a cell of the file holds.
+    fn cached(&self, sheet: &SheetIndex, c: &CellIx) -> Value {
+        let raw = c.value.map(|v| sheet.slice(v));
+        match c.kind {
+            CellKind::Number => raw
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+                .map_or(Value::Empty, Value::Num),
+            CellKind::Shared => raw
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .and_then(|i| self.book.strings.get(i))
+                .map_or(Value::Empty, |s| Value::text(&s.text)),
+            CellKind::Str => raw.map_or(Value::Empty, |v| {
+                Value::text(crate::book::unescape_x(&crate::xml::unescape(v)))
+            }),
+            CellKind::Inline => c.inline.as_deref().map_or(Value::Empty, Value::text),
+            CellKind::Bool => raw.map_or(Value::Empty, |v| {
+                Value::Bool(matches!(v.trim(), "1" | "true"))
+            }),
+            CellKind::Error => raw.map_or(Value::Empty, |v| {
+                Value::Err(ErrKind::parse(v.trim()).unwrap_or(ErrKind::Value))
+            }),
+            CellKind::Date => raw.map_or(Value::Empty, |v| match date::parse_iso(v.trim()) {
+                Some(n) => Value::Num(n),
+                None => Value::text(v),
+            }),
+        }
+    }
+
+    /// The rows of a sheet that are not shown, and whether a filter hides
+    /// them.
+    fn hidden_rows(&self, si: usize, sheet: &SheetIndex) -> HashMap<u32, bool> {
+        let mut filters: Vec<(u32, u32)> = self
+            .book
+            .tables
+            .iter()
+            .filter(|t| t.sheet == si)
+            .filter_map(|t| t.filter)
+            .chain(sheet.filter)
+            .map(|r| (r.r1, r.r2))
+            .collect();
+        filters.sort_unstable();
+        let mut next = 0;
+        let mut reach: Option<u32> = None;
+        let mut out = HashMap::new();
+        for r in sheet.rows.iter().filter(|r| r.hidden) {
+            while let Some((_, to)) = filters.get(next).filter(|f| f.0 <= r.row) {
+                reach = reach.max(Some(*to));
+                next += 1;
+            }
+            out.insert(r.row, reach.is_some_and(|to| r.row <= to));
+        }
+        out
+    }
+
+    /// Puts the workbook into a calculator. With `changed`, the new
+    /// content stands in place of the old, and formulas that Heseb cannot
+    /// calculate or that are in `distrust` count as unknown. Without it
+    /// they count as the value the file has for them, so that the formulas
+    /// that read them can be compared as well.
+    fn load(&mut self, changed: bool, distrust: &HashSet<Key>) -> Loaded {
+        let mut eng = Engine::new();
+        for s in &self.book.sheets {
+            eng.add_sheet(&s.name);
+        }
+        for t in &self.book.tables {
+            eng.add_table(TableInfo {
+                name: t.name.clone(),
+                sheet: t.sheet as u32,
+                range: t.range,
+                header: t.header,
+                totals: t.totals,
+                columns: t.columns.clone(),
+            });
+        }
+        for n in &self.book.names {
+            let body = n.refers.trim();
+            let body = body.strip_prefix('=').unwrap_or(body);
+            if body.len() <= crate::formula::parse::MAX_FORMULA_LEN {
+                if let Ok(e) = parse(body) {
+                    // A name that means another cell for every cell is not
+                    // known here, and neither is a formula that uses it.
+                    if fixed(&e) {
+                        eng.define_name(&n.name, n.scope.map(|s| s as u32), Arc::new(e));
+                    }
+                }
+            }
+        }
+        let mut at: HashMap<Key, u32> = HashMap::new();
+        let mut exprs: HashMap<Key, Option<Arc<Expr>>> = HashMap::new();
+        let frozen = self.book.date1904;
+        let mut nodes = 0u64;
+        for (si, sheet) in self.sheets.iter().enumerate() {
+            let Some(sheet) = sheet else {
+                continue;
+            };
+            eng.sheets[si].hidden_rows = self.hidden_rows(si, sheet);
+            let mut tables = TableSweep::new(&eng, si as u32);
+            let masters = shared_formulas(sheet);
+            for c in &sheet.cells {
+                let key = (si, c.row, c.col);
+                if changed && self.ops.contains_key(&key) {
+                    continue;
+                }
+                let cell = CellRef::new(c.row, c.col);
+                let Some(f) = &c.formula else {
+                    if !self.members.contains_key(&key) {
+                        eng.set_value(si as u32, cell, self.cached(sheet, c));
+                    }
+                    continue;
+                };
+                let expr = if nodes > MAX_NODES {
+                    None
+                } else {
+                    match &f.kind {
+                        FormulaKind::Normal | FormulaKind::Array { .. } => parse(&f.text).ok(),
+                        FormulaKind::SharedMaster { group, .. } => {
+                            masters.get(group).and_then(|m| m.1.clone())
+                        }
+                        FormulaKind::SharedUse { group } => {
+                            masters.get(group).and_then(|(from, e)| {
+                                shift(
+                                    e.as_ref()?,
+                                    i64::from(c.row) - i64::from(from.row),
+                                    i64::from(c.col) - i64::from(from.col),
+                                )
+                            })
+                        }
+                        FormulaKind::DataTable { .. } => None,
+                    }
+                };
+                if let Some(e) = &expr {
+                    e.walk(|_| nodes += 1);
+                }
+                let table = tables.at(cell);
+                let expr = expr.map(Arc::new);
+                let fills = self.arrays.get(&key).copied();
+                let wide = fills.is_none()
+                    && matches!(&f.kind, FormulaKind::Array { range: Some(r) } if r.area() > 1);
+                let why = match &expr {
+                    None => Some("Heseb cannot read the formula"),
+                    Some(_) if wide => Some("it fills more cells than Heseb follows"),
+                    Some(_) if frozen => Some("the workbook counts dates from 1904"),
+                    Some(_) if distrust.contains(&key) => {
+                        Some("Heseb does not calculate it as the file says")
+                    }
+                    Some(e) if !sound(e, &eng, si as u32, cell, table) => {
+                        Some("Heseb cannot calculate the formula")
+                    }
+                    Some(_) => None,
+                };
+                let idx = match (why, expr) {
+                    (None, Some(e)) => match fills {
+                        Some(r) => eng.set_array(si as u32, cell, e, table, r),
+                        None => eng.set_formula(si as u32, cell, e, table),
+                    },
+                    (why, expr) => {
+                        exprs.insert(key, expr);
+                        if !changed && c.value.is_some() {
+                            eng.set_value(si as u32, cell, self.cached(sheet, c));
+                            continue;
+                        }
+                        eng.set_opaque(si as u32, cell, why.unwrap_or_default())
+                    }
+                };
+                at.insert(key, idx);
+            }
+        }
+        // The cells filled by formulas that are not calculated.
+        for (key, owner) in &self.members {
+            if !exprs.contains_key(owner) || (changed && self.ops.contains_key(key)) {
+                continue;
+            }
+            let cell = CellRef::new(key.1, key.2);
+            if let Some(idx) = at.get(owner) {
+                eng.set_filled(key.0 as u32, cell, *idx);
+            } else if let Some(sheet) = self.sheets[key.0].as_ref() {
+                if let Some(c) = sheet.cell(key.1, key.2) {
+                    eng.set_value(key.0 as u32, cell, self.cached(sheet, c));
+                }
+            }
+        }
+        if changed {
+            let ops: Vec<(Key, Body, Arc<str>)> = self
+                .ops
+                .iter()
+                .map(|(k, op)| (*k, op.body.clone(), Arc::clone(&op.path)))
+                .collect();
+            for (key, body, path) in ops {
+                if self.problems.len() >= 100 {
+                    break;
+                }
+                let cell = CellRef::new(key.1, key.2);
+                match body {
+                    Body::Blank => {}
+                    Body::Value(v) => eng.set_value(key.0 as u32, cell, v),
+                    Body::Formula(e) => {
+                        let table = eng.table_at(key.0 as u32, cell);
+                        let findings = check(&e, &eng, key.0 as u32, cell, table);
+                        for f in findings {
+                            let shown: String =
+                                crate::formula::ast::display(&e).chars().take(60).collect();
+                            self.err(
+                                &path,
+                                format!("the formula ={shown}: {}", f.message),
+                                f.hint,
+                            );
+                        }
+                        let idx = if frozen {
+                            eng.set_opaque(
+                                key.0 as u32,
+                                cell,
+                                "the workbook counts dates from 1904",
+                            )
+                        } else {
+                            eng.set_formula(key.0 as u32, cell, e, table)
+                        };
+                        at.insert(key, idx);
+                    }
+                }
+            }
+        }
+        // The file as it stands is calculated without a clock: what asks
+        // for the time cannot give the value the file has stored.
+        eng.now = if changed { self.now } else { None };
+        eng.max_steps = self.limits.calc_steps;
+        eng.deadline = self.limits.calc_time.map(|d| Instant::now() + d);
+        if self.problems.is_empty() {
+            eng.calculate();
+        }
+        Loaded { eng, at, exprs }
+    }
+
+    /// Compares what the calculator gives for the file as it stands with
+    /// what the file has stored. Gives the formulas that differ, and those
+    /// that cannot be compared.
+    fn compare(&self, before: &Loaded) -> (HashSet<Key>, HashSet<Key>) {
+        let mut distrust = HashSet::new();
+        let mut unchecked = HashSet::new();
+        for (si, sheet) in self.sheets.iter().enumerate() {
+            let Some(sheet) = sheet else {
+                continue;
+            };
+            for c in sheet.cells.iter().filter(|c| c.formula.is_some()) {
+                let key = (si, c.row, c.col);
+                let Some(idx) = before.at.get(&key) else {
+                    // Not calculated at all.
+                    continue;
+                };
+                if c.value.is_none() {
+                    unchecked.insert(key);
+                    continue;
+                }
+                match &before.eng.formulas[*idx as usize].outcome {
+                    Outcome::Value(v) => {
+                        if !same_value(&scalar(v.clone()), &self.cached(sheet, c)) {
+                            distrust.insert(key);
+                        }
+                    }
+                    Outcome::Unknown(why) if why.ends_with(NO_CLOCK) => {
+                        unchecked.insert(key);
+                    }
+                    _ => {
+                        distrust.insert(key);
+                    }
+                }
+            }
+        }
+        // An array formula is trusted if all its cells are right.
+        for (member, owner) in &self.members {
+            if !before.at.contains_key(owner) || distrust.contains(owner) {
+                continue;
+            }
+            let Some(sheet) = self.sheets[member.0].as_ref() else {
+                continue;
+            };
+            let stored = sheet
+                .cell(member.1, member.2)
+                .map_or(Value::Empty, |c| self.cached(sheet, c));
+            let same = match before.eng.cell(member.0 as u32, member.1, member.2) {
+                Ok(v) => same_value(&scalar(v), &stored),
+                Err(_) => unchecked.contains(owner),
+            };
+            if !same && !unchecked.contains(owner) {
+                distrust.insert(*owner);
+            }
+        }
+        (distrust, unchecked)
+    }
+
+    /// The value the calculator has for a formula, if it has one.
+    fn outcome(loaded: &Loaded, key: Key) -> Option<Value> {
+        let idx = *loaded.at.get(&key)?;
+        match &loaded.eng.formulas[idx as usize].outcome {
+            Outcome::Value(v) => Some(scalar(v.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// What is known of a formula that was in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    /// It gives what it gave.
+    Clean,
+    /// It gives something else, or nobody knows what.
+    Dirty,
+    /// Heseb cannot calculate it; whether its inputs changed is not yet
+    /// looked up.
+    Open,
+    /// Being looked up.
+    Busy,
+}
+
+/// A cell whose content may differ from the file.
+#[derive(Debug, Clone, Copy)]
+enum Hot {
+    /// The changes set it.
+    Changed,
+    /// A formula, or a cell a formula fills.
+    Formula(Key),
+}
+
+/// Finds out whether a formula reads anything that changed.
+struct Reach<'x> {
+    eng: &'x Engine,
+    exprs: &'x HashMap<Key, Option<Arc<Expr>>>,
+    at: &'x HashMap<Key, u32>,
+    hot: Vec<BTreeMap<(u32, u32), Hot>>,
+    marks: HashMap<Key, Mark>,
+    budget: u64,
+}
+
+impl Reach<'_> {
+    /// The cells a formula names, or false if they cannot all be told.
+    fn reads(
+        &mut self,
+        expr: &Expr,
+        sheet: usize,
+        cell: CellRef,
+        out: &mut Vec<(usize, Range)>,
+    ) -> bool {
+        let eng = self.eng;
+        // Each name is followed once, however often it occurs.
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        let mut todo: Vec<(&Expr, usize)> = vec![(expr, sheet)];
+        while let Some((e, sheet)) = todo.pop() {
+            let mut ok = true;
+            let mut nodes = 0u64;
+            let mut names: Vec<&str> = Vec::new();
+            // Names that LET and LAMBDA give to values inside the formula.
+            let mut inner: HashSet<String> = HashSet::new();
+            e.walk(|e| {
+                nodes += 1;
+                match e {
+                    Expr::Ref(r) => {
+                        let s = match &r.sheet {
+                            None => Some(sheet),
+                            Some(SheetRef::One(n)) => eng.sheet_by_name(n).map(|s| s as usize),
+                            Some(SheetRef::Span(..)) => None,
+                        };
+                        match s {
+                            Some(s) if out.len() < 10_000 => out.push((s, r.area.range)),
+                            _ => ok = false,
+                        }
+                    }
+                    Expr::Name(n) => names.push(n.as_str()),
+                    Expr::Table(t) => {
+                        let idx = if t.table.is_empty() {
+                            eng.table_at(sheet as u32, cell)
+                        } else {
+                            eng.table_by_name(&t.table)
+                        };
+                        // Only the cells meant: a column that reads its
+                        // own row does not read itself.
+                        let cx = EvalCx::new(eng, sheet as u32, cell, idx);
+                        match cx.table_area(t) {
+                            Ok(a) if out.len() < 10_000 => out.push((a.sheet as usize, a.range)),
+                            _ => ok = false,
+                        }
+                    }
+                    // What these read is decided while they are calculated.
+                    Expr::Binary(BinOp::Range, ..) | Expr::Unary(UnOp::Spill, _) => ok = false,
+                    Expr::Call(name, args) => {
+                        let upper = name.to_ascii_uppercase();
+                        match upper.as_str() {
+                            "INDIRECT" | "OFFSET" | "CELL" | "INFO" | "ANCHORARRAY" => ok = false,
+                            // The range to add up takes the size of the range
+                            // to look at, whatever size it is written with.
+                            "SUMIF" | "AVERAGEIF" => {
+                                if let (Some(a), Some(b)) = (args.first(), args.get(2)) {
+                                    ok &= match (a.unparen(), b.unparen()) {
+                                        (Expr::Ref(a), Expr::Ref(b)) => {
+                                            let (a, b) = (a.area.range, b.area.range);
+                                            a.rows() <= b.rows() && a.cols() <= b.cols()
+                                        }
+                                        (Expr::Table(_), Expr::Table(_)) => true,
+                                        _ => false,
+                                    };
+                                }
+                            }
+                            "LET" | "LAMBDA" => {
+                                for a in args {
+                                    if let Expr::Name(n) = a {
+                                        if eng.name(n, sheet as u32).is_none() {
+                                            inner.insert(n.to_lowercase());
+                                        }
+                                    }
+                                }
+                            }
+                            // A name can hold a function.
+                            _ if functions::lookup(&upper).is_none() => names.push(name.as_str()),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            if !ok || self.budget < nodes {
+                return false;
+            }
+            self.budget -= nodes;
+            for n in names {
+                let Some(def) = eng.name(n, sheet as u32) else {
+                    if inner.contains(&n.to_lowercase()) {
+                        continue;
+                    }
+                    return false;
+                };
+                let home = def.scope.map_or(sheet, |s| s as usize);
+                if seen.insert((Arc::as_ptr(&def.expr) as usize, home)) {
+                    todo.push((&def.expr, home));
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether a formula that was in the file may give another result than
+    /// the stored one. In doubt, yes.
+    fn affected(&mut self, key: Key, depth: u32) -> bool {
+        match self.marks.get(&key).copied() {
+            Some(Mark::Clean) => return false,
+            Some(Mark::Open) => {}
+            _ => return true,
+        }
+        if depth > 64 {
+            return true;
+        }
+        self.marks.insert(key, Mark::Busy);
+        let verdict = self.reads_changed(key, depth);
+        self.marks
+            .insert(key, if verdict { Mark::Dirty } else { Mark::Clean });
+        verdict
+    }
+
+    fn reads_changed(&mut self, key: Key, depth: u32) -> bool {
+        let expr = match self.exprs.get(&key) {
+            Some(e) => e.clone(),
+            None => self
+                .at
+                .get(&key)
+                .map(|i| Arc::clone(&self.eng.formulas[*i as usize].expr)),
+        };
+        let Some(expr) = expr else {
+            return true;
+        };
+        let mut ranges = Vec::new();
+        if !self.reads(&expr, key.0, CellRef::new(key.1, key.2), &mut ranges) {
+            return true;
+        }
+        let mut next: Vec<Key> = Vec::new();
+        for (sheet, r) in ranges {
+            let Some(hot) = self.hot.get(sheet) else {
+                return true;
+            };
+            for (&(_, col), what) in hot.range((r.r1, 0)..=(r.r2, u32::MAX)) {
+                if self.budget == 0 {
+                    return true;
+                }
+                self.budget -= 1;
+                if col < r.c1 || col > r.c2 {
+                    continue;
+                }
+                match what {
+                    Hot::Changed => return true,
+                    Hot::Formula(k) if *k == key => {}
+                    Hot::Formula(k) => match self.marks.get(k) {
+                        Some(Mark::Clean) => {}
+                        Some(Mark::Open) => next.push(*k),
+                        _ => return true,
+                    },
+                }
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        next.into_iter().any(|k| self.affected(k, depth + 1))
+    }
+}
+
+/// Reads the instructions.
+fn read_edit(json: &str, limits: &Limits) -> Result<Edit, Error> {
+    if json.len() > limits.input_bytes {
+        return Err(Error::Invalid(vec![Problem {
+            path: String::new(),
+            message: format!(
+                "the instructions have {} bytes; the limit is {}",
+                json.len(),
+                limits.input_bytes
+            ),
+            hint: None,
+        }]));
+    }
+    let value: Json = serde_json::from_str(json).map_err(|e| Error::Syntax {
+        message: e.to_string(),
+        line: e.line(),
+        column: e.column(),
+    })?;
+    let mut cx = Cx::new(64);
+    let edit = Edit::decode(&value, &mut cx);
+    let problems = cx.finish();
+    match edit {
+        Some(e) if problems.is_empty() => {
+            if e.heseb != crate::model::FORMAT_VERSION {
+                return Err(Error::Invalid(vec![Problem {
+                    path: "/heseb".into(),
+                    message: format!(
+                        "this is version {} of the format; this build reads version {}",
+                        e.heseb,
+                        crate::model::FORMAT_VERSION
+                    ),
+                    hint: Some("write \"heseb\": 1".into()),
+                }]));
+            }
+            Ok(e)
+        }
+        _ => Err(Error::Invalid(problems)),
+    }
+}
+
+fn read_limits(limits: &Limits) -> ReadLimits {
+    ReadLimits {
+        sheets: limits.sheets,
+        cells: limits.cells,
+        ..ReadLimits::default()
+    }
+}
+
+/// Changes an existing workbook as the instructions say.
+pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
+    let edit = read_edit(json, limits)?;
+    let book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
+    let mut w = Work {
+        sheets: Vec::new(),
+        book,
+        limits,
+        problems: Vec::new(),
+        warnings: Vec::new(),
+        ops: BTreeMap::new(),
+        now: None,
+        members: HashMap::new(),
+        arrays: HashMap::new(),
+        wide: Vec::new(),
+        work: 0,
+        bytes: 0,
+    };
+    if let Some(now) = &edit.now {
+        match date::parse_iso(now) {
+            Some(n) => w.now = Some(n),
+            None => w.err(
+                "/now",
+                format!("\"{now}\" is not a moment"),
+                Some("write it as \"2026-01-31T14:30:00\"".into()),
+            ),
+        }
+    }
+
+    for si in 0..w.book.sheets.len() {
+        if !w.book.sheets[si].cells {
+            w.sheets.push(None);
+            continue;
+        }
+        let sheet = w.book.sheet(si).map_err(Error::Input)?;
+        if !sheet.ordered {
+            return Err(Error::Input(format!(
+                "the sheet \"{}\" cannot be changed: its rows or cells are not in rising order, which a workbook file requires",
+                w.book.sheets[si].name
+            )));
+        }
+        w.sheets.push(Some(sheet));
+    }
+    w.index_arrays().map_err(Error::Input)?;
+
+    // ----- names -----
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, n) in w.book.names.iter().enumerate() {
+        by_name.entry(n.name.to_lowercase()).or_default().push(i);
+    }
+    for (name, spec) in &edit.names {
+        if w.problems.len() >= 100 {
+            break;
+        }
+        let path = format!("/names/{}", esc(name));
+        let hits = by_name
+            .get(&name.trim().to_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        let pick = hits
+            .iter()
+            .copied()
+            .find(|&i| w.book.names[i].scope.is_none())
+            .or_else(|| (hits.len() == 1).then(|| hits[0]));
+        let Some(pick) = pick else {
+            if hits.is_empty() {
+                let all: Vec<&str> = w
+                    .book
+                    .names
+                    .iter()
+                    .map(|n| n.name.as_str())
+                    .filter(|n| !n.starts_with("_xlnm."))
+                    .collect();
+                let hint = suggest(name, &all).or_else(|| {
+                    (!all.is_empty()).then(|| {
+                        format!(
+                            "the workbook has the names {}",
+                            all.iter().take(30).copied().collect::<Vec<_>>().join(", ")
+                        )
+                    })
+                });
+                w.err(&path, format!("the workbook has no name \"{name}\""), hint);
+            } else {
+                w.err(
+                    &path,
+                    format!("several sheets have a name \"{name}\" of their own"),
+                    Some("set the cell under \"cells\"".into()),
+                );
+            }
+            continue;
+        };
+        let def = w.book.names[pick].clone();
+        let body = def.refers.trim();
+        let body = body.strip_prefix('=').unwrap_or(body);
+        let refers = parse(body).ok();
+        if refers.as_ref().is_some_and(|e| !fixed(e)) {
+            w.err(
+                &path,
+                format!(
+                    "the name \"{name}\" means another cell for every cell that uses it: {}",
+                    def.refers
+                ),
+                Some("set the cell under \"cells\"".into()),
+            );
+            continue;
+        }
+        let target = match refers.as_ref().map(Expr::unparen) {
+            Some(Expr::Ref(r)) => {
+                let sheet = match &r.sheet {
+                    Some(SheetRef::One(s)) => w.book.sheet_by_name(s),
+                    None => def.scope,
+                    Some(SheetRef::Span(..)) => None,
+                };
+                sheet.map(|s| (s, r.area.range))
+            }
+            _ => None,
+        };
+        match target {
+            Some((si, range)) if range.area() == 1 => {
+                if let Some(op) = w.spec(spec, &path) {
+                    w.set((si, range.r1, range.c1), op);
+                }
+            }
+            Some(_) => w.err(
+                &path,
+                format!(
+                    "the name \"{name}\" stands for several cells: {}",
+                    def.refers
+                ),
+                Some("set them one by one under \"cells\"".into()),
+            ),
+            None => w.err(
+                &path,
+                format!(
+                    "the name \"{name}\" does not stand for a cell: {}",
+                    def.refers
+                ),
+                None,
+            ),
+        }
+    }
+
+    // ----- cells -----
+    for (sheet_name, cells) in &edit.cells {
+        let sheet_path = format!("/cells/{}", esc(sheet_name));
+        let Some(si) = w.book.sheet_by_name(sheet_name) else {
+            let names: Vec<&str> = w.book.sheets.iter().map(|s| s.name.as_str()).collect();
+            let hint = suggest(sheet_name, &names)
+                .or_else(|| Some(format!("the workbook has the sheets {}", names.join(", "))));
+            w.err(
+                &sheet_path,
+                format!("the workbook has no sheet \"{sheet_name}\""),
+                hint,
+            );
+            continue;
+        };
+        for (place, spec) in cells {
+            if w.problems.len() >= 100 {
+                break;
+            }
+            let path = format!("{sheet_path}/{}", esc(place));
+            let Some(range) = Range::parse(place.trim()) else {
+                w.err(
+                    &path,
+                    format!("\"{place}\" is not a cell or a range"),
+                    Some("write a cell such as \"B3\" or a range such as \"B3:D9\"".into()),
+                );
+                continue;
+            };
+            if range.area() > MAX_RANGE {
+                w.err(
+                    &path,
+                    format!(
+                        "\"{place}\" names {} cells; up to {MAX_RANGE} at a time",
+                        range.area()
+                    ),
+                    None,
+                );
+                continue;
+            }
+            let Some(op) = w.spec(spec, &path) else {
+                continue;
+            };
+            for row in range.r1..=range.r2 {
+                for col in range.c1..=range.c2 {
+                    let mut one = op.clone();
+                    if let Body::Formula(e) = &op.body {
+                        // A formula is moved along a range as when it is
+                        // filled down or across.
+                        match shift(e, i64::from(row - range.r1), i64::from(col - range.c1)) {
+                            Some(moved) => one.body = Body::Formula(Arc::new(moved)),
+                            None => {
+                                w.err(
+                                    &path,
+                                    "moved along the range, the formula would point outside the sheet",
+                                    None,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    w.set((si, row, col), one);
+                }
+            }
+        }
+    }
+    if !w.problems.is_empty() {
+        return Err(Error::Invalid(w.problems));
+    }
+    if w.ops.is_empty() && !w.book.pkg.changed() {
+        w.warn(
+            "",
+            "the instructions change nothing; the workbook is written as it was",
+            None,
+        );
+    }
+
+    // Cells inside array formulas, and formulas other cells share.
+    let mut explicit: BTreeMap<Key, String> = BTreeMap::new();
+    {
+        // An array formula fills its cells together: the first change that
+        // touches each.
+        let mut touched: BTreeMap<Key, (Key, Arc<str>)> = BTreeMap::new();
+        let mut broken: BTreeMap<(usize, u32), (Key, Arc<str>)> = BTreeMap::new();
+        for (key, op) in &w.ops {
+            let owner = if w.arrays.contains_key(key) {
+                Some(*key)
+            } else {
+                w.members.get(key).copied()
+            };
+            if let Some(owner) = owner {
+                touched
+                    .entry(owner)
+                    .or_insert_with(|| (*key, Arc::clone(&op.path)));
+                continue;
+            }
+            let formula = w.sheets[key.0]
+                .as_ref()
+                .and_then(|s| s.cell(key.1, key.2))
+                .and_then(|c| c.formula.as_ref());
+            if let Some(FormulaKind::SharedMaster { group, .. }) = formula.map(|f| &f.kind) {
+                broken
+                    .entry((key.0, *group))
+                    .or_insert_with(|| (*key, Arc::clone(&op.path)));
+            }
+        }
+        for (owner, (key, path)) in touched {
+            let r = w.arrays[&owner];
+            let all = (r.r1..=r.r2)
+                .all(|row| (r.c1..=r.c2).all(|col| w.ops.contains_key(&(owner.0, row, col))));
+            if !all {
+                let place = w.place(key);
+                let first = CellRef::new(owner.1, owner.2);
+                w.err(
+                    &path,
+                    format!(
+                        "{place} is one of the cells the array formula in {first} fills ({}:{})",
+                        r.first(),
+                        r.last()
+                    ),
+                    Some("change all the cells of the array formula together, or none".into()),
+                );
+            }
+        }
+        // Cells that used the formula of a changed cell get it written out.
+        let printer = Printer {
+            dialect: Dialect::File,
+            this_table: None,
+            prefix: &file_prefix,
+        };
+        let mut unreadable: BTreeMap<(usize, u32), (Key, Arc<str>)> = BTreeMap::new();
+        let mut printed = 0usize;
+        let broken_sheets: HashSet<usize> = broken.keys().map(|(s, _)| *s).collect();
+        for (si, sheet) in w.sheets.iter().enumerate() {
+            let Some(sheet) = sheet else {
+                continue;
+            };
+            if !broken_sheets.contains(&si) {
+                continue;
+            }
+            let masters = shared_formulas(sheet);
+            for c in &sheet.cells {
+                let Some(FormulaKind::SharedUse { group }) = c.formula.as_ref().map(|f| &f.kind)
+                else {
+                    continue;
+                };
+                let (Some((from, expr)), Some(cause)) =
+                    (masters.get(group), broken.get(&(si, *group)))
+                else {
+                    continue;
+                };
+                if w.ops.contains_key(&(si, c.row, c.col)) {
+                    continue;
+                }
+                let moved = expr.as_ref().and_then(|e| {
+                    shift(
+                        e,
+                        i64::from(c.row) - i64::from(from.row),
+                        i64::from(c.col) - i64::from(from.col),
+                    )
+                });
+                match moved {
+                    Some(e) => {
+                        let text = printer.print(&e);
+                        printed += text.len();
+                        if printed > MAX_NEW_BYTES {
+                            return Err(Error::Input(
+                                "the formulas that cells of the workbook share are too long to give each cell its own"
+                                    .into(),
+                            ));
+                        }
+                        explicit.insert((si, c.row, c.col), text);
+                    }
+                    None => {
+                        unreadable.insert((si, *group), cause.clone());
+                    }
+                }
+            }
+        }
+        for (key, path) in unreadable.into_values() {
+            let place = w.place(key);
+            w.err(
+                &path,
+                format!("other cells share the formula of {place}, and Heseb cannot read that formula to give each its own"),
+                None,
+            );
+        }
+    }
+    if !w.problems.is_empty() {
+        return Err(Error::Invalid(w.problems));
+    }
+
+    // ----- calculation -----
+    //
+    // First as the file stands, to see which formulas Heseb calculates as
+    // the file says. Then with the changes.
+    let has_formulas = w
+        .sheets
+        .iter()
+        .flatten()
+        .any(|s| s.cells.iter().any(|c| c.formula.is_some()))
+        || w.ops.values().any(|op| matches!(op.body, Body::Formula(_)));
+    let mut writes: Vec<BTreeMap<(u32, u32), Write>> = vec![BTreeMap::new(); w.sheets.len()];
+    let mut recalculated = 0usize;
+    let mut unchecked = 0usize;
+    let mut kept = 0usize;
+    let mut left: Vec<Key> = Vec::new();
+    let mut results: HashMap<Key, (Option<Value>, bool)> = HashMap::new();
+    if has_formulas && !w.ops.is_empty() {
+        let before = w.load(false, &HashSet::new());
+        let (distrust, unsure) = w.compare(&before);
+        drop(before);
+        let after = w.load(true, &distrust);
+        if !w.problems.is_empty() {
+            return Err(Error::Invalid(w.problems));
+        }
+        if !after.eng.circles.is_empty() {
+            // Only a circle the changes made is a mistake of the changes.
+            let on_circle: HashSet<u32> = after
+                .eng
+                .circles
+                .iter()
+                .flat_map(|c| c.formulas.iter().copied())
+                .collect();
+            let mine: Vec<(Key, Arc<str>)> = w
+                .ops
+                .iter()
+                .filter(|(k, _)| after.at.get(*k).is_some_and(|i| on_circle.contains(i)))
+                .map(|(k, op)| (*k, Arc::clone(&op.path)))
+                .collect();
+            for (key, path) in mine {
+                let place = w.place(key);
+                w.err(
+                    &path,
+                    format!("the formula in {place} needs its own result, through other cells or outright"),
+                    Some("a formula cannot use its own result".into()),
+                );
+            }
+            if !w.problems.is_empty() {
+                return Err(Error::Invalid(w.problems));
+            }
+        }
+        // New formulas.
+        for (key, op) in &w.ops {
+            if !matches!(op.body, Body::Formula(_)) {
+                continue;
+            }
+            let idx = after.at[key];
+            let f = &after.eng.formulas[idx as usize];
+            results.insert(*key, (Work::outcome(&after, *key), f.dynamic()));
+            if f.spill.is_some() {
+                let path = Arc::clone(&op.path);
+                let place = w.place(*key);
+                w.problems.push(Problem {
+                    path: path.to_string(),
+                    message: format!("the formula in {place} fills several cells; in an existing workbook Heseb sets formulas that fill one cell"),
+                    hint: Some("take one value out of the result, for example with INDEX".into()),
+                });
+            }
+        }
+        if !w.problems.is_empty() {
+            return Err(Error::Invalid(w.problems));
+        }
+        if after.eng.out_of_budget {
+            w.warn(
+                "",
+                "the workbook is too large to calculate within the bounds; formulas that could not be finished are left to Excel",
+                None,
+            );
+        }
+        // The formulas that were there: what each gives now, and what the
+        // file has stored for it.
+        struct Item {
+            key: Key,
+            new: Option<Value>,
+            stored: Option<Value>,
+            /// Whether it is a data table.
+            table: bool,
+        }
+        let mut items: Vec<Item> = Vec::new();
+        for (si, sheet) in w.sheets.iter().enumerate() {
+            let Some(sheet) = sheet else {
+                continue;
+            };
+            for c in &sheet.cells {
+                let key = (si, c.row, c.col);
+                if w.ops.contains_key(&key) {
+                    continue;
+                }
+                let Some(f) = &c.formula else {
+                    continue;
+                };
+                let new = Work::outcome(&after, key);
+                unchecked += usize::from(new.is_some() && unsure.contains(&key));
+                items.push(Item {
+                    key,
+                    new,
+                    stored: c.value.map(|_| w.cached(sheet, c)),
+                    table: matches!(f.kind, FormulaKind::DataTable { .. }),
+                });
+            }
+        }
+        // A formula Heseb cannot calculate keeps its stored result if
+        // nothing it reads has changed.
+        let mut reach = Reach {
+            eng: &after.eng,
+            exprs: &after.exprs,
+            at: &after.at,
+            hot: vec![BTreeMap::new(); w.sheets.len()],
+            marks: HashMap::with_capacity(items.len()),
+            budget: w.limits.cells.saturating_mul(8).max(1_000_000),
+        };
+        for item in &items {
+            let mark = match (&item.new, &item.stored) {
+                (Some(n), Some(s)) if same_value(n, s) => Mark::Clean,
+                (Some(_), _) => Mark::Dirty,
+                // A data table tries out other inputs; what it gives can
+                // change while everything it names gives the same.
+                (None, Some(_)) if !item.table => Mark::Open,
+                (None, _) => Mark::Dirty,
+            };
+            reach.marks.insert(item.key, mark);
+            if mark != Mark::Clean {
+                reach.hot[item.key.0].insert((item.key.1, item.key.2), Hot::Formula(item.key));
+            }
+        }
+        // The cells that array formulas fill: what each held, and what it
+        // holds now if that is known.
+        let mut filled: HashMap<Key, Vec<Key>> = HashMap::new();
+        for (member, owner) in &w.members {
+            if w.ops.contains_key(member) {
+                continue;
+            }
+            let Some(sheet) = w.sheets[member.0].as_ref() else {
+                continue;
+            };
+            let old = sheet
+                .cell(member.1, member.2)
+                .map_or(Value::Empty, |c| w.cached(sheet, c));
+            if Work::outcome(&after, *owner).is_none() {
+                if !matches!(old, Value::Empty) {
+                    filled.entry(*owner).or_default().push(*member);
+                }
+                reach.hot[member.0].insert((member.1, member.2), Hot::Formula(*owner));
+                continue;
+            }
+            let new = after
+                .eng
+                .cell(member.0 as u32, member.1, member.2)
+                .map_or(Value::Err(ErrKind::Value), scalar);
+            if !same_value(&new, &old) {
+                reach.hot[member.0].insert((member.1, member.2), Hot::Changed);
+                writes[member.0].insert(
+                    (member.1, member.2),
+                    Write::Set {
+                        content: Content::Value(new),
+                        style: None,
+                    },
+                );
+            }
+        }
+        for key in w.ops.keys() {
+            reach.hot[key.0].insert((key.1, key.2), Hot::Changed);
+        }
+        for item in &items {
+            let (si, row, col) = item.key;
+            let text = explicit.get(&item.key);
+            let keep = item.new.is_none() && item.stored.is_some() && !reach.affected(item.key, 0);
+            if keep {
+                kept += 1;
+                if let Some(t) = text {
+                    writes[si].insert((row, col), Write::Explicit(t.clone(), item.stored.clone()));
+                }
+                continue;
+            }
+            match (&item.new, &item.stored) {
+                (Some(n), Some(s)) if same_value(n, s) => {
+                    if let Some(t) = text {
+                        writes[si].insert((row, col), Write::Explicit(t.clone(), Some(n.clone())));
+                    }
+                }
+                (Some(n), _) => {
+                    recalculated += 1;
+                    writes[si].insert(
+                        (row, col),
+                        match text {
+                            Some(t) => Write::Explicit(t.clone(), Some(n.clone())),
+                            None => Write::Cached(Some(n.clone())),
+                        },
+                    );
+                }
+                (None, stored) => {
+                    left.push(item.key);
+                    if let Some(t) = text {
+                        writes[si].insert((row, col), Write::Explicit(t.clone(), None));
+                    } else if stored.is_some() {
+                        writes[si].insert((row, col), Write::Cached(None));
+                    }
+                }
+            }
+            // The other cells it fills are as unknown.
+            if item.new.is_none() {
+                for m in filled.remove(&item.key).unwrap_or_default() {
+                    writes[m.0].insert(
+                        (m.1, m.2),
+                        Write::Set {
+                            content: Content::Blank,
+                            style: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // ----- the new content itself -----
+    let mut style_book = styles::StyleBook::new();
+    let changed = w.ops.len();
+    let ops = std::mem::take(&mut w.ops);
+    let mut columns: Vec<Option<Vec<Option<u32>>>> = vec![None; w.sheets.len()];
+    for (key, op) in ops {
+        // A cell that is new takes the look of its row or its column, as
+        // it does when somebody types into it.
+        let (exists, old_style) = match w.sheets[key.0].as_ref() {
+            Some(sheet) => match sheet.cell(key.1, key.2) {
+                Some(c) => (true, c.style),
+                None => {
+                    let cols = columns[key.0].get_or_insert_with(|| column_looks(sheet));
+                    (false, default_look(sheet, cols, key.1, key.2))
+                }
+            },
+            None => (true, None),
+        };
+        let style = match op.date {
+            Some(kind) => style_book
+                .date_style(&mut w.book, old_style, kind)
+                .map_err(Error::Input)?,
+            None => None,
+        };
+        let content = match op.body {
+            Body::Blank => Content::Blank,
+            Body::Value(v) => Content::Value(v),
+            Body::Formula(e) => {
+                let table = w
+                    .book
+                    .tables
+                    .iter()
+                    .find(|t| t.sheet == key.0 && t.range.contains(CellRef::new(key.1, key.2)))
+                    .map(|t| t.name.clone());
+                let printer = Printer {
+                    dialect: Dialect::File,
+                    this_table: table.as_deref(),
+                    prefix: &file_prefix,
+                };
+                let (result, dynamic) = results.remove(&key).unwrap_or((None, false));
+                if result.is_none() {
+                    left.push(key);
+                }
+                Content::Formula {
+                    text: printer.print(&e),
+                    result,
+                    array: dynamic,
+                }
+            }
+        };
+        let style = match (&content, exists) {
+            (Content::Blank, false) => None,
+            (_, false) => style.or(old_style),
+            _ => style,
+        };
+        writes[key.0].insert((key.1, key.2), Write::Set { content, style });
+    }
+
+    // ----- writing -----
+    for (si, sheet_writes) in writes.iter().enumerate() {
+        if sheet_writes.is_empty() {
+            continue;
+        }
+        let Some(sheet) = w.sheets[si].as_ref() else {
+            continue;
+        };
+        let name = w.book.sheets[si].name.clone();
+        let text = patch::rewrite_sheet(sheet, sheet_writes)
+            .map_err(|e| Error::Input(format!("the sheet \"{name}\" cannot be changed: {e}")))?;
+        let part = w.book.sheets[si].part.clone();
+        w.book.pkg.write(&part, text.into_bytes());
+    }
+    if style_book.plain {
+        w.warn(
+            "",
+            "the workbook has no list of looks to add to: new dates show as plain numbers",
+            None,
+        );
+    }
+    style_book.finish(&mut w.book).map_err(Error::Input)?;
+    let touched = w.book.pkg.changed();
+    if touched {
+        finish_workbook(&mut w.book, has_formulas).map_err(Error::Input)?;
+    }
+    if w.book.date1904 && has_formulas && changed > 0 {
+        w.warn(
+            "",
+            "the workbook counts dates from 1904; its formulas are not calculated here and are left to Excel",
+            None,
+        );
+    }
+    if unchecked > 0 {
+        w.warn(
+            "",
+            format!("{unchecked} formula(s) could not be compared with results of the file, which has none or took them from the clock; they hold what Heseb calculated"),
+            None,
+        );
+    }
+    if kept > 0 {
+        w.warn(
+            "",
+            format!("{kept} formula(s) that Heseb does not calculate keep the results the file had: nothing they read has changed"),
+            None,
+        );
+    }
+    left.sort_unstable();
+    left.dedup();
+    if !left.is_empty() {
+        let shown: Vec<String> = left.iter().take(8).map(|k| w.place(*k)).collect();
+        let more = if left.len() > shown.len() {
+            format!(" and {} more", left.len() - shown.len())
+        } else {
+            String::new()
+        };
+        w.warn(
+            "",
+            format!(
+                "{} formula(s) carry no stored result and are calculated by Excel when it opens the file: {}{more}",
+                left.len(),
+                shown.join(", ")
+            ),
+            Some("programs that do not calculate show these cells empty".into()),
+        );
+    }
+    let xlsx = w.book.pkg.finish().map_err(Error::Output)?;
+    Ok(Edited {
+        xlsx,
+        warnings: w.warnings,
+        changed,
+        recalculated,
+        unchecked,
+        kept,
+        left_to_excel: left.len(),
+    })
+}
+
+/// The looks the columns of a sheet give their cells, by column.
+fn column_looks(sheet: &SheetIndex) -> Vec<Option<u32>> {
+    let mut out = vec![None; crate::addr::MAX_COLS as usize];
+    // Columns are listed once each; a list that says more is not followed
+    // to its end.
+    let mut room = 4 * out.len();
+    let mut r = crate::xml::Reader::new(&sheet.text);
+    while let Ok(Some((t, _))) = r.next_token() {
+        if let crate::xml::Token::Start { name, attrs, .. } = t {
+            match crate::xml::local(name) {
+                "sheetData" => break,
+                "col" => {
+                    let num = |n: &str| {
+                        crate::xml::attr(attrs, n).and_then(|v| v.trim().parse::<usize>().ok())
+                    };
+                    let (Some(min), Some(max), Some(style)) =
+                        (num("min"), num("max"), num("style"))
+                    else {
+                        continue;
+                    };
+                    let max = max.min(out.len());
+                    if min >= 1 && min <= max && max - min < room {
+                        room -= max - min + 1;
+                        for c in &mut out[min - 1..max] {
+                            *c = c.or(u32::try_from(style).ok());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The look a new cell takes: that of its row, else that of its column.
+fn default_look(sheet: &SheetIndex, cols: &[Option<u32>], row: u32, col: u32) -> Option<u32> {
+    let index = sheet.rows.binary_search_by_key(&row, |r| r.row).ok();
+    let of_row = index.and_then(|i| {
+        let attrs = sheet.slice(sheet.rows[i].attrs);
+        let custom = crate::xml::attr(attrs, "customFormat")
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        if custom {
+            crate::xml::attr(attrs, "s").and_then(|v| v.trim().parse::<u32>().ok())
+        } else {
+            None
+        }
+    });
+    of_row
+        .or_else(|| cols.get(col as usize).copied().flatten())
+        .filter(|s| *s != 0)
+}
+
+/// What the workbook as a whole needs after a change: Excel is told to
+/// calculate everything on opening, the list with the order of calculation
+/// goes, since it may name cells that hold no formula any more, and a
+/// template becomes a workbook.
+fn finish_workbook(book: &mut Book<'_>, has_formulas: bool) -> Result<(), String> {
+    let part = book.workbook_part.clone();
+    let bad = |e: crate::xml::XmlError| format!("the part {part} cannot be read: {e}");
+    if has_formulas {
+        let text = book.pkg.read_text(&part)?;
+        let new = match patch::set_attributes(&text, 1, "calcPr", &[("fullCalcOnLoad", "1")])
+            .map_err(bad)?
+        {
+            Some(t) => Some(t),
+            None => {
+                // No such element yet: it goes after the names, or after
+                // what comes before them.
+                let mut r = crate::xml::Reader::new(&text);
+                let mut after: Option<usize> = None;
+                let mut prefix = String::new();
+                while let Some((t, span)) = r.next_token().map_err(bad)? {
+                    if let crate::xml::Token::Start { name, empty, .. } = t {
+                        let depth = r.depth() - usize::from(!empty);
+                        if depth == 0 {
+                            prefix = name
+                                .rsplit_once(':')
+                                .map_or_else(String::new, |(p, _)| format!("{p}:"));
+                        }
+                        if depth == 1
+                            && matches!(
+                                crate::xml::local(name),
+                                "sheets" | "functionGroups" | "externalReferences" | "definedNames"
+                            )
+                        {
+                            after = Some(if empty {
+                                span.end
+                            } else {
+                                r.skip_element().map_err(bad)?.1
+                            });
+                        }
+                    }
+                }
+                after.map(|at| {
+                    format!(
+                        "{}<{prefix}calcPr fullCalcOnLoad=\"1\"/>{}",
+                        &text[..at],
+                        &text[at..]
+                    )
+                })
+            }
+        };
+        if let Some(new) = new {
+            book.pkg.write(&part, new.into_bytes());
+        }
+    }
+    if let Some(chain) = book.chain_part.take() {
+        book.pkg.remove(&chain);
+        let rels = crate::package::rels_of(&part);
+        if book.pkg.has(&rels) {
+            let text = book.pkg.read_text(&rels)?;
+            let new = patch::remove_elements(&text, &mut |name, attrs| {
+                name == "Relationship"
+                    && crate::xml::attr(attrs, "Type").is_some_and(|t| t.ends_with("/calcChain"))
+            })
+            .map_err(|e| format!("the part {rels} cannot be read: {e}"))?;
+            if let Some(new) = new {
+                book.pkg.write(&rels, new.into_bytes());
+            }
+        }
+        let types = "[Content_Types].xml";
+        let text = book.pkg.read_text(types)?;
+        let new = patch::remove_elements(&text, &mut |name, attrs| {
+            name == "Override"
+                && crate::xml::attr(attrs, "PartName")
+                    .is_some_and(|p| p.trim_start_matches('/').eq_ignore_ascii_case(&chain))
+        })
+        .map_err(|e| format!("the part {types} cannot be read: {e}"))?;
+        if let Some(new) = new {
+            book.pkg.write(types, new.into_bytes());
+        }
+    }
+    // A filled template is a workbook.
+    let becomes = match book.kind {
+        BookKind::Template => Some((
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        )),
+        BookKind::MacroTemplate => Some((
+            "application/vnd.ms-excel.template.macroEnabled.main+xml",
+            "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        )),
+        _ => None,
+    };
+    if let Some((from, to)) = becomes {
+        let types = "[Content_Types].xml";
+        let text = book.pkg.read_text(types)?;
+        if let Some(at) = text.find(from) {
+            let new = format!("{}{to}{}", &text[..at], &text[at + from.len()..]);
+            book.pkg.write(types, new.into_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// What an existing workbook holds, as JSON: its sheets, names and tables. A program reads this before it writes instructions.
+pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
+    let mut book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
+    let mut sheets = Vec::new();
+    for si in 0..book.sheets.len() {
+        let entry = book.sheets[si].clone();
+        if !entry.cells {
+            sheets.push(json!({ "name": entry.name, "kind": "other", "state": entry.state }));
+            continue;
+        }
+        let sheet = book.sheet(si).map_err(Error::Input)?;
+        let mut used: Option<Range> = None;
+        let mut formulas = 0usize;
+        for c in &sheet.cells {
+            if c.value.is_none() && c.formula.is_none() && c.inline.is_none() {
+                continue;
+            }
+            let at = Range::cell(CellRef::new(c.row, c.col));
+            used = Some(match used {
+                Some(u) => Range {
+                    r1: u.r1.min(at.r1),
+                    c1: u.c1.min(at.c1),
+                    r2: u.r2.max(at.r2),
+                    c2: u.c2.max(at.c2),
+                },
+                None => at,
+            });
+            formulas += usize::from(c.formula.is_some());
+        }
+        let used = used.map(|u| {
+            if u.area() == 1 {
+                CellRef::new(u.r1, u.c1).to_string()
+            } else {
+                format!("{}:{}", CellRef::new(u.r1, u.c1), CellRef::new(u.r2, u.c2))
+            }
+        });
+        sheets.push(json!({
+            "name": entry.name,
+            "kind": "cells",
+            "state": entry.state,
+            "used": used,
+            "cells": sheet.cells.len(),
+            "formulas": formulas,
+            "merged": sheet.merges.len(),
+        }));
+    }
+    let names: Vec<Json> = book
+        .names
+        .iter()
+        .filter(|n| !n.name.starts_with("_xlnm."))
+        .map(|n| {
+            json!({
+                "name": n.name,
+                "refers": n.refers,
+                "sheet": n.scope.map(|s| book.sheets[s].name.clone()),
+            })
+        })
+        .collect();
+    let tables: Vec<Json> = book
+        .tables
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "sheet": book.sheets[t.sheet].name,
+                "range": format!("{}:{}", CellRef::new(t.range.r1, t.range.c1), CellRef::new(t.range.r2, t.range.c2)),
+                "header": t.header,
+                "totals": t.totals,
+                "columns": t.columns,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "kind": match book.kind {
+            BookKind::Workbook => "workbook",
+            BookKind::Template => "template",
+            BookKind::Macros => "workbook with macros",
+            BookKind::MacroTemplate => "template with macros",
+        },
+        "dates_from_1904": book.date1904,
+        "sheets": sheets,
+        "names": names,
+        "tables": tables,
+    }))
+}
