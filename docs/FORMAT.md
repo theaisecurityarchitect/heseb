@@ -239,8 +239,9 @@ data has no dates of its own.
 then true and false; empty cells come last either way, and equal rows keep
 their order. Texts are ordered as in a dictionary: signs, digits, letters, and
 "Ä" beside "A"; hyphens and apostrophes count only where texts are the same
-without them. That Excel compares with `<` and `>` in the same order is
-assumed and has not been checked. Formulas compare texts in the same order. Languages that order their letters otherwise, such as Swedish,
+without them. Formulas compare texts in the same order;
+that Excel does so with `<` and `>` as well is assumed and has not been
+checked. Languages that order their letters otherwise, such as Swedish,
 are not told apart. Only columns with given values can be sorted by, not calculated
 ones, and a row with a formula of its own cannot be moved.
 
