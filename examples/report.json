@@ -1,0 +1,234 @@
+{
+  "heseb": 1,
+  "info": {
+    "title": "Share price report",
+    "author": "Heseb"
+  },
+  "styles": {
+    "title": {
+      "size": 18,
+      "bold": true,
+      "color": "#1f3864"
+    },
+    "head": {
+      "bold": true,
+      "fill": "#1f3864",
+      "color": "#ffffff",
+      "align": "center"
+    }
+  },
+  "sheets": [
+    {
+      "name": "Report",
+      "gridlines": false,
+      "columns": {
+        "A": 3,
+        "B": 12,
+        "C:F": 10
+      },
+      "row_heights": {
+        "2": 54
+      },
+      "rows": [
+        [],
+        [
+          null,
+          null,
+          {
+            "value": "Share price, first week of March",
+            "style": "title",
+            "valign": "middle"
+          }
+        ],
+        [],
+        [
+          null,
+          {
+            "value": "Day",
+            "style": "head"
+          },
+          {
+            "value": "Open",
+            "style": "head"
+          },
+          {
+            "value": "High",
+            "style": "head"
+          },
+          {
+            "value": "Low",
+            "style": "head"
+          },
+          {
+            "value": "Close",
+            "style": "head"
+          }
+        ],
+        [
+          null,
+          {
+            "date": "2026-03-02",
+            "format": "dd mmm"
+          },
+          101.2,
+          104.8,
+          100.4,
+          103.9
+        ],
+        [
+          null,
+          {
+            "date": "2026-03-03",
+            "format": "dd mmm"
+          },
+          103.9,
+          106.1,
+          102.7,
+          105.5
+        ],
+        [
+          null,
+          {
+            "date": "2026-03-04",
+            "format": "dd mmm"
+          },
+          105.5,
+          105.9,
+          101.3,
+          102.0
+        ],
+        [
+          null,
+          {
+            "date": "2026-03-05",
+            "format": "dd mmm"
+          },
+          102.0,
+          103.4,
+          99.8,
+          100.6
+        ],
+        [
+          null,
+          {
+            "date": "2026-03-06",
+            "format": "dd mmm"
+          },
+          100.6,
+          104.2,
+          100.1,
+          103.8
+        ],
+        [
+          null,
+          {
+            "value": "Week",
+            "bold": true
+          },
+          {
+            "formula": "=C5"
+          },
+          {
+            "formula": "=MAX(D5:D9)"
+          },
+          {
+            "formula": "=MIN(E5:E9)"
+          },
+          {
+            "formula": "=F9"
+          }
+        ]
+      ],
+      "images": [
+        {
+          "src": "logo.png",
+          "at": "B2",
+          "width": 64,
+          "alt": "A small bar chart, the logo of the report"
+        }
+      ],
+      "text_boxes": [
+        {
+          "text": "Prices in EUR at the close of trading.\nThe week ended 2.6 % higher than it began.",
+          "at": "H2",
+          "width": 300,
+          "height": 60,
+          "fill": "#fff8dc",
+          "line": "#e0c060",
+          "size": 10,
+          "align": "left middle",
+          "alt": "A note on the prices"
+        }
+      ],
+      "charts": [
+        {
+          "type": "stock",
+          "at": "H5",
+          "width": 460,
+          "height": 280,
+          "title": "Open, high, low and close",
+          "legend": false,
+          "series": [
+            {
+              "name": "Open",
+              "values": "C5:C9",
+              "categories": "B5:B9"
+            },
+            {
+              "name": "High",
+              "values": "D5:D9",
+              "categories": "B5:B9"
+            },
+            {
+              "name": "Low",
+              "values": "E5:E9",
+              "categories": "B5:B9"
+            },
+            {
+              "name": "Close",
+              "values": "F5:F9",
+              "categories": "B5:B9"
+            }
+          ],
+          "x_axis": {
+            "format": "dd mmm"
+          },
+          "y_axis": {
+            "min": 98,
+            "max": 108,
+            "format": "0"
+          },
+          "alt": "The share price day by day"
+        },
+        {
+          "type": "bar",
+          "at": "B13",
+          "width": 420,
+          "height": 240,
+          "title": "Close by day",
+          "legend": false,
+          "series": [
+            {
+              "name": "Close",
+              "values": "F5:F9",
+              "categories": "B5:B9",
+              "color": "#f4b23e",
+              "labels": {
+                "value": true,
+                "format": "0.0"
+              }
+            }
+          ],
+          "x_axis": {
+            "reverse": true
+          },
+          "y_axis": {
+            "min": 95,
+            "gridlines": false
+          },
+          "alt": "The close of each day as bars"
+        }
+      ]
+    }
+  ]
+}

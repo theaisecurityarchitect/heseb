@@ -891,6 +891,89 @@ object! {
     required(kind)
 }
 
+/// A colour, or `false` for none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paint {
+    /// Nothing is drawn.
+    None,
+    /// This colour.
+    Color(Color),
+}
+
+impl Decode for Paint {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(false) => Some(Self::None),
+            Value::String(s) if s == "none" => Some(Self::None),
+            Value::Bool(true) => {
+                cx.expected("a colour or false", v);
+                None
+            }
+            _ => Color::decode(v, cx).map(Self::Color),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [Color::schema(defs), { "const": false }, { "const": "none" }] })
+    }
+}
+
+object! {
+    /// A picture on a sheet: PNG, JPEG, GIF or BMP.
+    pub struct Image {
+        /// The name of a file handed over by the caller, or a `data:` address with base64 content. Heseb opens no files and no web addresses on its own.
+        pub src: String,
+        /// The cell its top left corner stands in. By default A1.
+        pub at: Option<String>,
+        /// The width in pixels. By default the picture's own; with only a height given it follows from that.
+        pub width: Option<f64>,
+        /// The height in pixels. By default it follows from the width.
+        pub height: Option<f64>,
+        /// A description for people who cannot see the picture. Give "" for a picture that is only decoration.
+        pub alt: Option<String>,
+        /// Where a click on the picture leads: an address starting with https://, http:// or mailto:, or a place in the workbook such as "#Budget!A1".
+        pub link: Option<Link>,
+    }
+    required(src)
+}
+
+object! {
+    /// A box with text that floats above the cells.
+    pub struct TextBox {
+        /// The text. Lines are parted by "\n".
+        pub text: String,
+        /// The cell its top left corner stands in. By default A1.
+        pub at: Option<String>,
+        /// The width in pixels.
+        pub width: f64 = 240.0,
+        /// The height in pixels.
+        pub height: f64 = 96.0,
+        /// The font family.
+        pub font: Option<String>,
+        /// The font size in points.
+        pub size: Option<f64>,
+        /// Whether the text is bold.
+        pub bold: bool,
+        /// Whether the text is italic.
+        pub italic: bool,
+        /// Whether the text is underlined.
+        pub underline: bool,
+        /// The colour of the text.
+        pub color: Option<Color>,
+        /// The colour inside the box, or false for a box one can see through. By default white.
+        pub fill: Option<Paint>,
+        /// The colour of the line around the box, or false for none.
+        pub line: Option<Paint>,
+        /// The width of the line in points, from 0.25 to 100.
+        pub line_width: Option<f64>,
+        /// Where the text stands in the box: "left", "center", "right", and "top", "middle", "bottom".
+        pub align: Option<crate::style::Align>,
+        /// A description for people who cannot see the box.
+        pub alt: Option<String>,
+    }
+    required(text)
+}
+
 /// Whether and how a sheet is hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Hidden {
@@ -942,6 +1025,10 @@ object! {
         pub tables: Vec<Table>,
         /// Charts.
         pub charts: Vec<Chart>,
+        /// Pictures.
+        pub images: Vec<Image>,
+        /// Boxes with text that float above the cells.
+        pub text_boxes: Vec<TextBox>,
         /// Rules for what people may type into cells.
         pub validations: Vec<Validation>,
         /// Looks that depend on the values of cells.

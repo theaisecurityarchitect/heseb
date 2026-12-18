@@ -524,3 +524,159 @@ fn made_up_workbooks_never_panic() {
         "{written} of 600 were written"
     );
 }
+
+/// Small files that pass for pictures of each kind.
+fn sample_pictures() -> Vec<Vec<u8>> {
+    let png = heseb::files::base64(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+    )
+    .expect("base64");
+    let mut gif = b"GIF89a".to_vec();
+    gif.extend([0x20, 0x03, 0x58, 0x02]);
+    gif.resize(40, 0);
+    let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
+    jpeg.extend(b"JFIF\0");
+    jpeg.extend([1, 1, 1, 0x01, 0x2c, 0x01, 0x2c, 0, 0]);
+    jpeg.extend([0xff, 0xc0, 0x00, 0x11, 8, 0x01, 0xe0, 0x02, 0x80, 3]);
+    jpeg.resize(39, 0);
+    jpeg.extend([0xff, 0xda, 0x00, 0x02, 0, 0, 0xff, 0xd9]);
+    let mut bmp = b"BM".to_vec();
+    bmp.resize(18, 0);
+    bmp.extend(10i32.to_le_bytes());
+    bmp.extend((-20i32).to_le_bytes());
+    bmp.resize(40, 0);
+    vec![png, gif, jpeg, bmp]
+}
+
+#[test]
+fn broken_pictures_never_panic() {
+    let json = sheet(r#""images": [{ "src": "p", "at": "B2" }, { "src": "p", "width": 50 }]"#);
+    let limits = Limits::default();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut written = 0;
+    for sample in sample_pictures() {
+        // The sample itself is good.
+        let mut files = heseb::Files::new();
+        assert!(files.insert("p", sample.clone()));
+        heseb::render_with_files(&json, &files, &limits).unwrap_or_else(|e| panic!("{e}"));
+        let mut cases: Vec<Vec<u8>> = (0..sample.len()).map(|n| sample[..n].to_vec()).collect();
+        for i in 0..sample.len() {
+            for flip in [0xff, 0x80, 0x01] {
+                let mut m = sample.clone();
+                m[i] ^= flip;
+                cases.push(m);
+            }
+        }
+        for _ in 0..400 {
+            let mut m = sample.clone();
+            for _ in 0..1 + next() % 4 {
+                let at = (next() % m.len() as u64) as usize;
+                m[at] = next() as u8;
+            }
+            if next() % 3 == 0 {
+                m.truncate((next() % (m.len() as u64 + 1)) as usize);
+            }
+            cases.push(m);
+        }
+        for case in cases {
+            let mut files = heseb::Files::new();
+            files.insert("p", case);
+            match heseb::render_with_files(&json, &files, &limits) {
+                Ok(r) => {
+                    assert!(r.xlsx.starts_with(b"PK"));
+                    written += 1;
+                }
+                // The writer behind Heseb never has to turn down a picture
+                // that Heseb's own check let through.
+                Err(Error::Output(e)) => panic!("the writer refused a picture: {e}"),
+                Err(_) => {}
+            }
+        }
+    }
+    assert!(written > 100, "{written}");
+}
+
+#[test]
+fn pictures_and_text_boxes_are_bounded() {
+    let few = Limits {
+        drawings: 3,
+        ..Limits::default()
+    };
+    let boxes = [r#"{ "text": "x" }"#; 4].join(",");
+    let p = problems(&sheet(&format!(r#""text_boxes": [{boxes}]"#)), &few);
+    assert!(p.contains("up to 3 pictures and text boxes"), "{p}");
+
+    let png = sample_pictures().remove(0);
+    let small = Limits {
+        picture_bytes: png.len() * 2,
+        ..Limits::default()
+    };
+    let mut files = heseb::Files::new();
+    files.insert("p", png);
+    let three = sheet(r#""images": [{ "src": "p" }, { "src": "p" }, { "src": "p" }]"#);
+    match heseb::render_with_files(&three, &files, &small) {
+        Err(Error::Invalid(p)) => assert!(p[0].message.contains("bytes together"), "{p:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    for (body, want) in [
+        (
+            r#""text_boxes": [{ "text": "x", "width": 1e9 }]"#,
+            "from 8 to 10000 pixels",
+        ),
+        (
+            r#""text_boxes": [{ "text": "x", "height": -5 }]"#,
+            "from 8 to 10000 pixels",
+        ),
+        (
+            r#""text_boxes": [{ "text": "x", "size": 0 }]"#,
+            "from 1 to 409 points",
+        ),
+        (
+            r#""text_boxes": [{ "text": "x", "line_width": 1000 }]"#,
+            "from 0.25 to 100 points",
+        ),
+        (
+            r#""text_boxes": [{ "text": "x", "align": "justify" }]"#,
+            "\"left\", \"center\" or \"right\"",
+        ),
+        (
+            r#""text_boxes": [{ "text": "x", "fill": true }]"#,
+            "a colour or false",
+        ),
+        (
+            r#""text_boxes": [{ "text": "x", "at": "A0" }]"#,
+            "is not a cell",
+        ),
+        (
+            r#""text_boxes": [{ "text": "x", "colour": "red" }]"#,
+            "colour",
+        ),
+        (r#""text_boxes": [{ "at": "A1" }]"#, "text"),
+    ] {
+        let p = problems(&sheet(body), &Limits::default());
+        assert!(p.contains(want), "{body}: {p}");
+    }
+    // Text that tries to break out of the XML stays text.
+    let r = heseb::render(
+        &sheet(r#""text_boxes": [{ "text": "</a:t><evil/>\u0000\u0007 ]]>", "alt": "\"><x" }]"#),
+        &Limits::default(),
+    )
+    .expect("a workbook");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&r.xlsx[..])).expect("zip");
+    let mut d = String::new();
+    std::io::Read::read_to_string(
+        &mut zip.by_name("xl/drawings/drawing1.xml").expect("drawing"),
+        &mut d,
+    )
+    .expect("text");
+    assert!(!d.contains("<evil/>") && d.contains("&lt;evil/&gt;"), "{d}");
+    assert!(!d.contains('\u{0}') && !d.contains('\u{7}'));
+    assert!(d.contains("descr=\"&quot;&gt;&lt;x\""), "{d}");
+}

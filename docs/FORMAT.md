@@ -235,6 +235,66 @@ A series has `name` (a text, or a cell as `"=Data!B1"`), `values`,
 `column` chart makes a combined chart), `axis`, `color`, `line_width`,
 `smooth`, `markers`, `labels` and `trendline`.
 
+`x_axis` is always the axis of the categories and `y_axis` that of the
+values, also in a `bar` chart, where the categories run up the side.
+
+A `stock` chart takes three series in the order high, low, close, or four in
+the order open, high, low, close. It draws a line from high to low for every
+category; with three series the close is marked, with four a bar runs from
+open to close. If the categories are dates, the axis is a date axis.
+
+Bubble charts are not available yet.
+
+## Pictures
+
+```json
+"images": [
+  { "src": "logo.png", "at": "F1", "width": 160, "alt": "The company logo" },
+  { "src": "data:image/png;base64,iVBORw0KGgo...", "at": "A20", "alt": "" }
+]
+```
+
+A picture is a PNG, JPEG, GIF or BMP. `src` is the name of a file the caller
+handed over (`--file` on the command line, `Files` in the library), or a
+`data:` address with the file in base64. Heseb never opens a file or a web
+address because the JSON names it; a name that was not handed over is an
+error. What kind of picture a file is, is told from its content, not from
+its name.
+
+| Property | Meaning |
+| --- | --- |
+| `src` | The name of a file handed over, or a `data:` address. |
+| `at` | The cell of the top left corner. By default A1. |
+| `width`, `height` | The size in pixels. With one of them the other follows from the picture's shape; with none the picture has its own size. |
+| `alt` | A description for people who cannot see the picture; `""` marks a picture that is only decoration. |
+| `link` | Where a click leads, as for a cell. |
+
+The file is stored as it is, byte for byte, and once, however often it is
+used.
+
+## Text boxes
+
+```json
+"text_boxes": [
+  { "text": "All amounts in EUR.\nAs of 31 March.", "at": "H2", "width": 220, "height": 60,
+    "fill": "#fff8dc", "line": false, "align": "center middle" }
+]
+```
+
+A text box floats above the cells.
+
+| Property | Meaning |
+| --- | --- |
+| `text` | The text. `\n` starts a new line. |
+| `at`, `width`, `height` | The cell of the top left corner, and the size in pixels (240 by 96 by default). |
+| `font`, `size`, `bold`, `italic`, `underline`, `color` | The look of the text. |
+| `fill` | The colour inside, or `false` for a box one can see through. |
+| `line`, `line_width` | The colour of the line around, or `false` for none, and its width in points. |
+| `align` | `left`, `center` or `right`, and `top`, `middle` or `bottom`. |
+| `alt` | A description for people who cannot see the box. |
+
+Other shapes are not available yet.
+
 ## Rules for input
 
 `validations` on a sheet say what people may type into cells.
@@ -336,7 +396,8 @@ the content of the file stays readable.
 ## Limits
 
 A workbook may have up to 1000 sheets, 4 million cells with content, 1000
-tables and 500 charts; a cell holds up to 32767 characters and a formula up
+tables, 500 charts and 2000 pictures and text boxes; pictures may come to
+256 MB together; a cell holds up to 32767 characters and a formula up
 to 8192. The input may be 64 MB. The calculation stops after a fixed number
 of steps; what is left is calculated by Excel. A program that uses the
 library can set its own limits.

@@ -5,6 +5,8 @@ pub mod build;
 pub mod color;
 pub mod date;
 pub mod decode;
+pub mod embedded;
+pub mod files;
 pub mod formula;
 pub mod model;
 pub mod numfmt;
@@ -13,6 +15,7 @@ pub mod write;
 
 pub use build::{Limits, Plan};
 pub use decode::Problem;
+pub use files::Files;
 pub use model::Workbook;
 
 /// The deepest nesting of JSON values read.
@@ -182,14 +185,28 @@ pub fn parse(json: &str, limits: &Limits) -> Result<Workbook, Error> {
 /// Reads a workbook description, places everything, and checks and
 /// calculates the formulas.
 pub fn plan(json: &str, limits: &Limits) -> Result<Plan, Error> {
+    plan_with_files(json, &Files::new(), limits)
+}
+
+/// Like [`plan`]; `files` are the pictures the workbook may name.
+pub fn plan_with_files(json: &str, files: &Files, limits: &Limits) -> Result<Plan, Error> {
     let wb = parse(json, limits)?;
-    plan_workbook(&wb, limits)
+    plan_workbook_with_files(&wb, files, limits)
 }
 
 /// Places everything of a workbook, and checks and calculates the formulas.
 pub fn plan_workbook(wb: &Workbook, limits: &Limits) -> Result<Plan, Error> {
+    plan_workbook_with_files(wb, &Files::new(), limits)
+}
+
+/// Like [`plan_workbook`]; `files` are the pictures the workbook may name.
+pub fn plan_workbook_with_files(
+    wb: &Workbook,
+    files: &Files,
+    limits: &Limits,
+) -> Result<Plan, Error> {
     let mut cx = decode::Cx::new(MAX_DEPTH);
-    let plan = build::build(wb, limits, &mut cx);
+    let plan = build::build(wb, limits, files, &mut cx);
     let problems = cx.finish();
     match plan {
         Some(plan) if problems.is_empty() => Ok(plan),
@@ -223,7 +240,13 @@ pub struct Rendered {
 
 /// Makes an XLSX file from a workbook description in JSON.
 pub fn render(json: &str, limits: &Limits) -> Result<Rendered, Error> {
-    let plan = plan(json, limits)?;
+    render_with_files(json, &Files::new(), limits)
+}
+
+/// Like [`render`]; `files` are the pictures the workbook may name. Heseb
+/// opens no files itself.
+pub fn render_with_files(json: &str, files: &Files, limits: &Limits) -> Result<Rendered, Error> {
+    let plan = plan_with_files(json, files, limits)?;
     render_plan(&plan)
 }
 

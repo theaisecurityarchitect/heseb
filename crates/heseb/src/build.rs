@@ -32,7 +32,9 @@ use crate::model::{
 use crate::numfmt;
 use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpec};
 
+mod drawings;
 mod extras;
+pub use drawings::{PlanImage, PlanTextBox};
 pub use extras::{
     Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
     PlanSparkline, PlanValidation, ValidationRule,
@@ -55,6 +57,10 @@ pub struct Limits {
     pub charts: usize,
     /// The most series in a chart.
     pub series: usize,
+    /// The most pictures and text boxes in the workbook.
+    pub drawings: usize,
+    /// The most bytes of all pictures placed, counted once per place.
+    pub picture_bytes: usize,
     /// The most defined names.
     pub names: usize,
     /// The most different looks of cells.
@@ -76,6 +82,8 @@ impl Default for Limits {
             tables: 1000,
             charts: 500,
             series: 255,
+            drawings: 2000,
+            picture_bytes: 256 << 20,
             names: 5000,
             styles: 4000,
             calc_steps: DEFAULT_MAX_STEPS,
@@ -347,6 +355,10 @@ pub struct PlanSheet {
     pub tables: Vec<PlanTable>,
     /// The charts.
     pub charts: Vec<PlanChart>,
+    /// The pictures.
+    pub images: Vec<PlanImage>,
+    /// The text boxes.
+    pub text_boxes: Vec<PlanTextBox>,
     /// What stays in place while the rest scrolls.
     pub freeze: Freeze,
     /// The zoom in per cent.
@@ -491,13 +503,21 @@ struct Builder<'a> {
     taken_names: HashSet<String>,
     tables: usize,
     charts: usize,
+    drawings: usize,
+    picture_bytes: usize,
+    files: &'a crate::files::Files,
     stripped: bool,
     link_style: u32,
 }
 
 /// Builds the plan of a workbook. Problems go to `cx`; with any problem
 /// there is no plan.
-pub fn build(wb: &Workbook, limits: &Limits, cx: &mut Cx) -> Option<Plan> {
+pub fn build(
+    wb: &Workbook,
+    limits: &Limits,
+    files: &crate::files::Files,
+    cx: &mut Cx,
+) -> Option<Plan> {
     let before = cx.count();
     if wb.heseb != crate::model::FORMAT_VERSION {
         cx.error_at(
@@ -541,6 +561,9 @@ pub fn build(wb: &Workbook, limits: &Limits, cx: &mut Cx) -> Option<Plan> {
         taken_names: HashSet::new(),
         tables: 0,
         charts: 0,
+        drawings: 0,
+        picture_bytes: 0,
+        files,
         stripped: false,
         link_style: 0,
     };
@@ -1397,6 +1420,7 @@ impl Builder<'_> {
         }
         for si in 0..wb.sheets.len() {
             self.sheet_extras(si);
+            self.sheet_drawings(si);
         }
         for si in 0..wb.sheets.len() {
             self.widths(si);

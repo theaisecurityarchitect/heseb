@@ -12,8 +12,9 @@ fn parts(bytes: &[u8]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).expect("an entry");
-        let mut text = String::new();
-        f.read_to_string(&mut text).expect("text");
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).expect("content");
+        let text = String::from_utf8_lossy(&data).into_owned();
         let name = f.name().expect("a name").into_owned();
         out.insert(name, text);
     }
@@ -187,14 +188,19 @@ fn charts_point_at_their_cells() {
 
 #[test]
 fn examples_render_without_warnings() {
-    for name in ["budget", "invoices", "dashboard"] {
-        let r = heseb::render(&example(name), &Limits::default())
+    let mut files = heseb::Files::new();
+    let logo = format!("{}/../../examples/logo.png", env!("CARGO_MANIFEST_DIR"));
+    assert!(files.insert("logo.png", std::fs::read(logo).expect("the logo")));
+    for name in ["budget", "invoices", "dashboard", "report"] {
+        let r = heseb::render_with_files(&example(name), &files, &Limits::default())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(r.warnings.is_empty(), "{name}: {:?}", r.warnings);
         assert!(r.calculated, "{name}");
         for (part, text) in parts(&r.xlsx) {
             assert!(
-                text.starts_with("<?xml") || text.starts_with("<xml"),
+                text.starts_with("<?xml")
+                    || text.starts_with("<xml")
+                    || part.starts_with("xl/media/"),
                 "{name}: {part}"
             );
         }
@@ -411,4 +417,284 @@ fn outlines_and_properties() {
         "{s}"
     );
     assert!(s.contains("<col min=\"2\" max=\"3\"") && s.contains("outlineLevel=\"1\""));
+}
+
+/// Renders one chart over a small block of numbers and gives its XML.
+fn chart_xml(chart: &str) -> String {
+    let json = format!(
+        r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [
+            ["Month", "Open", "High", "Low", "Close"],
+            ["Jan", 10, 14, 9, 12], ["Feb", 12, 15, 11, 13], ["Mar", 13, 18, 12, 17]
+        ], "charts": [{chart}] }}] }}"##
+    );
+    let r = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{chart}: {e}"));
+    assert!(r.warnings.is_empty(), "{chart}: {:?}", r.warnings);
+    let p = parts(&r.xlsx);
+    assert!(p["xl/drawings/drawing1.xml"].contains("<xdr:graphicFrame"));
+    p["xl/charts/chart1.xml"].clone()
+}
+
+#[test]
+fn every_kind_of_chart() {
+    for (kind, tag) in [
+        ("column", "<c:barDir val=\"col\"/>"),
+        ("bar", "<c:barDir val=\"bar\"/>"),
+        ("line", "<c:lineChart>"),
+        ("area", "<c:areaChart>"),
+        ("pie", "<c:pieChart>"),
+        ("doughnut", "<c:doughnutChart>"),
+        ("radar", "<c:radarChart>"),
+    ] {
+        let c = chart_xml(&format!(r#"{{ "type": "{kind}", "data": "A1:B4" }}"#));
+        assert!(c.contains(tag), "{kind}: {c}");
+        assert!(c.contains("<c:f>S!$B$2:$B$4</c:f>"), "{kind}: {c}");
+        assert!(c.contains("<c:f>S!$A$2:$A$4</c:f>"), "{kind}: {c}");
+        // The numbers are stored with the chart.
+        assert!(
+            c.contains("<c:v>12</c:v>") && c.contains("<c:v>Feb</c:v>"),
+            "{kind}: {c}"
+        );
+    }
+    let c = chart_xml(
+        r#"{ "type": "scatter", "series": [{ "name": "Close by open", "values": "E2:E4", "categories": "B2:B4" }] }"#,
+    );
+    assert!(c.contains("<c:scatterChart>"));
+    assert!(c.contains("<c:xVal>") && c.contains("<c:yVal>"));
+    assert!(c.contains("<c:f>S!$B$2:$B$4</c:f>") && c.contains("<c:f>S!$E$2:$E$4</c:f>"));
+
+    let c = chart_xml(
+        r#"{ "type": "stock", "series": [
+            { "name": "High", "values": "C2:C4", "categories": "A2:A4" },
+            { "name": "Low", "values": "D2:D4", "categories": "A2:A4" },
+            { "name": "Close", "values": "E2:E4", "categories": "A2:A4" }] }"#,
+    );
+    assert!(c.contains("<c:stockChart>") && c.contains("<c:hiLowLines"));
+    assert_eq!(c.matches("<c:ser>").count(), 3);
+    // The series are points on the lines from high to low: no lines of
+    // their own, and only the close is marked.
+    assert_eq!(
+        c.matches("<c:spPr><a:ln><a:noFill/></a:ln></c:spPr><c:marker>")
+            .count(),
+        3,
+        "{c}"
+    );
+    assert_eq!(c.matches("<c:symbol val=\"none\"/>").count(), 2, "{c}");
+    assert!(c.contains("<c:symbol val=\"dot\"/>"), "{c}");
+    // Names of months are texts, not days.
+    assert!(c.contains("<c:catAx>") && !c.contains("<c:dateAx>"), "{c}");
+    let c = chart_xml(
+        r#"{ "type": "stock", "series": [
+            { "name": "Open", "values": "B2:B4", "categories": "A2:A4" },
+            { "name": "High", "values": "C2:C4", "categories": "A2:A4" },
+            { "name": "Low", "values": "D2:D4", "categories": "A2:A4" },
+            { "name": "Close", "values": "E2:E4", "categories": "A2:A4" }] }"#,
+    );
+    assert!(
+        c.contains("<c:upDownBars>") && c.contains("<c:hiLowLines"),
+        "{c}"
+    );
+    assert_eq!(c.matches("<c:symbol val=\"none\"/>").count(), 4, "{c}");
+
+    // Stacking.
+    let c = chart_xml(r#"{ "type": "column", "data": "A1:C4", "stacked": true }"#);
+    assert!(c.contains("<c:grouping val=\"stacked\"/>") && c.contains("<c:overlap val=\"100\"/>"));
+    let c = chart_xml(r#"{ "type": "area", "data": "A1:C4", "stacked": "percent" }"#);
+    assert!(c.contains("<c:grouping val=\"percentStacked\"/>"));
+}
+
+#[test]
+fn combined_charts_axes_and_labels() {
+    let c = chart_xml(
+        r##"{ "type": "column", "title": "Open and close",
+            "series": [
+              { "name": "=S!B1", "values": "B2:B4", "categories": "A2:A4", "color": "#336699",
+                "labels": { "value": true, "position": "inside-end" } },
+              { "name": "Close", "values": "E2:E4", "categories": "A2:A4", "type": "line",
+                "axis": "secondary", "markers": true, "line_width": 2.5,
+                "trendline": { "type": "linear" } }
+            ],
+            "x_axis": { "title": "Month" },
+            "y_axis": { "title": "Open", "min": 0, "max": 20, "step": 5, "format": "0.0" },
+            "y2_axis": { "title": "Close", "gridlines": false },
+            "legend": "bottom", "alt": "Open and close by month" }"##,
+    );
+    assert!(
+        c.contains("<c:barChart>") && c.contains("<c:lineChart>"),
+        "{c}"
+    );
+    assert!(c.contains("<a:t>Open and close</a:t>"));
+    assert!(c.contains("<c:f>S!$B$1</c:f>") && c.contains("<c:v>Close</c:v>"));
+    assert!(c.contains("<a:srgbClr val=\"336699\"/>"));
+    assert!(c.contains("<c:showVal val=\"1\"/>") && c.contains("<c:dLblPos val=\"inEnd\"/>"));
+    assert!(c.contains("<c:trendlineType val=\"linear\"/>"));
+    assert!(c.contains("<a:ln w=\"31750\""), "{c}");
+    assert!(c.contains("<c:min val=\"0\"/>") && c.contains("<c:max val=\"20\"/>"));
+    assert!(c.contains("<c:majorUnit val=\"5\"/>"));
+    assert!(c.contains("formatCode=\"0.0\""));
+    assert!(c.contains("<a:t>Month</a:t>") && c.contains("<a:t>Open</a:t>"));
+    assert!(c.contains("<c:legendPos val=\"b\"/>"));
+    // Two value axes, the second crossing at the far end.
+    assert_eq!(c.matches("<c:valAx>").count(), 2, "{c}");
+    assert!(c.contains("<c:crosses val=\"max\"/>"));
+
+    let c = chart_xml(
+        r#"{ "type": "pie", "data": "A1:B4", "legend": false,
+            "labels": { "percent": true, "category": true } }"#,
+    );
+    assert!(!c.contains("<c:legend>"));
+    assert!(c.contains("<c:showPercent val=\"1\"/>") && c.contains("<c:showCatName val=\"1\"/>"));
+    let c = chart_xml(
+        r#"{ "type": "bar", "data": "A1:B4", "x_axis": { "reverse": true }, "y_axis": { "log": true } }"#,
+    );
+    // In a bar chart too, "x_axis" is the axis of the categories and
+    // "y_axis" that of the values.
+    let cat = &c[c.find("<c:catAx>").expect("catAx")..c.find("</c:catAx>").expect("catAx")];
+    let val = &c[c.find("<c:valAx>").expect("valAx")..c.find("</c:valAx>").expect("valAx")];
+    assert!(cat.contains("<c:orientation val=\"maxMin\"/>"), "{cat}");
+    assert!(
+        val.contains("<c:logBase val=\"10\"/>") && val.contains("<c:majorGridlines/>"),
+        "{val}"
+    );
+    assert!(!cat.contains("<c:majorGridlines/>"), "{cat}");
+}
+
+/// A PNG of one pixel.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+#[test]
+fn pictures_and_text_boxes() {
+    let png = heseb::files::base64(PNG).expect("base64");
+    let mut files = heseb::Files::new();
+    assert!(files.insert("logo.png", png.clone()));
+    let json = format!(
+        r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [["x"]],
+            "images": [
+              {{ "src": "logo.png", "at": "C2", "width": 120, "alt": "The logo", "link": "https://example.com/" }},
+              {{ "src": "data:image/png;base64,{PNG}", "at": "C10", "width": 30, "height": 20, "alt": "" }}
+            ],
+            "text_boxes": [
+              {{ "text": "Note <1> & more\nsecond line", "at": "F2", "width": 200, "height": 80,
+                 "bold": true, "size": 14, "color": "#aa0000", "fill": "#ffffcc", "line": false,
+                 "align": "center middle", "alt": "A note" }}
+            ] }}] }}"##
+    );
+    let r = heseb::render_with_files(&json, &files, &Limits::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let raw = {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&r.xlsx[..])).expect("zip");
+        let mut f = zip.by_name("xl/media/image1.png").expect("the picture");
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).expect("content");
+        data
+    };
+    assert_eq!(raw, png, "the picture is stored byte for byte");
+    let p = parts(&r.xlsx);
+    // The same picture twice is stored once.
+    assert!(!p.contains_key("xl/media/image2.png"));
+    let d = &p["xl/drawings/drawing1.xml"];
+    assert_eq!(d.matches("<xdr:pic>").count(), 2, "{d}");
+    assert!(d.contains("descr=\"The logo\""), "{d}");
+    assert!(d.contains("<adec:decorative"), "{d}");
+    // 120 by 120 pixels and 30 by 20, in EMU.
+    assert!(d.contains("<a:ext cx=\"1143000\" cy=\"1143000\"/>"), "{d}");
+    assert!(d.contains("<a:ext cx=\"285750\" cy=\"190500\"/>"), "{d}");
+    assert!(d.contains("<xdr:col>2</xdr:col>") && d.contains("<xdr:row>1</xdr:row>"));
+    assert!(d.contains("<a:hlinkClick"));
+    assert!(p["xl/drawings/_rels/drawing1.xml.rels"].contains("Target=\"https://example.com/\""));
+    assert!(d.contains("txBox=\"1\""), "{d}");
+    assert!(d.contains("Note &lt;1&gt; &amp; more"), "{d}");
+    assert!(d.contains("second line"));
+    assert!(d.contains("<a:srgbClr val=\"FFFFCC\"/>") && d.contains("<a:srgbClr val=\"AA0000\"/>"));
+    assert!(d.contains("sz=\"1400\"") && d.contains("b=\"1\""));
+    assert!(
+        d.contains("anchor=\"ctr\"") && d.contains("algn=\"ctr\""),
+        "{d}"
+    );
+    assert!(d.contains("descr=\"A note\""));
+    assert!(p["[Content_Types].xml"].contains("Extension=\"png\""));
+}
+
+#[test]
+fn pictures_that_are_turned_down() {
+    let problems = |images: &str| -> String {
+        let json =
+            format!(r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "images": [{images}] }}] }}"##);
+        let mut files = heseb::Files::new();
+        files.insert("logo.png", heseb::files::base64(PNG).expect("base64"));
+        files.insert(
+            "notes.txt",
+            b"just some text, not a picture at all".to_vec(),
+        );
+        match heseb::render_with_files(&json, &files, &Limits::default()) {
+            Ok(_) => panic!("expected problems for {images}"),
+            Err(e) => e.to_string(),
+        }
+    };
+    let p = problems(r#"{ "src": "logo.pgn" }"#);
+    assert!(
+        p.contains("/sheets/0/images/0/src") && p.contains("logo.png"),
+        "{p}"
+    );
+    // No file of the machine is ever opened, and no address fetched.
+    for src in [
+        "/etc/passwd",
+        "../../secret.png",
+        "https://example.com/a.png",
+        "file:///etc/hosts",
+    ] {
+        let p = problems(&format!(r#"{{ "src": "{src}" }}"#));
+        assert!(p.contains("there is no file named"), "{p}");
+    }
+    let p = problems(r#"{ "src": "notes.txt" }"#);
+    assert!(p.contains("not a PNG, JPEG, GIF or BMP"), "{p}");
+    let p = problems(r#"{ "src": "data:image/png;base64,@@@" }"#);
+    assert!(p.contains("not base64"), "{p}");
+    let p = problems(r#"{ "src": "data:image/png,abc" }"#);
+    assert!(p.contains("base64"), "{p}");
+    let p = problems(
+        r#"{ "src": "data:image/svg+xml;base64,PHN2Zy8+PHN2Zy8+PHN2Zy8+PHN2Zy8+PHN2Zy8+PHN2Zy8+" }"#,
+    );
+    assert!(p.contains("not a PNG, JPEG, GIF or BMP"), "{p}");
+    let p = problems(r#"{ "src": "logo.png", "width": 0 }"#);
+    assert!(p.contains("from 1 to 10000 pixels"), "{p}");
+    let p = problems(r#"{ "src": "logo.png", "at": "ZZZZ1" }"#);
+    assert!(p.contains("is not a cell"), "{p}");
+    let p = problems(r#"{ "src": "logo.png", "link": "javascript:alert(1)" }"#);
+    assert!(p.contains("/images/0/link"), "{p}");
+}
+
+#[test]
+fn a_chart_workbook_for_other_documents() {
+    use heseb::embedded::{Label, Series, chart_book};
+    let cats: Vec<Label> = ["Jan", "Feb", "<Mar>"]
+        .iter()
+        .map(|t| Label::Text((*t).to_owned()))
+        .collect();
+    let series = [
+        Series {
+            name: "Sales & more".into(),
+            values: vec![Some(10.0), None, Some(12.5)],
+        },
+        Series {
+            name: "007".into(),
+            values: vec![Some(-1.0), Some(0.0), Some(1e12)],
+        },
+    ];
+    let book = chart_book(&cats, &series).expect("a workbook");
+    let p = parts(&book.xlsx);
+    assert!(p["xl/workbook.xml"].contains("<sheet name=\"Sheet1\""));
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(s.contains("<dimension ref=\"A1:C4\"/>"), "{s}");
+    assert!(!s.contains("<c r=\"A1\""));
+    // Names and categories are texts, also the one that looks like a number.
+    for at in ["B1", "C1", "A2", "A4"] {
+        assert!(cell(s, at).contains("t=\"s\""), "{at}");
+    }
+    assert!(cell(s, "B2").contains("<v>10</v>"));
+    assert!(!s.contains("<c r=\"B3\""), "a gap stays empty");
+    assert!(cell(s, "B4").contains("<v>12.5</v>"));
+    assert!(cell(s, "C4").contains("<v>1000000000000</v>"));
+    let strings = &p["xl/sharedStrings.xml"];
+    assert!(strings.contains("Sales &amp; more") && strings.contains("&lt;Mar&gt;"));
+    assert!(strings.contains("<t>007</t>"));
 }

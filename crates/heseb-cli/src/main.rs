@@ -7,13 +7,16 @@ const USAGE: &str = "\
 heseb - write Excel workbooks from JSON
 
 Usage:
-  heseb render <input.json> -o <output.xlsx> [--json]
-  heseb check  <input.json> [--json]
+  heseb render <input.json> -o <output.xlsx> [--file [name=]<file>]... [--json]
+  heseb check  <input.json> [--file [name=]<file>]... [--json]
   heseb schema
 
 <input.json> may be - to read standard input; -o - writes to standard output.
 check reads the workbook, checks every formula and calculates it, and
 writes nothing.
+--file hands over a picture the workbook may name, under its file name or
+under the name in front of \"=\". Heseb reads no other files and never uses
+the network.
 --json prints problems and warnings as JSON for programs that correct
 their own workbooks.
 
@@ -21,6 +24,21 @@ Exit status: 0 success, 1 the workbook has problems, 2 wrong usage or a file err
 
 /// The largest file read.
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Prints to standard output. A reader that has gone away is no reason
+/// to crash.
+fn out(text: &str) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{text}");
+    let _ = o.flush();
+}
+
+/// Prints to standard error, in the same forgiving way.
+macro_rules! err {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
 
 fn read_input(path: &str) -> Result<String, String> {
     let mut buf = Vec::new();
@@ -46,6 +64,7 @@ struct Args {
     input: Option<String>,
     output: Option<String>,
     json: bool,
+    files: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -56,11 +75,15 @@ fn parse_args() -> Result<Args, String> {
         input: None,
         output: None,
         json: false,
+        files: Vec::new(),
     };
     while let Some(a) = args.next() {
         match a.as_str() {
             "-o" | "--output" => out.output = Some(args.next().ok_or("-o needs a file name")?),
             "--json" => out.json = true,
+            "--file" => out
+                .files
+                .push(args.next().ok_or("--file needs a file name")?),
             "-" => out.input = Some(a),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             _ if out.input.is_none() => out.input = Some(a),
@@ -70,9 +93,38 @@ fn parse_args() -> Result<Args, String> {
     Ok(out)
 }
 
+/// Reads the files a workbook may name. `logo=path/to/file.png` gives the
+/// name; without one it is the last part of the path.
+fn load_files(specs: &[String]) -> Result<heseb::Files, String> {
+    let mut files = heseb::Files::new();
+    for spec in specs {
+        let (name, path) = match spec.split_once('=') {
+            Some((name, path)) if !name.is_empty() && !name.contains(['/', '\\']) => {
+                (name.to_owned(), path)
+            }
+            _ => {
+                let name = std::path::Path::new(spec)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| format!("{spec} has no file name"))?;
+                (name.to_owned(), spec.as_str())
+            }
+        };
+        let file = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let mut data = Vec::new();
+        file.take(heseb::files::MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("cannot read {path}: {e}"))?;
+        if !files.insert(name, data) {
+            return Err(format!("{path} is too large, or there are too many files"));
+        }
+    }
+    Ok(files)
+}
+
 fn print_warnings(warnings: &[heseb::Problem]) {
     for w in warnings {
-        eprintln!("warning: {w}");
+        err!("warning: {w}");
     }
 }
 
@@ -82,7 +134,7 @@ fn run() -> Result<ExitCode, String> {
     match args.command.as_str() {
         "schema" => {
             let text = serde_json::to_string_pretty(&heseb::schema()).map_err(|e| e.to_string())?;
-            println!("{text}");
+            out(&text);
             Ok(ExitCode::SUCCESS)
         }
         "render" | "check" => {
@@ -95,7 +147,8 @@ fn run() -> Result<ExitCode, String> {
                 (None, false) => None,
             };
             let json = read_input(&input)?;
-            let result = heseb::plan(&json, &limits).and_then(|plan| {
+            let files = load_files(&args.files)?;
+            let result = heseb::plan_with_files(&json, &files, &limits).and_then(|plan| {
                 if render {
                     heseb::render_plan(&plan).map(|r| (plan, Some(r.xlsx)))
                 } else {
@@ -120,7 +173,7 @@ fn run() -> Result<ExitCode, String> {
                             "calculated": plan.calculated,
                             "warnings": heseb::warnings_json(&plan.warnings),
                         });
-                        eprintln!("{report}");
+                        err!("{report}");
                     } else {
                         print_warnings(&plan.warnings);
                     }
@@ -128,9 +181,9 @@ fn run() -> Result<ExitCode, String> {
                 }
                 Err(e) => {
                     if args.json {
-                        eprintln!("{}", e.to_json());
+                        err!("{}", e.to_json());
                     } else {
-                        eprintln!("{e}");
+                        err!("{e}");
                     }
                     Ok(match e {
                         heseb::Error::Output(_) => ExitCode::from(2),
@@ -140,7 +193,7 @@ fn run() -> Result<ExitCode, String> {
             }
         }
         "help" | "--help" | "-h" => {
-            println!("{USAGE}");
+            out(USAGE);
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!("unknown command {other}")),
@@ -151,7 +204,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("heseb: {e}\n\n{USAGE}");
+            err!("heseb: {e}\n\n{USAGE}");
             ExitCode::from(2)
         }
     }

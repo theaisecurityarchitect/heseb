@@ -6,7 +6,8 @@ An item is ticked when it works, is tested and is documented.
 
 ## 1. Foundation
 - [x] JSON format with a version, a JSON Schema generated from the Rust types, and errors with the path, the reason and a suggestion
-- [ ] Library API and command line program: `render`, `check`, `schema`
+- [x] Library API and command line program: `render`, `check`, `schema`
+- [x] A small workbook for the numbers of a chart in a Word document or on a slide
 - [x] Limits for input size, depth, counts and calculation steps; tests with hostile and randomly broken input
 - [ ] Fuzzing with a coverage-guided fuzzer
 - [x] The same input gives the same bytes
@@ -39,9 +40,13 @@ An item is ticked when it works, is tested and is documented.
 - [x] Sparklines
 
 ## 5. Charts and pictures
-- [ ] All common kinds: column, bar, line, area, pie, doughnut, scatter, bubble, radar, stock, combined
-- [ ] Axes, titles, legends, labels, trend lines, colours of the theme
-- [ ] Pictures, shapes, text boxes
+- [x] Charts: column, bar, line, area, pie, doughnut, scatter, radar, stock, combined
+- [ ] Bubble charts
+- [x] Axes, titles, legends, labels, trend lines, own colours
+- [ ] Charts in the colours of a theme of one's own (comes with themes)
+- [ ] Charts seen drawn in Excel (so far their XML is checked, not their picture)
+- [x] Pictures (PNG, JPEG, GIF, BMP) and text boxes
+- [ ] Other shapes: lines, arrows, rectangles, ovals
 
 ## 6. Printing and protection
 - [x] Page setup, print areas, repeated titles, headers and footers, page breaks

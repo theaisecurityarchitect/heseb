@@ -20,6 +20,7 @@ with in Excel.
 heseb render budget.json -o budget.xlsx   # write the workbook
 heseb check budget.json                   # only check and calculate it
 heseb schema                              # the JSON Schema of the format
+heseb render report.json -o report.xlsx --file logo.png   # with a picture
 ```
 
 ```json
@@ -33,5 +34,29 @@ heseb schema                              # the JSON Schema of the format
 
 The format is described in [docs/FORMAT.md](docs/FORMAT.md); there are
 workbooks to start from in [examples](examples).
+
+## As a library
+
+```rust
+let json = std::fs::read_to_string("budget.json")?;
+let rendered = heseb::render(&json, &heseb::Limits::default())?;
+std::fs::write("budget.xlsx", &rendered.xlsx)?;
+```
+
+`heseb::plan` checks and calculates without writing a file. Pictures are
+handed over in a `heseb::Files` (`render_with_files`); the library itself
+opens no files.
+
+Programs that write Word documents or slides can ask for the small workbook
+that holds the numbers of a chart, and for the cells the chart points at:
+
+```rust
+use heseb::embedded::{Label, Series, chart_book};
+let book = chart_book(
+    &[Label::Text("Q1".into()), Label::Text("Q2".into())],
+    &[Series { name: "Sales".into(), values: vec![Some(10.0), Some(12.5)] }],
+)?;
+// book.xlsx, book.categories == "Sheet1!$A$2:$A$3", book.values[0] == "Sheet1!$B$2:$B$3"
+```
 
 Heseb is young. What works is ticked in the [roadmap](docs/ROADMAP.md).

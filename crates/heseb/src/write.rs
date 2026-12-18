@@ -13,12 +13,13 @@ use crate::model::{ErrorStyle, SparkKind, When};
 
 use crate::addr::Range;
 use crate::build::{
-    ChartRange, Content, Plan, PlanChart, PlanLink, PlanSeries, PlanSheet, PlanTable, SeriesName,
+    ChartRange, Content, Plan, PlanChart, PlanLink, PlanSeries, PlanSheet, PlanTable, PlanTextBox,
+    SeriesName,
 };
 use crate::color::Color;
 use crate::formula::Value;
 use crate::model::{
-    Axis, ChartKind, Hidden, Labels, LegendPosition, Run, Stacking, TotalFn, TrendKind,
+    Axis, ChartKind, Hidden, Labels, LegendPosition, Paint, Run, Stacking, TotalFn, TrendKind,
 };
 use crate::style::{
     Border, BorderStyle, Fill, HAlign, Pattern, Rotation, Script, StyleProps, Underline, VAlign,
@@ -532,7 +533,26 @@ impl Writer<'_> {
                 Some(c.colors[index % c.colors.len()])
             }
         });
-        if col.is_some() || s.line_width.is_some() {
+        if kind == ChartKind::Stock {
+            // The series of a stock chart are points on the lines from
+            // high to low, not lines of their own. Only the close of a
+            // chart without bars is marked.
+            out.set_format(xl::ChartFormat::new().set_no_line());
+            let last = index + 1 == c.series.len();
+            let mut m = xl::ChartMarker::new();
+            if last && c.series.len() == 3 {
+                m.set_type(xl::ChartMarkerType::ShortDash).set_size(5);
+                let tone = col.map_or(xl::Color::RGB(0x40_40_40), color);
+                m.set_format(
+                    xl::ChartFormat::new()
+                        .set_solid_fill(xl::ChartSolidFill::new().set_color(tone))
+                        .set_line(xl::ChartLine::new().set_color(tone)),
+                );
+            } else {
+                m.set_none();
+            }
+            out.set_marker(&m);
+        } else if col.is_some() || s.line_width.is_some() {
             let mut f = xl::ChartFormat::new();
             if lined {
                 let mut line = xl::ChartLine::new();
@@ -621,6 +641,22 @@ impl Writer<'_> {
         }
     }
 
+    /// Whether every cell of a range holds a number.
+    fn all_numbers(&self, r: ChartRange) -> bool {
+        let cells = &self.plan.sheets[r.sheet].cells;
+        r.range.area() <= 100_000
+            && (r.range.r1..=r.range.r2).all(|row| {
+                (r.range.c1..=r.range.c2).all(|col| match cells.get(&(row, col)) {
+                    Some(cell) => match &cell.content {
+                        Content::Number(_) => true,
+                        Content::Formula(f) => matches!(f.result, Some(Value::Num(_))),
+                        _ => false,
+                    },
+                    None => false,
+                })
+            })
+    }
+
     fn chart(&self, c: &PlanChart) -> xl::Chart {
         let mut chart = xl::Chart::new(chart_type(c.kind, c.stacked, c.smooth, c.markers));
         let mut index = 0;
@@ -645,6 +681,19 @@ impl Writer<'_> {
             }
             chart.combine(&second);
         }
+        if c.kind == ChartKind::Stock {
+            chart.set_high_low_lines(true);
+            if c.series.len() == 4 {
+                chart.set_up_down_bars(true);
+            }
+            // Days on a date axis; anything else, such as names, as texts.
+            let dated = c
+                .series
+                .first()
+                .and_then(|s| s.categories)
+                .is_some_and(|r| self.all_numbers(r));
+            chart.x_axis().set_date_axis(dated);
+        }
         match &c.title {
             Some(t) => {
                 chart.title().set_name(t.as_str());
@@ -656,9 +705,15 @@ impl Writer<'_> {
         if !matches!(c.kind, ChartKind::Pie | ChartKind::Doughnut) {
             let bar = c.kind == ChartKind::Bar;
             let scatter = c.kind == ChartKind::Scatter;
-            axis(&c.x_axis, chart.x_axis(), scatter);
-            axis(&c.y_axis, chart.y_axis(), true);
-            let _ = bar;
+            if bar {
+                // The bars lie: the categories run up the side, which the
+                // writer calls the y axis.
+                axis(&c.x_axis, chart.y_axis(), false);
+                axis(&c.y_axis, chart.x_axis(), true);
+            } else {
+                axis(&c.x_axis, chart.x_axis(), scatter);
+                axis(&c.y_axis, chart.y_axis(), true);
+            }
             if c.series.iter().any(|s| s.secondary) {
                 axis(&c.y2_axis, chart.y2_axis(), true);
                 if c.y2_axis.gridlines.is_none() {
@@ -978,8 +1033,103 @@ impl Writer<'_> {
             let chart = self.chart(c);
             ws.insert_chart(c.at.row, c.at.col as u16, &chart)?;
         }
+        for im in &s.images {
+            let mut image =
+                xl::Image::new_from_buffer(&im.data)?.set_scale_to_size(im.width, im.height, false);
+            match im.alt.as_deref() {
+                Some("") => image = image.set_decorative(true),
+                Some(alt) => image = image.set_alt_text(alt),
+                None => {}
+            }
+            if let Some(l) = &im.link {
+                let (target, tip) = match l {
+                    PlanLink::Url { url, tip } => (url.clone(), tip.clone()),
+                    PlanLink::Place { to, tip } => (format!("internal:{to}"), tip.clone()),
+                };
+                let mut url = xl::Url::new(target);
+                if let Some(tip) = tip {
+                    url = url.set_tip(tip);
+                }
+                image = image.set_url(url)?;
+            }
+            ws.insert_image(im.at.row, im.at.col as u16, &image)?;
+        }
+        for t in &s.text_boxes {
+            ws.insert_shape(t.at.row, t.at.col as u16, &text_box(t))?;
+        }
         self.extras(si, ws)
     }
+}
+
+fn text_box(t: &PlanTextBox) -> xl::Shape {
+    let mut shape = xl::Shape::textbox()
+        .set_text(&t.text)
+        .set_width(t.width)
+        .set_height(t.height);
+    let mut font = xl::ShapeFont::new();
+    if let Some(name) = &t.font {
+        font = font.set_name(name);
+    }
+    if let Some(size) = t.size {
+        font = font.set_size(size);
+    }
+    if t.bold {
+        font = font.set_bold();
+    }
+    if t.italic {
+        font = font.set_italic();
+    }
+    if t.underline {
+        font = font.set_underline();
+    }
+    if let Some(c) = t.color {
+        font = font.set_color(color(c));
+    }
+    shape = shape.set_font(&font);
+    if t.fill.is_some() || t.line.is_some() || t.line_width.is_some() {
+        let mut format = xl::ShapeFormat::new();
+        match t.fill {
+            Some(Paint::None) => format = format.set_no_fill(),
+            Some(Paint::Color(c)) => {
+                format = format.set_solid_fill(&xl::ShapeSolidFill::new().set_color(color(c)));
+            }
+            None => {}
+        }
+        match (t.line, t.line_width) {
+            (Some(Paint::None), _) => format = format.set_no_line(),
+            (None, None) => {}
+            (line, width) => {
+                let mut l = xl::ShapeLine::new();
+                if let Some(Paint::Color(c)) = line {
+                    l = l.set_color(color(c));
+                }
+                if let Some(w) = width {
+                    l = l.set_width(w);
+                }
+                format = format.set_line(&l);
+            }
+        }
+        shape = shape.set_format(&format);
+    }
+    if t.align.is_some() || t.valign.is_some() {
+        let mut text = xl::ShapeText::new();
+        text = text.set_horizontal_alignment(match t.align {
+            Some(HAlign::Center) => xl::ShapeTextHorizontalAlignment::Center,
+            Some(HAlign::Right) => xl::ShapeTextHorizontalAlignment::Right,
+            Some(HAlign::Left) => xl::ShapeTextHorizontalAlignment::Left,
+            _ => xl::ShapeTextHorizontalAlignment::Default,
+        });
+        text = text.set_vertical_alignment(match t.valign {
+            Some(VAlign::Middle) => xl::ShapeTextVerticalAlignment::Middle,
+            Some(VAlign::Bottom) => xl::ShapeTextVerticalAlignment::Bottom,
+            _ => xl::ShapeTextVerticalAlignment::Top,
+        });
+        shape = shape.set_text_options(&text);
+    }
+    if let Some(alt) = &t.alt {
+        shape = shape.set_alt_text(alt);
+    }
+    shape
 }
 
 /// Writes the plan as the bytes of an XLSX file.
