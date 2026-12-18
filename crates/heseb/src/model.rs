@@ -891,6 +891,94 @@ object! {
     required(kind)
 }
 
+keyword! {
+    /// How a pivot table sums up a field.
+    pub enum PivotFunction {
+        Sum = "sum",
+        Count = "count",
+        Average = "average",
+        Max = "max",
+        Min = "min",
+        Product = "product",
+        CountNumbers = "count-numbers",
+        StdDev = "stdev",
+        StdDevP = "stdevp",
+        Var = "var",
+        VarP = "varp",
+    }
+}
+
+keyword! {
+    /// How a pivot table lays out its row fields.
+    pub enum PivotLayout { Compact = "compact", Outline = "outline", Tabular = "tabular" }
+}
+
+object! {
+    /// A field a pivot table sums up.
+    pub struct PivotValue {
+        /// The header of the column in the source.
+        pub field: String,
+        /// How it is summed up: "sum", "count", "average", "max", "min", "product", "count-numbers", "stdev", "stdevp", "var", "varp".
+        pub function: PivotFunction,
+        /// The heading shown, instead of one like "Sum of Amount".
+        pub name: Option<String>,
+        /// The number format, as for a cell.
+        pub format: Option<String>,
+    }
+    required(field)
+}
+
+/// A value field: the header alone, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotValueSpec(pub PivotValue);
+
+impl Decode for PivotValueSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self(PivotValue {
+                field: s.clone(),
+                ..PivotValue::default()
+            })),
+            Value::Object(_) => PivotValue::decode(v, cx).map(Self),
+            _ => {
+                cx.expected("the header of a column or an object", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "string" }, PivotValue::schema(defs)] })
+    }
+}
+
+object! {
+    /// A pivot table: a summary of a table or a range that people can rearrange in Excel.
+    pub struct Pivot {
+        /// The table or the range it sums up, with its header row: "Sales" or "Data!A1:D200".
+        pub source: String,
+        /// The cell of its top left corner. By default A1.
+        pub at: Option<String>,
+        /// The fields down the side, by their headers.
+        pub rows: Vec<String>,
+        /// The fields across the top.
+        pub columns: Vec<String>,
+        /// The fields that filter the whole table, shown above it.
+        pub filters: Vec<String>,
+        /// The fields summed up: headers, or objects with "field", "function", "name" and "format".
+        pub values: Vec<PivotValueSpec>,
+        /// The look: "light1" to "light28", "medium1" to "medium28", "dark1" to "dark28", or "none".
+        pub style: Option<String>,
+        /// How the row fields are laid out: "compact", "outline" or "tabular".
+        pub layout: PivotLayout,
+        /// Whether each row ends with a total.
+        pub row_totals: bool = true,
+        /// Whether each column ends with a total.
+        pub column_totals: bool = true,
+    }
+    required(source)
+}
+
 object! {
     /// What a filter lets through in one column. Give "only", or "when".
     pub struct FilterColumn {
@@ -1080,6 +1168,8 @@ object! {
         pub images: Vec<Image>,
         /// Boxes with text that float above the cells.
         pub text_boxes: Vec<TextBox>,
+        /// Pivot tables.
+        pub pivots: Vec<Pivot>,
         /// Rules for what people may type into cells.
         pub validations: Vec<Validation>,
         /// Looks that depend on the values of cells.

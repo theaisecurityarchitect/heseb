@@ -388,6 +388,43 @@ range end with the last row of the content.
 
 Filters of tables are always open, and rows cannot be sorted yet.
 
+## Pivot tables
+
+```json
+"pivots": [
+  { "source": "Sales", "at": "A3",
+    "rows": ["Region"], "columns": ["Item"], "filters": ["Month"],
+    "values": [{ "field": "Volume", "function": "sum", "name": "Total volume", "format": "#,##0" }],
+    "style": "medium4", "layout": "tabular" }
+]
+```
+
+A pivot table sums up a table or a range, and people can rearrange it in
+Excel.
+
+| Property | Meaning |
+| --- | --- |
+| `source` | A table by its name, or a range with its header row, such as `"Data!A1:D200"`. Every column needs a header, and no two the same. |
+| `at` | The cell of the top left corner. Filter fields stand there, and the table two rows below them. |
+| `rows`, `columns`, `filters` | The fields down the side, across the top, and those that filter the whole table, by their headers. A field stands in one place. |
+| `values` | The fields summed up: a header, or `{ "field", "function", "name", "format" }`. The functions are `sum`, `count`, `average`, `max`, `min`, `product`, `count-numbers`, `stdev`, `stdevp`, `var`, `varp`. |
+| `style` | `light1` to `light28`, `medium1` to `medium28`, `dark1` to `dark28`, or `none`. |
+| `layout` | `compact`, `outline` or `tabular`. |
+| `row_totals`, `column_totals` | Whether each row and each column ends with a total. |
+
+**Excel works out the content of a pivot table when it opens the file.** The
+file holds what the table is made of, not its numbers. A program that does
+not calculate pivot tables shows an empty one, and Excel asks to save the
+file on closing. Where the numbers have to be in the file, use formulas such
+as `SUMIFS`, which Heseb calculates.
+
+Heseb works out how far the table can grow from the labels in the source,
+and reports whatever stands in that room, since Excel refuses to fill a
+pivot table over other content. On a protected sheet Excel cannot fill the
+table at all; Heseb warns.
+
+Slicers are not available yet.
+
 ## Printing
 
 ```json
@@ -422,7 +459,7 @@ the content of the file stays readable.
 ## Limits
 
 A workbook may have up to 1000 sheets, 4 million cells with content, 1000
-tables, 500 charts and 2000 pictures and text boxes; pictures may come to
+tables, 500 charts, 200 pivot tables and 2000 pictures and text boxes; pictures may come to
 256 MB together; a cell holds up to 32767 characters and a formula up
 to 8192. The input may be 64 MB. The calculation stops after a fixed number
 of steps; what is left is calculated by Excel. A program that uses the

@@ -741,3 +741,54 @@ fn work_by_rows_is_bounded() {
             .contains("empty rows below are not hidden")
     );
 }
+
+#[test]
+fn pivot_tables_are_bounded() {
+    let few = Limits {
+        pivots: 2,
+        ..Limits::default()
+    };
+    let pivot = r#"{ "source": "A1:B3", "at": "D1", "rows": ["a"], "values": ["b"] }"#;
+    let body = format!(
+        r#""rows": [["a", "b"], ["x", 1], ["y", 2]], "pivots": [{pivot}, {pivot}, {pivot}]"#
+    );
+    let p = problems(&sheet(&body), &few);
+    assert!(p.contains("up to 2 pivot tables"), "{p}");
+    // A source of a million rows with content only at its ends is walked
+    // within the budget for rows, or turned down.
+    let small = Limits {
+        cells: 10_000,
+        ..Limits::default()
+    };
+    let start = Instant::now();
+    let p = problems(
+        &sheet(
+            r#""cells": { "A1": "a", "B1": "b", "A1048576": "z", "B1048576": 1 },
+               "pivots": [{ "source": "A1:B1048576", "at": "D1", "rows": ["a"], "values": ["b"] }]"#,
+        ),
+        &small,
+    );
+    assert!(p.contains("touch more than 10000 rows"), "{p}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    // Texts in the places of a pivot table stay texts.
+    let r = heseb::render(
+        &sheet(
+            r#""rows": [["<a&\"'>", "b]]>"], ["x", 1]],
+               "pivots": [{ "source": "A1:B2", "at": "D1", "rows": ["<a&\"'>"],
+                            "values": [{ "field": "b]]>", "name": "</dataField><x a=\"" }] }]"#,
+        ),
+        &Limits::default(),
+    )
+    .expect("a workbook");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&r.xlsx[..])).expect("zip");
+    for part in [
+        "xl/pivotTables/pivotTable1.xml",
+        "xl/pivotCache/pivotCacheDefinition1.xml",
+    ] {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name(part).expect("part"), &mut text)
+            .expect("text");
+        assert!(!text.contains("<x a=") && !text.contains("<a&"), "{text}");
+        assert!(text.contains("&lt;"), "{text}");
+    }
+}

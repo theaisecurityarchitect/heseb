@@ -852,3 +852,164 @@ fn filters_that_are_turned_down() {
     let p = problems("7");
     assert!(p.contains("a range or an object"), "{p}");
 }
+
+/// A workbook with a table of sales and, on a second sheet, what `pivot`
+/// says.
+fn pivot_book(second_sheet: &str) -> String {
+    format!(
+        r##"{{ "heseb": 1, "sheets": [
+          {{ "name": "Data", "tables": [{{ "name": "Sales", "at": "A1", "totals": true,
+            "columns": ["Region", "Item", {{ "name": "Volume", "total": "sum" }}, "Month"],
+            "rows": [["East","Apple",9000,"July"],["West","Pear",5000,"July"],["North","Apple",3000,"August"],
+                     ["East","Grape",8000,"August"],["West","Apple",6000,"September"]] }}] }},
+          {{ "name": "Pivot", {second_sheet} }}
+        ] }}"##
+    )
+}
+
+#[test]
+fn pivot_tables() {
+    let json = pivot_book(
+        r##""rows": [["Volume by region"]], "pivots": [
+            { "source": "Sales", "at": "A3", "rows": ["region"], "columns": ["Item"], "filters": ["Month"],
+              "values": [{ "field": "Volume", "name": "Total volume", "format": "#,##0" },
+                         { "field": "Volume", "function": "average" }],
+              "style": "medium4", "layout": "tabular", "row_totals": false },
+            { "source": "Data!A1:D6", "at": "A30", "rows": ["Item", "Region"], "values": ["Volume"] }
+        ]"##,
+    );
+    let r = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let p = parts(&r.xlsx);
+    // The source is the table without its totals row.
+    let cache = &p["xl/pivotCache/pivotCacheDefinition1.xml"];
+    assert!(
+        cache.contains("<worksheetSource ref=\"A1:D6\" sheet=\"Data\"/>"),
+        "{cache}"
+    );
+    assert!(cache.contains("refreshOnLoad=\"1\""), "{cache}");
+    for field in ["Region", "Item", "Volume", "Month"] {
+        assert!(
+            cache.contains(&format!("<cacheField name=\"{field}\"")),
+            "{cache}"
+        );
+    }
+    let t = &p["xl/pivotTables/pivotTable1.xml"];
+    assert!(t.contains("name=\"PivotTable1\""));
+    // The filter stands at A3, the table two rows below.
+    assert!(t.contains("<location ref=\"A5\""), "{t}");
+    assert!(
+        t.contains("<rowFields count=\"1\"><field x=\"0\"/></rowFields>"),
+        "{t}"
+    );
+    assert!(t.contains("<pageField fld=\"3\""), "{t}");
+    assert!(
+        t.contains("<dataField name=\"Total volume\" fld=\"2\""),
+        "{t}"
+    );
+    assert!(
+        t.contains("<dataField name=\"Average of Volume\" fld=\"2\" subtotal=\"average\""),
+        "{t}"
+    );
+    assert!(t.contains("name=\"PivotStyleMedium4\""), "{t}");
+    // No total at the end of each row. In the file the two names are the
+    // other way round from Excel's menu.
+    assert!(
+        t.contains("colGrandTotals=\"0\"") && !t.contains("rowGrandTotals"),
+        "{t}"
+    );
+    let t2 = &p["xl/pivotTables/pivotTable2.xml"];
+    assert!(t2.contains("<location ref=\"A30\""), "{t2}");
+    assert!(
+        t2.contains("<rowFields count=\"2\"><field x=\"1\"/><field x=\"0\"/></rowFields>"),
+        "{t2}"
+    );
+    assert!(t2.contains("<dataField name=\"Sum of Volume\""), "{t2}");
+    assert!(p["xl/worksheets/_rels/sheet2.xml.rels"].contains("pivotTable1.xml"));
+    assert!(p["xl/workbook.xml"].contains("<pivotCaches>"));
+    assert!(p["[Content_Types].xml"].contains("pivotTable+xml"));
+}
+
+#[test]
+fn pivot_tables_that_are_turned_down() {
+    let problems = |pivot: &str, more: &str| -> String {
+        let json = pivot_book(&format!(r##""pivots": [{pivot}] {more}"##));
+        match heseb::render(&json, &Limits::default()) {
+            Ok(_) => panic!("expected problems for {pivot}"),
+            Err(e) => e.to_string(),
+        }
+    };
+    let p = problems(r#"{ "source": "Sale", "values": ["Volume"] }"#, "");
+    assert!(p.contains("/sheets/1/pivots/0/source"), "{p}");
+    let p = problems(
+        r#"{ "source": "Sales", "rows": ["Regoin"], "values": ["Volume"] }"#,
+        "",
+    );
+    assert!(
+        p.contains("no column \"Regoin\"") && p.contains("Region"),
+        "{p}"
+    );
+    let p = problems(r#"{ "source": "Sales", "rows": ["Region"] }"#, "");
+    assert!(p.contains("sums up from 1 to 64 fields"), "{p}");
+    let p = problems(
+        r#"{ "source": "Sales", "rows": ["Region"], "columns": ["REGION"], "values": ["Volume"] }"#,
+        "",
+    );
+    assert!(p.contains("already among the rows"), "{p}");
+    let p = problems(
+        r#"{ "source": "Sales", "values": ["Volume", { "field": "volume" }] }"#,
+        "",
+    );
+    assert!(p.contains("the same way twice"), "{p}");
+    let p = problems(
+        r#"{ "source": "Sales", "values": [{ "field": "Volume", "name": "Item" }] }"#,
+        "",
+    );
+    assert!(p.contains("already the header of a column"), "{p}");
+    let p = problems(
+        r#"{ "source": "Sales", "values": [{ "field": "Volume", "function": "median" }] }"#,
+        "",
+    );
+    assert!(p.contains("/values/0/function"), "{p}");
+    let p = problems(
+        r#"{ "source": "Sales", "values": ["Volume"], "style": "medium40" }"#,
+        "",
+    );
+    assert!(p.contains("is not a look of a pivot table"), "{p}");
+    let p = problems(r#"{ "source": "Data!A1:D1", "values": ["Volume"] }"#, "");
+    assert!(p.contains("no rows under its header"), "{p}");
+    let p = problems(r#"{ "source": "Data!A1:F6", "values": ["Volume"] }"#, "");
+    assert!(p.contains("header cell Data!E1 is empty"), "{p}");
+    // Whatever stands where the table will grow is found before Excel does.
+    let p = problems(
+        r#"{ "source": "Sales", "at": "A3", "rows": ["Region"], "values": ["Volume"] }"#,
+        r#", "cells": { "B5": "in the way" }"#,
+    );
+    assert!(p.contains("would run into the cell B5"), "{p}");
+    let p = problems(
+        r#"{ "source": "Sales", "at": "A3", "rows": ["Region"], "values": ["Volume"] },
+           { "source": "Sales", "at": "B4", "rows": ["Item"], "values": ["Volume"] }"#,
+        "",
+    );
+    assert!(
+        p.contains("would run into the pivot table \"PivotTable1\""),
+        "{p}"
+    );
+    // On the sheet of its source it must not reach into it.
+    let json = r#"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [["a", "b"], ["x", 1], ["y", 2]],
+        "pivots": [{ "source": "A1:B3", "at": "B2", "rows": ["a"], "values": ["b"] }] }] }"#;
+    let e = heseb::render(json, &Limits::default())
+        .expect_err("problems")
+        .to_string();
+    assert!(e.contains("its own source"), "{e}");
+    // A protected sheet keeps Excel from filling the table: a warning.
+    let json = pivot_book(
+        r#""protect": true, "pivots": [{ "source": "Sales", "rows": ["Region"], "values": ["Volume"] }]"#,
+    );
+    let r = heseb::render(&json, &Limits::default()).expect("a workbook");
+    assert!(
+        r.warnings[0].message.contains("protected sheet"),
+        "{:?}",
+        r.warnings
+    );
+}

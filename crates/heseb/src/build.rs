@@ -35,12 +35,14 @@ use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpe
 mod drawings;
 mod extras;
 mod filter;
+mod pivot;
 pub use drawings::{PlanImage, PlanTextBox};
 pub use extras::{
     Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
     PlanSparkline, PlanValidation, ValidationRule,
 };
 pub use filter::{FilterOp, FilterRule, FilterValue, PlanFilter};
+pub use pivot::{PlanPivot, PlanPivotValue};
 
 /// The bounds a workbook has to stay within.
 #[derive(Debug, Clone)]
@@ -61,6 +63,8 @@ pub struct Limits {
     pub series: usize,
     /// The most pictures and text boxes in the workbook.
     pub drawings: usize,
+    /// The most pivot tables in the workbook.
+    pub pivots: usize,
     /// The most bytes of all pictures placed, counted once per place.
     pub picture_bytes: usize,
     /// The most defined names.
@@ -85,6 +89,7 @@ impl Default for Limits {
             charts: 500,
             series: 255,
             drawings: 2000,
+            pivots: 200,
             picture_bytes: 256 << 20,
             names: 5000,
             styles: 4000,
@@ -361,6 +366,8 @@ pub struct PlanSheet {
     pub images: Vec<PlanImage>,
     /// The text boxes.
     pub text_boxes: Vec<PlanTextBox>,
+    /// The pivot tables.
+    pub pivots: Vec<PlanPivot>,
     /// What stays in place while the rest scrolls.
     pub freeze: Freeze,
     /// The zoom in per cent.
@@ -509,6 +516,7 @@ struct Builder<'a> {
     drawings: usize,
     picture_bytes: usize,
     row_work: u64,
+    pivots: usize,
     files: &'a crate::files::Files,
     stripped: bool,
     link_style: u32,
@@ -568,6 +576,7 @@ pub fn build(
         drawings: 0,
         picture_bytes: 0,
         row_work: 0,
+        pivots: 0,
         files,
         stripped: false,
         link_style: 0,
@@ -1426,6 +1435,7 @@ impl Builder<'_> {
         for si in 0..wb.sheets.len() {
             self.sheet_extras(si);
             self.sheet_drawings(si);
+            self.sheet_pivots(si);
         }
         for si in 0..wb.sheets.len() {
             self.widths(si);

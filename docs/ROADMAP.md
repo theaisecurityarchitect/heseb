@@ -37,7 +37,9 @@ An item is ticked when it works, is tested and is documented.
 - [ ] Split views
 - [x] Data validation: lists, ranges, messages
 - [x] Conditional formatting: rules, colour scales, data bars, icons
-- [ ] Pivot tables, slicers
+- [x] Pivot tables that Excel fills when it opens the file
+- [ ] Pivot tables with their numbers stored in the file
+- [ ] Slicers
 - [x] Sparklines
 
 ## 5. Charts and pictures
