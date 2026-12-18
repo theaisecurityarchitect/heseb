@@ -99,7 +99,8 @@ content:
 | `error` | An error value such as `"#N/A"`. |
 | `rich` | Text in pieces: `["plain ", { "text": "bold", "bold": true }]`. |
 
-and with `link`, `note`, `style`, `colspan`, `rowspan` and style properties.
+and with `link`, `note`, `comment`, `style`, `colspan`, `rowspan` and style
+properties.
 
 **A text is always text.** `"=1+1"`, `"+49 30 1234"` and `"0042"` are stored
 as they are written; nothing in a text is ever calculated. Only `formula`
@@ -107,6 +108,26 @@ makes a formula. Heseb warns when a text reads like a formula.
 
 A link starts with `https://`, `http://` or `mailto:`, or with `#` for a
 place in the workbook, such as `"#Budget!A1"`. Nothing else is accepted.
+
+A `note` is a text that shows when the mouse rests on the cell. A `comment` is
+one people can answer. It is a text, or an object:
+
+```json
+{ "value": 4200, "comment": { "comment": "Is this before tax?", "author": "Eleanor Whitcombe",
+  "date": "2026-12-01T09:30:00Z", "replies": [{ "comment": "Yes.", "author": "Ada Lovelace" }] } }
+```
+
+| Property | Meaning |
+| --- | --- |
+| `comment` | What is said. |
+| `author` | Who says it, 1 to 255 characters on one line. By default the first `author` of `info`, and "Author" if there is none. People are told apart by their name. |
+| `date` | `"2026-01-31"` or `"2026-01-31T12:00:00Z"`, in universal time. By default the `date` of `info`; without any, none is stored. |
+| `resolved` | `true` marks the matter as settled. |
+| `replies` | Answers in order, each with `comment`, `author`, `date`. Up to 100. |
+
+A cell has a note or a comment, not both, and a workbook up to 20 000 comments
+and answers. An Excel that does not know such comments shows them as a note.
+People cannot be named with `@` yet.
 
 Under `cells`, a range puts the same cell into each of its cells. A formula is
 moved along as when it is filled down or across in Excel: `"D2:D20":

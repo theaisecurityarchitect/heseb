@@ -611,7 +611,8 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .iter()
         .flat_map(|s| &s.pivots)
         .any(|p| p.body.is_some());
-    if !plan.theme.is_set() && !splits && !tables && !charts && !shapes && !pivots {
+    let comments = super::comments::any(plan);
+    if !plan.theme.is_set() && !splits && !tables && !charts && !shapes && !pivots && !comments {
         return Ok(bytes);
     }
     // The file is our own; it may be as large as it came out.
@@ -676,6 +677,9 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
                 }
             }
         }
+    }
+    if comments {
+        super::comments::put(plan, &mut pkg)?;
     }
     pkg.finish()
 }

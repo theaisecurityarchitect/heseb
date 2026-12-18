@@ -150,6 +150,61 @@ impl Decode for RunSpec {
 }
 
 object! {
+    /// An answer to a comment.
+    pub struct Reply {
+        /// What is said.
+        pub comment: String,
+        /// Who says it. By default the first author of the workbook.
+        pub author: Option<String>,
+        /// When it was said: "2026-01-31" or "2026-01-31T12:00:00Z". By default the date of the workbook.
+        pub date: Option<String>,
+    }
+    required(comment)
+}
+
+object! {
+    /// A comment with all it can say.
+    pub struct CommentParts {
+        /// What is said.
+        pub comment: String,
+        /// Who says it. By default the first author of the workbook.
+        pub author: Option<String>,
+        /// When it was said: "2026-01-31" or "2026-01-31T12:00:00Z". By default the date of the workbook.
+        pub date: Option<String>,
+        /// Whether the matter is settled.
+        pub resolved: bool,
+        /// Answers, in their order.
+        pub replies: Vec<Reply>,
+    }
+    required(comment)
+}
+
+/// A comment on a cell: a text, or an object that also says who wrote it,
+/// when, and what was answered.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Comment(pub CommentParts);
+
+impl Decode for Comment {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self(CommentParts {
+                comment: s.clone(),
+                ..CommentParts::default()
+            })),
+            Value::Object(_) => CommentParts::decode(v, cx).map(Self),
+            _ => {
+                cx.expected("a text, or an object with \"comment\"", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "string" }, CommentParts::schema(defs)] })
+    }
+}
+
+object! {
     /// A cell written as an object. It has at most one content: a value, a
     /// formula, a date, a time, a duration, an error or rich text.
     pub struct Cell {
@@ -173,6 +228,8 @@ object! {
         pub link: Option<Link>,
         /// A note attached to the cell.
         pub note: Option<String>,
+        /// A comment people can answer, as a text or an object. A cell has a note or a comment.
+        pub comment: Option<Comment>,
         /// A named style, or several; later ones win.
         pub style: OneOrMany<String>,
         /// How many columns the cell spans; the cells are merged.

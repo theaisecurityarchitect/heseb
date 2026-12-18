@@ -57,7 +57,7 @@ An item is ticked when it works, is tested and is documented.
 ## 6. Printing and protection
 - [x] Page setup, print areas, repeated titles, headers and footers, page breaks
 - [x] Notes, protected sheets and cells
-- [ ] Threaded comments
+- [x] Comments with authors, dates, answers and "resolved"
 - [ ] Encryption with a password
 - [x] Defined names, document properties
 

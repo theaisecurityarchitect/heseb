@@ -1683,6 +1683,94 @@ fn shapes_that_are_turned_down() {
 }
 
 #[test]
+fn comments_with_answers() {
+    let json = r#"{ "heseb": 1, "info": { "author": "Ada <L>", "date": "2026-12-18" }, "sheets": [
+        { "name": "Notes", "rows": [[{ "value": 1, "note": "Plain" }]] },
+        { "name": "S", "rows": [[{ "value": "x", "comment": "Really & truly?" }, { "value": 2, "note": "Beside" }],
+          [{ "value": 3, "comment": { "comment": "Before tax?", "author": "Grace \"G\" Hopper", "date": "2026-12-01T23:59:59.9Z", "resolved": true,
+             "replies": [{ "comment": "Yes." }, { "comment": "Good.", "author": "Grace \"G\" Hopper", "date": "2026-12-03" }] } }]] }
+        ] }"#;
+    let p = render(json);
+    let t = &p["xl/threadedComments/threadedComment1.xml"];
+    let list: Vec<&str> = t.split("<threadedComment ").skip(1).collect();
+    assert_eq!(list.len(), 4, "{t}");
+    let word = |s: &str, k: &str| {
+        let a = s
+            .find(&format!(" {k}=\""))
+            .unwrap_or_else(|| panic!("{k}: {s}"))
+            + k.len()
+            + 3;
+        s[a..a + s[a..].find('"').expect("an end")].to_owned()
+    };
+    let ids: std::collections::BTreeSet<String> = list.iter().map(|c| word(c, "id")).collect();
+    assert_eq!(ids.len(), 4);
+    assert!(
+        list[0].starts_with("ref=\"A1\" dT=\"2026-12-18T00:00:00.00\""),
+        "{t}"
+    );
+    assert!(list[0].contains("<text>Really &amp; truly?</text>"), "{t}");
+    assert!(
+        list[1].contains("dT=\"2026-12-02T00:00:00.00\"") && list[1].contains(" done=\"1\""),
+        "{t}"
+    );
+    for c in &list[2..] {
+        assert_eq!(word(c, "parentId"), word(list[1], "id"));
+        assert!(c.starts_with("ref=\"A2\""), "{t}");
+    }
+    // Two people, each known by a number.
+    let people = &p["xl/persons/person.xml"];
+    assert_eq!(people.matches("<person ").count(), 2, "{people}");
+    assert!(people.contains("displayName=\"Ada &lt;L&gt;\""), "{people}");
+    assert!(people.contains(&word(list[1], "personId")), "{people}");
+    assert_eq!(word(list[1], "personId"), word(list[3], "personId"));
+    // A note beside each comment says which it stands for.
+    let notes = &p["xl/comments2.xml"];
+    for c in [list[0], list[1]] {
+        let id = word(c, "id");
+        assert!(
+            notes.contains(&format!("<author>tc={id}</author>")),
+            "{notes}"
+        );
+        assert!(notes.contains(&format!("xr:uid=\"{id}\"")), "{notes}");
+    }
+    assert_eq!(notes.matches("xr:uid=").count(), 2, "{notes}");
+    assert!(
+        notes.contains("Before tax?\nReply:\n    Yes.\nReply:\n    Good."),
+        "{notes}"
+    );
+    assert!(
+        p["xl/worksheets/_rels/sheet2.xml.rels"].contains("threadedComments/threadedComment1.xml")
+    );
+    assert!(p["xl/_rels/workbook.xml.rels"].contains("persons/person.xml"));
+    assert!(p["[Content_Types].xml"].contains("/xl/persons/person.xml"));
+    assert!(!p["xl/comments1.xml"].contains("xr:"));
+    for (cell, message) in [
+        (r#"{ "comment": " " }"#, "says nothing"),
+        (r#"{ "comment": "a", "note": "b" }"#, "a note and a comment"),
+        (r#"{ "comment": { "author": "A" } }"#, "comment"),
+        (
+            r#"{ "comment": { "comment": "a", "author": "A\nB" } }"#,
+            "on one line",
+        ),
+        (
+            r#"{ "comment": { "comment": "a", "date": "12:30" } }"#,
+            "not a date",
+        ),
+        (
+            r#"{ "comment": { "comment": "a", "replies": [{ "comment": "" }] } }"#,
+            "says nothing",
+        ),
+    ] {
+        let json =
+            format!(r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [[{cell}]] }}] }}"#);
+        match heseb::render(&json, &Limits::default()) {
+            Ok(_) => panic!("accepted: {cell}"),
+            Err(e) => assert!(e.to_string().contains(message), "{cell}: {e}"),
+        }
+    }
+}
+
+#[test]
 fn shapes_are_turned() {
     let p = render(
         r#"{ "heseb": 1, "sheets": [{ "name": "S", "shapes": [

@@ -1326,6 +1326,33 @@ fn many_formulas_that_wait_for_each_other() {
 }
 
 #[test]
+fn comments_are_bounded() {
+    let start = std::time::Instant::now();
+    let many = |cells: &str| {
+        sheet(&format!(
+            r#""cells": {{ "{cells}": {{ "value": 1, "comment": "x" }} }}"#
+        ))
+    };
+    let p = problems(&many("A1:A20001"), &Limits::default());
+    assert!(p.contains("up to 20000 comments"), "{p}");
+    heseb::render(&many("A1:B10000"), &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    // A comment and its answers may be longer together than a note can be.
+    let long = "\u{1F600}".repeat(16_000);
+    let cell = format!(
+        r#"{{ "comment": {{ "comment": "{long}", "replies": [{{ "comment": "{long}" }}] }} }}"#
+    );
+    heseb::render(
+        &sheet(&format!(r#""rows": [[{cell}]]"#)),
+        &Limits::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let note = format!(r#""rows": [[{{ "note": "{}" }}]]"#, "n".repeat(32_750));
+    let p = problems(&sheet(&note), &Limits::default());
+    assert!(p.contains("it can have 32713"), "{p}");
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+#[test]
 fn wide_tables_and_waiting_columns_are_bounded() {
     let start = std::time::Instant::now();
     // Thousands of calculated columns, none with a formula in its rows.

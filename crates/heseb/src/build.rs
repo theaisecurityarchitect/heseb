@@ -32,11 +32,13 @@ use crate::model::{
 use crate::numfmt;
 use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpec};
 
+mod comments;
 mod drawings;
 mod extras;
 mod filter;
 mod pivot;
 mod pivot_fill;
+pub use comments::{MAX_COMMENTS, MAX_NOTE, PlanComment, Said};
 pub use drawings::{DEGREE, Dash, PlanImage, PlanShape, PlanTextBox};
 pub use extras::{
     Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
@@ -164,6 +166,8 @@ pub struct Extra {
     pub link: Option<PlanLink>,
     /// A note.
     pub note: Option<String>,
+    /// A comment.
+    pub comment: Option<PlanComment>,
 }
 
 /// A checked link.
@@ -1212,6 +1216,17 @@ impl Builder<'_> {
             extra.note = self
                 .clean(n, &format!("{path}/note"))
                 .filter(|n| !n.is_empty());
+            let length = extra.note.as_deref().map_or(0, utf16_len);
+            if length > MAX_NOTE {
+                self.err(
+                    &format!("{path}/note"),
+                    format!("the note has {length} characters; it can have {MAX_NOTE}"),
+                    None,
+                );
+            }
+        }
+        if let Some(c) = &cell.comment {
+            extra.comment = self.comment(c, &format!("{path}/comment"));
         }
         if extra != Extra::default() {
             d.extra = Some(Box::new(extra));
@@ -1321,6 +1336,9 @@ impl Builder<'_> {
                 }
                 if e.note.is_some() {
                     slot.note = e.note;
+                }
+                if e.comment.is_some() {
+                    slot.comment = e.comment;
                 }
             }
             if has_content {
@@ -1595,6 +1613,7 @@ impl Builder<'_> {
             self.sheet_pivots(si);
         }
         self.fill_pivots();
+        self.all_comments();
         for si in 0..wb.sheets.len() {
             self.widths(si);
         }

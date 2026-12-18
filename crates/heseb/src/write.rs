@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+mod comments;
 mod post;
 
 use rust_xlsxwriter as xl;
@@ -1094,6 +1095,13 @@ impl Writer<'_> {
             if let Some(n) = cell.extra.as_ref().and_then(|e| e.note.as_ref()) {
                 let author = plan.info.author.0.first().map_or("", String::as_str);
                 let note = xl::Note::new(n).add_author_prefix(false).set_author(author);
+                ws.insert_note(r, c16, &note)?;
+            }
+            if let Some(c) = cell.extra.as_ref().and_then(|e| e.comment.as_ref()) {
+                let (author, text) = comments::note(si, CellRef::new(r, u32::from(c16)), c);
+                let note = xl::Note::new(text)
+                    .add_author_prefix(false)
+                    .set_author(author);
                 ws.insert_note(r, c16, &note)?;
             }
         }
