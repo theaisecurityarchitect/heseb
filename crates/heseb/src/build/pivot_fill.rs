@@ -1,0 +1,691 @@
+//! The numbers of pivot tables, worked out and put into their cells.
+//!
+//! Excel works them out again when it opens the file. Until then, and in
+//! programs that never do, the cells show what is put here.
+
+use std::cmp::Ordering;
+
+use super::*;
+use crate::formula::value::text_cmp;
+use crate::model::{PivotFunction, PivotLayout};
+use crate::style::{Align, HAlign};
+
+/// The words of a pivot table that are not in its source.
+pub(super) struct Words {
+    row_labels: &'static str,
+    column_labels: &'static str,
+    values: &'static str,
+    grand_total: &'static str,
+    blank: &'static str,
+    all: &'static str,
+    /// The total of a group: what stands before and after its label.
+    total: (&'static str, &'static str),
+    /// The grand total of one of several values.
+    total_of: &'static str,
+}
+
+const ENGLISH: Words = Words {
+    row_labels: "Row Labels",
+    column_labels: "Column Labels",
+    values: "Values",
+    grand_total: "Grand Total",
+    blank: "(blank)",
+    all: "(All)",
+    total: ("", " Total"),
+    total_of: "Total ",
+};
+
+const GERMAN: Words = Words {
+    row_labels: "Zeilenbeschriftungen",
+    column_labels: "Spaltenbeschriftungen",
+    values: "Werte",
+    grand_total: "Gesamtergebnis",
+    blank: "(Leer)",
+    all: "(Alle)",
+    total: ("", " Ergebnis"),
+    total_of: "Gesamt: ",
+};
+
+pub(super) fn words(lang: &str) -> &'static Words {
+    if lang == "de" { &GERMAN } else { &ENGLISH }
+}
+
+/// The heading of a field that is summed up, if it has none of its own.
+pub(super) fn caption(lang: &str, f: PivotFunction, field: &str) -> String {
+    use PivotFunction as F;
+    let german = lang == "de";
+    let word = match f {
+        F::Sum if german => "Summe",
+        F::Count if german => "Anzahl",
+        F::Average if german => "Mittelwert",
+        F::Max if german => "Maximum",
+        F::Min if german => "Minimum",
+        F::Product if german => "Produkt",
+        F::CountNumbers if german => "Anzahl Zahlen",
+        F::StdDev if german => "Standardabweichung (Stichprobe)",
+        F::StdDevP if german => "Standardabweichung (Grundgesamtheit)",
+        F::Var if german => "Varianz (Stichprobe)",
+        F::VarP if german => "Varianz (Grundgesamtheit)",
+        F::Sum => "Sum",
+        F::Count => "Count",
+        F::Average => "Average",
+        F::Max => "Max",
+        F::Min => "Min",
+        F::Product => "Product",
+        F::CountNumbers => "Count Numbers",
+        F::StdDev => "StdDev",
+        F::StdDevP => "StdDevp",
+        F::Var => "Var",
+        F::VarP => "Varp",
+    };
+    let of = if german { "von" } else { "of" };
+    format!("{word} {of} {field}")
+}
+
+/// A label, such that two cells with the same label have the same.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Label {
+    Number(u64),
+    Text(String),
+    Bool(bool),
+    Error(ErrKind),
+    Blank,
+}
+
+impl Label {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Number(_) => 0,
+            Self::Text(_) => 1,
+            Self::Bool(_) => 2,
+            Self::Error(_) => 3,
+            Self::Blank => 4,
+        }
+    }
+
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self, o) {
+            (Self::Number(a), Self::Number(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
+            (Self::Text(a), Self::Text(b)) => text_cmp(a, b),
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Error(a), Self::Error(b)) => a.code().cmp(&b.code()),
+            _ => self.rank().cmp(&o.rank()),
+        }
+    }
+}
+
+/// What has been counted so far of one field in one place.
+#[derive(Debug, Clone, Copy)]
+struct Tally {
+    filled: u64,
+    numbers: u64,
+    sum: f64,
+    product: f64,
+    min: f64,
+    max: f64,
+    mean: f64,
+    squares: f64,
+    error: Option<ErrKind>,
+}
+
+impl Tally {
+    const NEW: Self = Self {
+        filled: 0,
+        numbers: 0,
+        sum: 0.0,
+        product: 1.0,
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+        mean: 0.0,
+        squares: 0.0,
+        error: None,
+    };
+
+    fn add(&mut self, v: &Value) {
+        match v {
+            Value::Empty => return,
+            Value::Num(n) => {
+                self.numbers += 1;
+                self.sum += n;
+                self.product *= n;
+                self.min = self.min.min(*n);
+                self.max = self.max.max(*n);
+                let off = n - self.mean;
+                self.mean += off / self.numbers as f64;
+                self.squares += off * (n - self.mean);
+            }
+            Value::Err(e) => {
+                self.error.get_or_insert(*e);
+            }
+            _ => {}
+        }
+        self.filled += 1;
+    }
+
+    /// The result. `None` where nothing was counted.
+    fn result(&self, f: PivotFunction) -> Option<Content> {
+        use PivotFunction as F;
+        if self.filled == 0 {
+            return None;
+        }
+        let n = self.numbers as f64;
+        let number = match (f, self.error) {
+            (F::Count, _) => self.filled as f64,
+            (F::CountNumbers, _) => n,
+            (_, Some(e)) => return Some(Content::Error(e)),
+            (F::Sum, _) => self.sum,
+            (F::Max | F::Min | F::Product, _) if self.numbers == 0 => 0.0,
+            (F::Max, _) => self.max,
+            (F::Min, _) => self.min,
+            (F::Product, _) => self.product,
+            (F::Average | F::StdDevP | F::VarP, _) if self.numbers == 0 => {
+                return Some(Content::Error(ErrKind::Div0));
+            }
+            (F::StdDev | F::Var, _) if self.numbers < 2 => {
+                return Some(Content::Error(ErrKind::Div0));
+            }
+            (F::Average, _) => self.sum / n,
+            (F::StdDev, _) => (self.squares / (n - 1.0)).max(0.0).sqrt(),
+            (F::StdDevP, _) => (self.squares / n).max(0.0).sqrt(),
+            (F::Var, _) => self.squares / (n - 1.0),
+            (F::VarP, _) => self.squares / n,
+        };
+        Some(if number.is_finite() {
+            Content::Number(number)
+        } else {
+            Content::Error(ErrKind::Num)
+        })
+    }
+}
+
+/// The labels of some fields, and the groups they make.
+struct Axis {
+    /// For each field its labels in order, each with the cell of the source
+    /// that has it first.
+    labels: Vec<Vec<(Label, Option<CellRef>)>>,
+    /// The different rows of labels, in order, as indexes into `labels`.
+    leaves: Vec<Vec<u32>>,
+    /// Each beginning of such a row, with a number of its own. 0 is the
+    /// empty one, which stands for everything.
+    groups: HashMap<Vec<u32>, u32>,
+    /// For each record of the source its groups, from all to the closest.
+    paths: Vec<Vec<u32>>,
+}
+
+/// A line or a column of the table.
+#[derive(Debug, Clone)]
+struct Line {
+    /// The first of its leaf's labels that it shows, and one after the last.
+    shows: (usize, usize),
+    /// An example of its leaf.
+    leaf: usize,
+    /// How many labels lead to its numbers.
+    depth: usize,
+    /// Whether it is the total of a group, after the group.
+    total: bool,
+    /// Whether it is the total of everything.
+    grand: bool,
+}
+
+impl Axis {
+    fn group(&self, l: &Line) -> u32 {
+        if l.depth == 0 {
+            return 0;
+        }
+        self.groups[&self.leaves[l.leaf][..l.depth]]
+    }
+
+    /// The lines: each leaf, and the totals of the groups before them
+    /// (`ahead`) or after them.
+    fn lines(&self, ahead: bool, grand: bool) -> Vec<Line> {
+        let n = self.labels.len();
+        let mut out: Vec<Line> = Vec::new();
+        let line = |shows, leaf, depth| Line {
+            shows,
+            leaf,
+            depth,
+            total: false,
+            grand: false,
+        };
+        if n == 0 {
+            return vec![line((0, 0), 0, 0)];
+        }
+        for (i, leaf) in self.leaves.iter().enumerate() {
+            let same = |j: usize| {
+                let other = self.leaves.get(j)?;
+                Some(leaf.iter().zip(other).take_while(|(a, b)| a == b).count())
+            };
+            let new = i.checked_sub(1).and_then(same).unwrap_or(0);
+            if ahead {
+                for k in new..n {
+                    out.push(line((k, k + 1), i, k + 1));
+                }
+            } else {
+                out.push(line((new, n), i, n));
+                let ends = same(i + 1).unwrap_or(0);
+                for k in (ends + 1..n).rev() {
+                    out.push(Line {
+                        total: true,
+                        ..line((k - 1, k), i, k)
+                    });
+                }
+            }
+        }
+        if grand {
+            out.push(Line {
+                grand: true,
+                ..line((0, 0), 0, 0)
+            });
+        }
+        out
+    }
+}
+
+impl Builder<'_> {
+    /// The value of a cell of the plan. `None` if it is not known.
+    fn plan_value(&self, sheet: usize, row: u32, col: u32) -> Option<Value> {
+        let Some(cell) = self.sheets[sheet].cells.get(&(row, col)) else {
+            return Some(Value::Empty);
+        };
+        Some(match &cell.content {
+            Content::Blank => Value::Empty,
+            Content::Number(n) => Value::Num(*n),
+            Content::Text(t) => Value::text(t),
+            Content::Bool(b) => Value::Bool(*b),
+            Content::Error(e) => Value::Err(*e),
+            Content::Rich(runs) => {
+                Value::text(runs.iter().map(|r| r.text.as_str()).collect::<String>())
+            }
+            Content::Formula(f) => f.result.clone()?,
+            Content::Spilled(v) => v.clone(),
+        })
+    }
+
+    /// The label of a cell of a source.
+    pub(super) fn label(&self, sheet: usize, row: u32, col: u32) -> Option<Label> {
+        Some(match self.plan_value(sheet, row, col)? {
+            Value::Num(n) => Label::Number(if n == 0.0 { 0 } else { n.to_bits() }),
+            Value::Text(t) if t.is_empty() => Label::Blank,
+            Value::Text(t) => Label::Text(t.to_lowercase()),
+            Value::Bool(b) => Label::Bool(b),
+            Value::Err(e) => Label::Error(e),
+            _ => Label::Blank,
+        })
+    }
+
+    fn axis(&self, p: &PlanPivot, fields: &[String], last: u32) -> Option<Axis> {
+        let r = p.source.range;
+        let cols: Vec<u32> = fields
+            .iter()
+            .filter_map(|f| p.fields.iter().position(|x| x == f))
+            .map(|i| r.c1 + i as u32)
+            .collect();
+        let mut labels: Vec<Vec<(Label, Option<CellRef>)>> = Vec::new();
+        // For each field, the index of the label of each record.
+        let mut of: Vec<Vec<u32>> = Vec::new();
+        for &col in &cols {
+            let mut seen: HashMap<Label, u32> = HashMap::new();
+            let mut list: Vec<(Label, Option<CellRef>)> = Vec::new();
+            let mut mine: Vec<u32> = Vec::new();
+            for row in r.r1 + 1..=last {
+                let l = self.label(p.source.sheet, row, col)?;
+                let i = *seen.entry(l.clone()).or_insert_with(|| {
+                    list.push((l, Some(CellRef::new(row, col))));
+                    list.len() as u32 - 1
+                });
+                mine.push(i);
+            }
+            if r.r2 > last {
+                // The empty rows of the source are one record.
+                let i = *seen.entry(Label::Blank).or_insert_with(|| {
+                    list.push((Label::Blank, None));
+                    list.len() as u32 - 1
+                });
+                mine.push(i);
+            }
+            let mut order: Vec<u32> = (0..list.len() as u32).collect();
+            order.sort_by(|a, b| list[*a as usize].0.cmp(&list[*b as usize].0));
+            let mut place = vec![0u32; list.len()];
+            for (to, from) in order.iter().enumerate() {
+                place[*from as usize] = to as u32;
+            }
+            labels.push(order.iter().map(|i| list[*i as usize].clone()).collect());
+            of.push(mine.into_iter().map(|i| place[i as usize]).collect());
+        }
+        let records = (last - r.r1) as usize + usize::from(r.r2 > last);
+        let mut groups: HashMap<Vec<u32>, u32> = HashMap::from([(Vec::new(), 0)]);
+        let mut paths: Vec<Vec<u32>> = Vec::with_capacity(records);
+        let mut leaves: HashSet<Vec<u32>> = HashSet::new();
+        for i in 0..records {
+            let key: Vec<u32> = of.iter().map(|o| o[i]).collect();
+            let mut path = Vec::with_capacity(key.len() + 1);
+            for k in 0..=key.len() {
+                let next = groups.len() as u32;
+                path.push(*groups.entry(key[..k].to_vec()).or_insert(next));
+            }
+            paths.push(path);
+            leaves.insert(key);
+        }
+        let mut leaves: Vec<Vec<u32>> = leaves.into_iter().collect();
+        leaves.sort_unstable();
+        Some(Axis {
+            labels,
+            leaves,
+            groups,
+            paths,
+        })
+    }
+
+    /// The text and the look of a label of the source.
+    fn label_cell(&self, p: &PlanPivot, l: &(Label, Option<CellRef>)) -> (Content, Option<String>) {
+        let blank = || Content::Text(words(self.fmt.locale.lang).blank.into());
+        let Some(at) = l.1.filter(|_| l.0 != Label::Blank) else {
+            return (blank(), None);
+        };
+        let format = self.sheets[p.source.sheet]
+            .cells
+            .get(&(at.row, at.col))
+            .and_then(|c| self.styles[c.style as usize].format.clone());
+        match self.plan_value(p.source.sheet, at.row, at.col) {
+            Some(Value::Num(n)) => (Content::Number(n), format),
+            Some(Value::Text(t)) => (Content::Text(t.to_string()), None),
+            Some(Value::Bool(b)) => (Content::Bool(b), None),
+            Some(Value::Err(e)) => (Content::Error(e), None),
+            _ => (blank(), None),
+        }
+    }
+
+    /// Works out a pivot table and puts it into its cells. Says why if it
+    /// cannot.
+    pub(super) fn fill_pivot(&mut self, si: usize, p: &mut PlanPivot) -> Result<(), String> {
+        let words = words(self.fmt.locale.lang);
+        let r = p.source.range;
+        let last =
+            r.r2.min(self.sheets[p.source.sheet].used_rows.max(1) - 1)
+                .max(r.r1);
+        let unknown = || "its source holds formulas that are not calculated here".to_owned();
+        let places = (p.rows.len() as u64 + 1) * (p.columns.len() as u64 + 1);
+        let work = u64::from(last - r.r1 + 1) * places * p.values.len() as u64;
+        self.pivot_work = self.pivot_work.saturating_add(work);
+        if self.pivot_work > self.limits.cells.saturating_mul(4) {
+            return Err("there is too much to add up".into());
+        }
+        let rows = self.axis(p, &p.rows, last).ok_or_else(unknown)?;
+        let cols = self.axis(p, &p.columns, last).ok_or_else(unknown)?;
+        // The numbers of every group of rows in every group of columns.
+        let n = p.values.len();
+        let at: Vec<u32> = p
+            .values
+            .iter()
+            .filter_map(|v| p.fields.iter().position(|f| *f == v.field))
+            .map(|i| r.c1 + i as u32)
+            .collect();
+        let mut tallies: HashMap<(u32, u32), Vec<Tally>> = HashMap::new();
+        for (i, (down, across)) in rows.paths.iter().zip(&cols.paths).enumerate() {
+            let row = r.r1 + 1 + i as u32;
+            if row > last {
+                continue;
+            }
+            let values: Vec<Value> = at
+                .iter()
+                .map(|c| self.plan_value(p.source.sheet, row, *c))
+                .collect::<Option<_>>()
+                .ok_or_else(unknown)?;
+            for &a in down {
+                for &b in across {
+                    let t = tallies.entry((a, b)).or_insert_with(|| vec![Tally::NEW; n]);
+                    for (t, v) in t.iter_mut().zip(&values) {
+                        t.add(v);
+                    }
+                }
+            }
+        }
+
+        // ----- the shape of the table -----
+        let compact = p.layout == PivotLayout::Compact;
+        let (nr, nc) = (p.rows.len(), p.columns.len());
+        let label_cols = match (nr, nc) {
+            (0, 0) => 0,
+            _ if compact => 1,
+            _ => nr.max(1),
+        } as u32;
+        let heads = if nc == 0 {
+            1
+        } else {
+            1 + nc as u32 + u32::from(n > 1)
+        };
+        let lines = rows.lines(p.layout != PivotLayout::Tabular, p.column_totals && nr > 0);
+        let columns = cols.lines(false, p.row_totals && nc > 0);
+        let top = p.at.row
+            + if p.filters.is_empty() {
+                0
+            } else {
+                p.filters.len() as u32 + 1
+            };
+        let left = p.at.col;
+        let height = u64::from(heads) + lines.len() as u64;
+        let width = u64::from(label_cols) + (columns.len() * n) as u64;
+        let fits = u64::from(top) + height <= u64::from(p.room.r2) + 1
+            && u64::from(left) + width <= u64::from(p.room.c2) + 1;
+        if !fits || height * width > self.limits.cells.saturating_sub(self.cells) {
+            return Err("it needs more cells than there are".into());
+        }
+        let body = Range {
+            r1: top,
+            c1: left,
+            r2: top + height as u32 - 1,
+            c2: left + width as u32 - 1,
+        };
+
+        // ----- its cells -----
+        let mut out: Vec<(u32, u32, Content, Option<String>, u8)> = Vec::new();
+        let text = |t: &str| Content::Text(t.to_owned());
+        for (i, f) in p.filters.iter().enumerate() {
+            let row = p.at.row + i as u32;
+            out.push((row, left, text(f), None, 0));
+            out.push((row, left + 1, text(words.all), None, 0));
+        }
+        let captions: Vec<String> = p
+            .values
+            .iter()
+            .map(|v| v.name.clone().unwrap_or_default())
+            .collect();
+        let first = left + label_cols;
+        let head = top + heads - 1;
+        if compact && nr > 0 {
+            out.push((head, left, text(words.row_labels), None, 0));
+        } else {
+            for (k, f) in p.rows.iter().enumerate() {
+                out.push((head, left + k as u32, text(f), None, 0));
+            }
+        }
+        if nc == 0 {
+            for (k, c) in captions.iter().enumerate() {
+                out.push((head, first + k as u32, text(c), None, 0));
+            }
+        } else {
+            if n == 1 {
+                // Without fields down the side it names the only line.
+                let row = if nr == 0 { top + heads } else { top };
+                out.push((row, left, text(&captions[0]), None, 0));
+            }
+            let names: Vec<&str> = if compact {
+                vec![words.column_labels]
+            } else {
+                let more = (n > 1).then_some(words.values);
+                p.columns.iter().map(String::as_str).chain(more).collect()
+            };
+            for (k, f) in names.into_iter().enumerate() {
+                let col = first + k as u32;
+                if col <= body.c2 {
+                    out.push((top, col, text(f), None, 0));
+                }
+            }
+            for (i, l) in columns.iter().enumerate() {
+                let col = first + (i * n) as u32;
+                if l.grand {
+                    for (k, c) in captions.iter().enumerate() {
+                        let t = if n == 1 {
+                            words.grand_total.to_owned()
+                        } else {
+                            format!("{}{c}", words.total_of)
+                        };
+                        out.push((top + 1, col + k as u32, Content::Text(t), None, 0));
+                    }
+                    continue;
+                }
+                let leaf = &cols.leaves[l.leaf];
+                for k in l.shows.0..l.shows.1 {
+                    let label = &cols.labels[k][leaf[k] as usize];
+                    let row = top + 1 + k as u32;
+                    if l.total {
+                        let shown = self.label_text(p, label);
+                        for (j, c) in captions.iter().enumerate() {
+                            let t = if n == 1 {
+                                format!("{}{shown}{}", words.total.0, words.total.1)
+                            } else {
+                                format!("{shown} {c}")
+                            };
+                            out.push((row, col + j as u32, Content::Text(t), None, 0));
+                        }
+                    } else {
+                        let (content, format) = self.label_cell(p, label);
+                        out.push((row, col, content, format, 0));
+                    }
+                }
+                if n > 1 && !l.total {
+                    for (j, c) in captions.iter().enumerate() {
+                        out.push((head, col + j as u32, text(c), None, 0));
+                    }
+                }
+            }
+        }
+        for (i, l) in lines.iter().enumerate() {
+            let row = top + heads + i as u32;
+            if l.grand {
+                out.push((row, left, text(words.grand_total), None, 0));
+            } else if nr > 0 {
+                let leaf = &rows.leaves[l.leaf];
+                for k in l.shows.0..l.shows.1 {
+                    let label = &rows.labels[k][leaf[k] as usize];
+                    let col = if compact { left } else { left + k as u32 };
+                    if l.total {
+                        let shown = self.label_text(p, label);
+                        let t = format!("{}{shown}{}", words.total.0, words.total.1);
+                        out.push((row, col, Content::Text(t), None, 0));
+                    } else {
+                        let (content, format) = self.label_cell(p, label);
+                        // Labels of every depth share a column and are
+                        // moved in.
+                        let indent = if compact { k.min(15) as u8 } else { 0 };
+                        out.push((row, col, content, format, indent + 1));
+                    }
+                }
+            }
+            let a = rows.group(l);
+            for (c, across) in columns.iter().enumerate() {
+                let Some(t) = tallies.get(&(a, cols.group(across))) else {
+                    continue;
+                };
+                for (j, v) in p.values.iter().enumerate() {
+                    if let Some(content) = t[j].result(v.function) {
+                        let col = first + (c * n + j) as u32;
+                        out.push((row, col, content, v.format.clone(), 0));
+                    }
+                }
+            }
+        }
+        for (row, col, content, format, label) in out {
+            if !self.count_cell("") {
+                return Ok(());
+            }
+            let mut style = self.context(si, row, col);
+            let props = StyleProps {
+                format,
+                // Numbers and dates among the labels stand on the left.
+                align: (label > 0).then_some(Align {
+                    h: Some(HAlign::Left),
+                    v: None,
+                }),
+                indent: (label > 1).then(|| label - 1),
+                ..StyleProps::default()
+            };
+            if props != StyleProps::default() {
+                let own = self.intern(props, "");
+                style = self.merge(style, own);
+            }
+            let cell = PlanCell {
+                content,
+                style,
+                extra: None,
+            };
+            self.sheets[si].cells.insert((row, col), cell);
+        }
+        let end = (body.r2 + 1, (body.c2 + 1).max(left + 2));
+        let s = &mut self.sheets[si];
+        s.used_rows = s.used_rows.max(end.0);
+        s.used_cols = s.used_cols.max(end.1);
+        p.body = Some(body);
+        Ok(())
+    }
+
+    /// A label as text, for the total of its group.
+    fn label_text(&self, p: &PlanPivot, l: &(Label, Option<CellRef>)) -> String {
+        match l.1 {
+            Some(at) if l.0 != Label::Blank => self.shown(p.source.sheet, at.row, at.col),
+            _ => words(self.fmt.locale.lang).blank.to_owned(),
+        }
+    }
+
+    /// The formulas that read cells of pivot tables. They were calculated
+    /// while those cells were empty, so their results go.
+    pub(super) fn forget_pivot_readers(&mut self) {
+        let rooms: Vec<(u32, Range)> = self
+            .sheets
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.pivots.iter().map(move |p| (i as u32, p.room)))
+            .collect();
+        if rooms.is_empty() {
+            return;
+        }
+        let readers = self.eng.readers_of(&rooms);
+        for &f in &readers {
+            let (si, at) = {
+                let p = &self.pending[f as usize];
+                (p.sheet, p.cell)
+            };
+            let spill = self.eng.formulas[f as usize].spill;
+            for row in spill.iter().flat_map(|r| r.r1..=r.r2) {
+                for col in spill.iter().flat_map(|r| r.c1..=r.c2) {
+                    if let Some(c) = self.sheets[si].cells.get_mut(&(row, col)) {
+                        if matches!(c.content, Content::Spilled(_)) {
+                            c.content = Content::Blank;
+                        }
+                    }
+                }
+            }
+            if let Some(Content::Formula(pf)) = self.sheets[si]
+                .cells
+                .get_mut(&(at.row, at.col))
+                .map(|c| &mut c.content)
+            {
+                pf.result = None;
+                pf.spill = None;
+            }
+        }
+        if let Some(first) = readers.first() {
+            let p = &self.pending[*first as usize];
+            let path = Arc::clone(&p.path);
+            let place = format!("{}!{}", quote_sheet(&self.sheets[p.sheet].name), p.cell);
+            self.warn(
+                &path,
+                format!(
+                    "{} formula(s) read cells of a pivot table, such as {place}; Excel calculates them when the file is opened",
+                    readers.len()
+                ),
+                Some("to have the result in the file, read the source with SUMIFS and the like".into()),
+            );
+        }
+    }
+}

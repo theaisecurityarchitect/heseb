@@ -1034,6 +1034,62 @@ impl Engine {
     }
 
     /// The formulas a formula names outright.
+    /// The formulas that read any of these cells, directly or through other
+    /// formulas, in rising order. In doubt a formula is among them.
+    pub fn readers_of(&mut self, cells: &[(u32, Range)]) -> Vec<u32> {
+        self.steps.set(0);
+        let mut found: Vec<bool> = vec![false; self.formulas.len()];
+        let mut todo: Vec<u32> = Vec::new();
+        let mut areas = Vec::new();
+        for (i, fm) in self.formulas.iter().enumerate() {
+            areas.clear();
+            let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
+            let all = cx.static_areas(&fm.expr, &mut areas).is_ok();
+            let reads = |a: &AreaRef| {
+                cells
+                    .iter()
+                    .any(|(s, r)| *s == a.sheet && r.overlaps(&a.range))
+            };
+            if self.tick((areas.len() * cells.len()) as u64).is_err()
+                || !all
+                || areas.iter().any(reads)
+            {
+                found[i] = true;
+                todo.push(i as u32);
+            }
+        }
+        if todo.is_empty() {
+            return todo;
+        }
+        // Who reads whom.
+        let mut readers: HashMap<u32, Vec<u32>> = HashMap::new();
+        for i in 0..self.formulas.len() as u32 {
+            match self.precedents(i) {
+                Ok(from) => {
+                    for p in from {
+                        readers.entry(p).or_default().push(i);
+                    }
+                }
+                Err(_) if !found[i as usize] => {
+                    found[i as usize] = true;
+                    todo.push(i);
+                }
+                Err(_) => {}
+            }
+        }
+        while let Some(f) = todo.pop() {
+            for &r in readers.get(&f).into_iter().flatten() {
+                if !found[r as usize] {
+                    found[r as usize] = true;
+                    todo.push(r);
+                }
+            }
+        }
+        (0..self.formulas.len() as u32)
+            .filter(|i| found[*i as usize])
+            .collect()
+    }
+
     fn precedents(&self, f: u32) -> R<Vec<u32>> {
         let fm = &self.formulas[f as usize];
         let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);

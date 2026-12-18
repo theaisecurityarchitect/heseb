@@ -1120,7 +1120,7 @@ fn pivot_tables() {
     let t = &p["xl/pivotTables/pivotTable1.xml"];
     assert!(t.contains("name=\"PivotTable1\""));
     // The filter stands at A3, the table two rows below.
-    assert!(t.contains("<location ref=\"A5\""), "{t}");
+    assert!(t.contains(" ref=\"A5:G11\""), "{t}");
     assert!(
         t.contains("<rowFields count=\"1\"><field x=\"0\"/></rowFields>"),
         "{t}"
@@ -1142,7 +1142,10 @@ fn pivot_tables() {
         "{t}"
     );
     let t2 = &p["xl/pivotTables/pivotTable2.xml"];
-    assert!(t2.contains("<location ref=\"A30\""), "{t2}");
+    assert!(
+        t2.contains("ref=\"A30:B39\" firstHeaderRow=\"0\" firstDataRow=\"1\""),
+        "{t2}"
+    );
     assert!(
         t2.contains("<rowFields count=\"2\"><field x=\"1\"/><field x=\"0\"/></rowFields>"),
         "{t2}"
@@ -1754,4 +1757,145 @@ fn words_of_charts_that_do_not_fit() {
         "x".repeat(256)
     ));
     assert!(long.is_err_and(|e| e.to_string().contains("up to 255 characters")));
+}
+
+/// The cells of a block of a planned sheet as texts, row by row.
+fn block(plan: &heseb::Plan, sheet: usize, at: &str) -> Vec<String> {
+    use heseb::build::Content;
+    let r = heseb::addr::Range::parse(at).expect("a range");
+    (r.r1..=r.r2)
+        .map(|row| {
+            let cells = (r.c1..=r.c2).map(|col| {
+                match plan.sheets[sheet]
+                    .cells
+                    .get(&(row, col))
+                    .map(|c| &c.content)
+                {
+                    None | Some(Content::Blank) => String::new(),
+                    Some(Content::Number(n)) => n.to_string(),
+                    Some(Content::Text(t)) => t.clone(),
+                    Some(Content::Error(e)) => e.as_str().to_owned(),
+                    Some(other) => format!("{other:?}"),
+                }
+            });
+            cells.collect::<Vec<_>>().join("|")
+        })
+        .collect()
+}
+
+#[test]
+fn pivot_tables_hold_their_numbers() {
+    let book = |pivot: &str, more: &str| {
+        let json = format!(
+            r##"{{ "heseb": 1, {more} "sheets": [
+              {{ "name": "Data", "rows": [["Region", "Item", "Month", "Volume"],
+                ["North", "Pen", 2, 10], ["south", "Pen", 10, 20], ["NORTH", "Ink", 2, {{ "formula": "=2+3" }}],
+                ["East", "Ink", 10, null], [null, "Ink", 2, "none"]] }},
+              {{ "name": "P", "pivots": [{{ "source": "Data!A1:D6", {pivot} }}] }}] }}"##
+        );
+        heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let p = book(
+        r#""rows": ["Region"], "values": ["Volume", { "field": "Volume", "function": "count" }]"#,
+        "",
+    );
+    assert_eq!(
+        block(&p, 1, "A1:D7"),
+        [
+            "Row Labels|Sum of Volume|Count of Volume|",
+            // Nothing to add up, and a text that is none.
+            "East|||",
+            "North|15|2|",
+            "south|20|1|",
+            "(blank)|0|1|",
+            "Grand Total|35|4|",
+            "|||",
+        ]
+    );
+    // Numbers in order as numbers; totals switched off.
+    let p = book(
+        r#""rows": ["Month"], "columns": ["Item"], "values": ["Volume"], "row_totals": false, "column_totals": false, "layout": "tabular""#,
+        r#""lang": "de","#,
+    );
+    assert_eq!(
+        block(&p, 1, "A1:D5"),
+        [
+            "Summe von Volume|Item||",
+            "|Ink|Pen|",
+            "2|5|10|",
+            "10||20|",
+            "|||",
+        ]
+        .map(|l| if l.starts_with("|Ink") {
+            "Month|Ink|Pen|"
+        } else {
+            l
+        })
+    );
+    // Nothing down the side.
+    let p = book(
+        r#""columns": ["Item"], "values": [{ "field": "Volume", "name": "Total" }]"#,
+        "",
+    );
+    assert_eq!(
+        block(&p, 1, "A1:E3"),
+        [
+            "|Column Labels|||",
+            "|Ink|Pen|Grand Total|",
+            "Total|5|30|35|"
+        ]
+    );
+    let p = book(
+        r#""values": [{ "field": "Volume", "function": "max" }, { "field": "Volume", "function": "min" }, { "field": "Volume", "function": "stdevp" }, { "field": "Volume", "function": "product" }], "at": "C2", "filters": ["Item"]"#,
+        "",
+    );
+    let got = block(&p, 1, "C2:G5");
+    assert_eq!(got[0], "Item|(All)|||");
+    assert_eq!(
+        got[2],
+        "Max of Volume|Min of Volume|StdDevp of Volume|Product of Volume|"
+    );
+    assert!(
+        got[3].starts_with("20|5|6.2360956") && got[3].ends_with("|1000|"),
+        "{got:?}"
+    );
+    // Too few numbers for a spread, and an error in the source.
+    let p = book(
+        r#""rows": ["Item"], "values": [{ "field": "Volume", "function": "var" }]"#,
+        "",
+    );
+    assert_eq!(block(&p, 1, "A2:B2"), ["Ink|#DIV/0!"]);
+}
+
+#[test]
+fn what_reads_a_pivot_table_is_left_to_excel() {
+    let json = r#"{ "heseb": 1, "sheets": [
+        { "name": "Data", "rows": [["k", "v"], ["a", 1], ["b", 2]] },
+        { "name": "P", "pivots": [{ "source": "Data!A1:B3", "rows": ["k"], "values": ["v"] }],
+          "cells": { "H1": { "formula": "=SUM(B1:B4)" }, "H2": { "formula": "=H1+1" }, "H3": { "formula": "=SUM(Data!B2:B3)" } } }] }"#;
+    let p = heseb::plan(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let result = |row: u32| match &p.sheets[1].cells[&(row, 7)].content {
+        heseb::build::Content::Formula(f) => f.result.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((result(0), result(1)), (None, None));
+    assert_eq!(result(2), Some(heseb::formula::Value::Num(3.0)));
+    assert!(
+        p.warnings.iter().any(|w| w
+            .message
+            .contains("2 formula(s) read cells of a pivot table")),
+        "{:?}",
+        p.warnings
+    );
+    // A source that is not known leaves the table to Excel.
+    let json = json.replace(r#"["b", 2]"#, r#"["b", { "formula": "=P!B2" }]"#);
+    let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(block(&p, 1, "A1:B2"), ["|", "|"]);
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.message.contains("empty until Excel")),
+        "{:?}",
+        p.warnings
+    );
 }

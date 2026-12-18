@@ -511,16 +511,23 @@ Excel.
 | `layout` | `compact`, `outline` or `tabular`. |
 | `row_totals`, `column_totals` | Whether each row and each column ends with a total. |
 
-**Excel works out the content of a pivot table when it opens the file.** The
-file holds what the table is made of, not its numbers. A program that does
-not calculate pivot tables shows an empty one, and Excel asks to save the
-file on closing. Where the numbers have to be in the file, use formulas such
-as `SUMIFS`, which Heseb calculates.
+Heseb works out the numbers and puts them into the cells, so that programs
+that do not calculate pivot tables show them too. **Excel works them out again
+when it opens the file** and may lay out details its own way; it then asks to
+save the file on closing. Labels stand in order: numbers, texts, then
+`(blank)` for empty cells. The words around them, such as `Grand Total` and
+`Sum of Volume`, are English, or German with `"lang": "de"`.
+
+Formulas that read cells of a pivot table have no result in the file; Excel
+calculates them, and a warning says so. To have the number in the file, read
+the source with `SUMIFS` and the like. A pivot table stays empty until Excel
+opens the file, also with a warning, if its source holds formulas Heseb does
+not calculate.
 
 Heseb works out how far the table can grow from the labels in the source,
 and reports whatever stands in that room, since Excel refuses to fill a
-pivot table over other content. On a protected sheet Excel cannot fill the
-table at all; Heseb warns.
+pivot table over other content. On a protected sheet Excel cannot work the
+table out again; it keeps the numbers of the file, and Heseb warns.
 
 Slicers are not available yet.
 

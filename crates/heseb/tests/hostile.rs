@@ -1324,3 +1324,38 @@ fn many_formulas_that_wait_for_each_other() {
     edit(&data_sheet(&rows), json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
+
+#[test]
+fn adding_up_pivot_tables_is_bounded() {
+    // Many fields on both sides make very many groups of few rows.
+    let heads: Vec<String> = (0..24).map(|i| format!("\"f{i}\"")).collect();
+    let rows: Vec<String> = (0..60)
+        .map(|r| {
+            let cells: Vec<String> = (0..24).map(|c| (r * 31 + c).to_string()).collect();
+            format!("[{}]", cells.join(","))
+        })
+        .collect();
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "D", "rows": [[{}],{}] }},
+            {{ "name": "P", "pivots": [{{ "source": "D!A1:X61", "rows": [{}], "columns": [{}], "values": ["f23"] }}] }}] }}"#,
+        heads.join(","),
+        rows.join(","),
+        heads[..11].join(","),
+        heads[11..22].join(",")
+    );
+    let tight = Limits {
+        cells: 2000,
+        ..Limits::default()
+    };
+    let p = heseb::plan(&json, &tight).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.message.contains("too much to add up")),
+        "{:?}",
+        p.warnings
+    );
+    assert!(p.sheets[1].cells.is_empty());
+    let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.warnings.is_empty() && p.sheets[1].cells.len() > 1000);
+}

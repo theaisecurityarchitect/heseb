@@ -36,6 +36,7 @@ mod drawings;
 mod extras;
 mod filter;
 mod pivot;
+mod pivot_fill;
 pub use drawings::{Dash, PlanImage, PlanShape, PlanTextBox};
 pub use extras::{
     Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
@@ -573,6 +574,8 @@ struct Builder<'a> {
     drawings: usize,
     picture_bytes: usize,
     row_work: u64,
+    /// The steps taken to add up pivot tables.
+    pivot_work: u64,
     pivots: usize,
     files: &'a crate::files::Files,
     stripped: bool,
@@ -633,6 +636,7 @@ pub fn build(
         drawings: 0,
         picture_bytes: 0,
         row_work: 0,
+        pivot_work: 0,
         pivots: 0,
         files,
         stripped: false,
@@ -1590,6 +1594,7 @@ impl Builder<'_> {
             self.sheet_drawings(si);
             self.sheet_pivots(si);
         }
+        self.fill_pivots();
         for si in 0..wb.sheets.len() {
             self.widths(si);
         }

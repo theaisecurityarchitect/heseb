@@ -1,8 +1,9 @@
 //! Pivot tables: what they sum up and where they stand.
 //!
-//! The file says what a pivot table is made of. Excel works out its
-//! content when it opens the file, so Heseb checks all it can before: the
-//! fields exist, and the place the table will need is free.
+//! The file says what a pivot table is made of, and holds its numbers. Excel
+//! works out its content again when it opens the file, so Heseb checks all
+//! it can before: the fields exist, and the place the table will need is
+//! free.
 
 use super::*;
 use crate::model::{Pivot, PivotFunction, PivotLayout};
@@ -50,6 +51,9 @@ pub struct PlanPivot {
     pub column_totals: bool,
     /// The cells it may come to fill, at the most.
     pub room: Range,
+    /// The cells it fills, without its filters. `None` if its numbers were
+    /// not worked out here.
+    pub body: Option<Range>,
 }
 
 /// The most fields of a kind in a pivot table.
@@ -72,7 +76,7 @@ fn pivot_style(s: &str) -> Option<Option<(char, u8)>> {
 
 impl Builder<'_> {
     /// The text a cell shows, for a header or a label.
-    fn shown(&self, sheet: usize, row: u32, col: u32) -> String {
+    pub(super) fn shown(&self, sheet: usize, row: u32, col: u32) -> String {
         match self.sheets[sheet].cells.get(&(row, col)) {
             Some(cell) => {
                 let style = &self.styles[cell.style as usize];
@@ -209,6 +213,7 @@ impl Builder<'_> {
         }
         let mut values: Vec<PlanPivotValue> = Vec::new();
         let mut captions: HashSet<String> = HashSet::new();
+        let lang = self.fmt.locale.lang;
         for (i, v) in p.values.iter().enumerate() {
             let v = &v.0;
             let vp = format!("{path}/values/{i}");
@@ -245,9 +250,8 @@ impl Builder<'_> {
             };
             let caption = name
                 .clone()
-                .unwrap_or_else(|| format!("{:?} of {}", v.function, fields[f]))
-                .to_lowercase();
-            if !captions.insert(caption) {
+                .unwrap_or_else(|| pivot_fill::caption(lang, v.function, &fields[f]));
+            if !captions.insert(caption.to_lowercase()) {
                 self.err(
                     &vp,
                     format!(
@@ -278,7 +282,7 @@ impl Builder<'_> {
             values.push(PlanPivotValue {
                 field: fields[f].clone(),
                 function: v.function,
-                name,
+                name: Some(caption),
                 format,
             });
         }
@@ -315,11 +319,11 @@ impl Builder<'_> {
         let groups = |b: &Self, cols: &[usize]| -> u64 {
             // The different labels at every depth, counted together: a
             // line for each group and each group within it.
-            let mut seen: HashSet<Vec<String>> = HashSet::new();
+            let mut seen: HashSet<Vec<Option<pivot_fill::Label>>> = HashSet::new();
             for row in r.r1 + 1..=last {
-                let mut key: Vec<String> = Vec::with_capacity(cols.len());
+                let mut key = Vec::with_capacity(cols.len());
                 for &c in cols {
-                    key.push(b.shown(source.sheet, row, r.c1 + c as u32).to_lowercase());
+                    key.push(b.label(source.sheet, row, r.c1 + c as u32));
                     seen.insert(key.clone());
                 }
             }
@@ -366,6 +370,7 @@ impl Builder<'_> {
             row_totals: p.row_totals,
             column_totals: p.column_totals,
             room,
+            body: None,
         })
     }
 }
@@ -440,11 +445,32 @@ impl Builder<'_> {
             if self.sheets[si].protect.is_some() {
                 self.warn(
                     &path,
-                    "Excel cannot fill a pivot table on a protected sheet; it will stay empty",
+                    "Excel cannot fill a pivot table on a protected sheet; it keeps the numbers of this file",
                     Some("leave the sheet with the pivot table unprotected".into()),
                 );
             }
             self.sheets[si].pivots.push(pivot);
+        }
+    }
+
+    /// Puts the numbers of all pivot tables into their cells.
+    pub(super) fn fill_pivots(&mut self) {
+        if self.cx.count() > 0 {
+            return;
+        }
+        self.forget_pivot_readers();
+        for si in 0..self.sheets.len() {
+            for i in 0..self.sheets[si].pivots.len() {
+                let mut p = self.sheets[si].pivots[i].clone();
+                if let Err(why) = self.fill_pivot(si, &mut p) {
+                    self.warn(
+                        &format!("/sheets/{si}/pivots/{i}"),
+                        format!("the pivot table is empty until Excel opens the file: {why}"),
+                        None,
+                    );
+                }
+                self.sheets[si].pivots[i] = p;
+            }
         }
     }
 }

@@ -1,10 +1,10 @@
 //! What the writer does not know, added to the file it wrote.
 
-use crate::addr::{CellRef, quote_sheet};
+use crate::addr::{CellRef, Range, quote_sheet};
 use crate::book::relationships;
 use crate::build::{
-    ChartRange, Content, Dash, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanSeries,
-    PlanShape, PlanSheet, PlanTable, PlanTheme,
+    ChartRange, Content, Dash, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanPivot,
+    PlanSeries, PlanShape, PlanSheet, PlanTable, PlanTheme,
 };
 use crate::formula::Value;
 use crate::model::{ChartKind, Labels, LineEnd};
@@ -551,6 +551,21 @@ fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// A pivot table that says which cells it fills.
+fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
+    let lost = || "a pivot table was written in an unknown form".to_owned();
+    let cells = format!("{}:{}", body.first(), body.last());
+    let mut set = vec![("ref", cells.as_str())];
+    if p.columns.is_empty() {
+        // The headings of the values stand in one row with the others.
+        set.extend([("firstHeaderRow", "0"), ("firstDataRow", "1")]);
+    }
+    crate::edit::patch::set_attributes(xml, 1, "location", &set)
+        .ok()
+        .flatten()
+        .ok_or_else(lost)
+}
+
 /// Adds to the written file what the writer left out.
 pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let splits = plan.sheets.iter().any(|s| s.split != Default::default());
@@ -565,7 +580,12 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .flat_map(|s| &s.charts)
         .any(chart_needs_more);
     let shapes = plan.sheets.iter().any(|s| !s.shapes.is_empty());
-    if !plan.theme.is_set() && !splits && !tables && !charts && !shapes {
+    let pivots = plan
+        .sheets
+        .iter()
+        .flat_map(|s| &s.pivots)
+        .any(|p| p.body.is_some());
+    if !plan.theme.is_set() && !splits && !tables && !charts && !shapes && !pivots {
         return Ok(bytes);
     }
     // The file is our own; it may be as large as it came out.
@@ -607,6 +627,13 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
             .ok_or("the shapes of a sheet were not written")?;
         let xml = drawing(s, &pkg.read_text(&part)?)?;
         pkg.write(&part, xml.into_bytes());
+    }
+    for (i, p) in plan.sheets.iter().flat_map(|s| &s.pivots).enumerate() {
+        if let Some(body) = p.body {
+            let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
+            let xml = pivot(p, body, &pkg.read_text(&part)?)?;
+            pkg.write(&part, xml.into_bytes());
+        }
     }
     if charts {
         let mut n = 0;
