@@ -1069,7 +1069,6 @@ impl Builder<'_> {
                 self.sheets[si].sparklines.push(p);
             }
         }
-        self.sheet_filter(si);
         self.sheets[si].print = self.print(si);
         if let Some(crate::model::ProtectSpec(Some(p))) = &sheet.protect {
             let path = format!("/sheets/{si}/protect");

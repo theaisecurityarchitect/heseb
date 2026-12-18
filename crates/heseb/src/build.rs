@@ -26,8 +26,8 @@ use crate::formula::functions::file_prefix;
 use crate::formula::{Value, parse};
 use crate::model::{
     Axis, AxisSide, Cell, CellSpec, Chart, ChartKind, ColumnSpec, Columns, DataSet, Freeze, Hidden,
-    Info, Labels, Legend, LegendPosition, Link, Run, Sheet, Stacking, Table, TableRow, TotalFn,
-    Trendline, Width, Workbook,
+    Info, Labels, Legend, LegendPosition, Link, Run, Sheet, SortSpec, Stacking, Table, TableFilter,
+    TableRow, TotalFn, Trendline, Width, Workbook,
 };
 use crate::numfmt;
 use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpec};
@@ -279,6 +279,11 @@ pub struct PlanTable {
     pub last_column: bool,
     /// Whether the header has filter buttons.
     pub filter: bool,
+    /// What the filter lets through, by column of the table, from 0.
+    pub rules: Vec<(u32, FilterRule)>,
+    /// The columns of the table the rows were sorted by, and whether from
+    /// the largest to the smallest.
+    pub sort: Vec<(u32, bool)>,
 }
 
 /// Cells a chart reads.
@@ -2133,6 +2138,164 @@ impl Builder<'_> {
         }
     }
 
+    /// The order of the rows of a table, as places in the input, and the
+    /// columns they are sorted by. An empty order is that of the input.
+    #[allow(clippy::type_complexity)]
+    fn table_order(
+        &mut self,
+        t: &Table,
+        cols: &[TableColumnPlan],
+        data: Option<&DataSet>,
+        data_cols: &[Option<usize>],
+        path: &str,
+    ) -> Option<(Vec<u32>, Vec<(u32, bool)>)> {
+        let n_rows = data.map_or(t.rows.len(), |d| d.rows.len());
+        let mut keys: Vec<(u32, bool)> = Vec::new();
+        if t.sort.0.is_empty() {
+            return Some((Vec::new(), keys));
+        }
+        if t.sort.0.len() > 64 {
+            self.err(
+                &format!("{path}/sort"),
+                "a table is sorted by up to 64 columns",
+                None,
+            );
+            return None;
+        }
+        for (i, SortSpec(k)) in t.sort.0.iter().enumerate() {
+            let kp = format!("{path}/sort/{i}");
+            let wanted = k.column.trim().to_lowercase();
+            let Some(ci) = cols.iter().position(|c| c.name.to_lowercase() == wanted) else {
+                let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+                let hint = suggest(&k.column, &names);
+                self.err(
+                    &kp,
+                    format!("the table has no column \"{}\"", k.column),
+                    hint,
+                );
+                return None;
+            };
+            if cols[ci].formula.is_some() {
+                self.err(
+                    &kp,
+                    format!(
+                        "the column \"{}\" is calculated; rows are sorted by columns whose values are given",
+                        cols[ci].name
+                    ),
+                    None,
+                );
+                return None;
+            }
+            if keys.iter().any(|(c, _)| *c as usize == ci) {
+                self.err(&kp, format!("\"{}\" is named twice", cols[ci].name), None);
+                return None;
+            }
+            keys.push((ci as u32, k.descending));
+        }
+        if !self.spend_rows(
+            (n_rows as u64).saturating_mul(keys.len() as u64),
+            &format!("{path}/sort"),
+        ) {
+            return None;
+        }
+        // A formula in a row may name the cells beside it; moved with its
+        // row it would read others.
+        for (ri, row) in t.rows.iter().enumerate() {
+            let has = |c: &CellSpec| matches!(c, CellSpec::Full(c) if c.formula.is_some());
+            let found = match row {
+                TableRow::List(l) => l.iter().any(has),
+                TableRow::Map(m) => m.values().any(has),
+            };
+            if found {
+                self.err(
+                    &format!("{path}/rows/{ri}"),
+                    "a row with a formula of its own cannot be sorted",
+                    Some(
+                        "give the formula to the column, with [@Column] for cells of the same row"
+                            .into(),
+                    ),
+                );
+                return None;
+            }
+        }
+        let plain = |v: &Json, date: bool| -> Value {
+            match v {
+                Json::Number(n) => n.as_f64().map_or(Value::Empty, Value::Num),
+                Json::Bool(b) => Value::Bool(*b),
+                Json::String(s) => {
+                    let as_date = if date {
+                        date::parse_iso(s).or_else(|| date::parse_time(s))
+                    } else {
+                        None
+                    };
+                    as_date.map_or_else(|| Value::text(s), Value::Num)
+                }
+                _ => Value::Empty,
+            }
+        };
+        let value = |ri: usize, ci: usize| -> Value {
+            let is_date = cols[ci].date;
+            if let Some(d) = data {
+                return data_cols[ci]
+                    .and_then(|k| d.rows[ri].get(k))
+                    .map_or(Value::Empty, |v| plain(v, is_date));
+            }
+            let spec = match &t.rows[ri] {
+                TableRow::List(l) => l.get(ci),
+                TableRow::Map(m) => m.get(&cols[ci].name).or_else(|| m.get(&cols[ci].field)),
+            };
+            match spec {
+                None | Some(CellSpec::Empty) => Value::Empty,
+                Some(CellSpec::Value(v)) => plain(v, is_date),
+                Some(CellSpec::Full(c)) => {
+                    let number = |n: Option<f64>| n.map_or(Value::Empty, Value::Num);
+                    if let Some(v) = &c.value {
+                        plain(v, is_date)
+                    } else if let Some(s) = c.date.as_ref().or(c.datetime.as_ref()) {
+                        number(date::parse_iso(s))
+                    } else if let Some(s) = &c.time {
+                        number(date::parse_time(s))
+                    } else if let Some(s) = &c.duration {
+                        number(date::parse_duration(s))
+                    } else if let Some(runs) = &c.rich {
+                        let all: String = runs.iter().map(|r| r.0.text.as_str()).collect();
+                        Value::text(all)
+                    } else if let Some(s) = &c.error {
+                        ErrKind::parse(s.trim()).map_or(Value::Empty, Value::Err)
+                    } else {
+                        Value::Empty
+                    }
+                }
+            }
+        };
+        let values: Vec<Vec<Value>> = (0..n_rows)
+            .map(|ri| keys.iter().map(|(ci, _)| value(ri, *ci as usize)).collect())
+            .collect();
+        let mut order: Vec<u32> = (0..n_rows as u32).collect();
+        order.sort_by(|a, b| {
+            use std::cmp::Ordering;
+            let (a, b) = (&values[*a as usize], &values[*b as usize]);
+            for (i, (_, descending)) in keys.iter().enumerate() {
+                let (x, y) = (&a[i], &b[i]);
+                // Empty cells come last, whichever way the rest goes.
+                let o = match (matches!(x, Value::Empty), matches!(y, Value::Empty)) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => {
+                        let o = sort_cmp(x, y);
+                        if *descending { o.reverse() } else { o }
+                    }
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        });
+        Some((order, keys))
+    }
+
     fn table(&mut self, si: usize, t: &Table, path: &str) {
         let wb = self.wb;
         // The name.
@@ -2306,6 +2469,17 @@ impl Builder<'_> {
             return;
         }
         let n_rows = data.map_or(t.rows.len(), |d| d.rows.len());
+        if matches!(&t.filter, TableFilter::Columns(m) if !m.is_empty()) && !t.header {
+            self.err(
+                &format!("{path}/filter"),
+                "a table without a header row has no filter",
+                None,
+            );
+            return;
+        }
+        let Some((order, sort)) = self.table_order(t, &cols, data, &data_cols, path) else {
+            return;
+        };
         let totals = t.totals.unwrap_or_else(|| {
             t.columns.iter().any(|c| {
                 c.0.total.is_some() || c.0.total_label.is_some() || c.0.total_formula.is_some()
@@ -2423,11 +2597,13 @@ impl Builder<'_> {
         // Data.
         let first_data = r;
         for ri in 0..n_rows {
-            let rp = format!("{path}/rows/{ri}");
+            // Where the row stands in the input.
+            let src = order.get(ri).map_or(ri, |i| *i as usize);
+            let rp = format!("{path}/rows/{src}");
             let row = if data.is_some() {
                 None
             } else {
-                Some(&t.rows[ri])
+                Some(&t.rows[src])
             };
             if let Some(TableRow::List(list)) = row {
                 if list.len() > cols.len() {
@@ -2515,10 +2691,10 @@ impl Builder<'_> {
                     }
                     (None, Some(ds)) => {
                         let cp: Arc<str> =
-                            format!("/data/{}/{ri}", esc(t.from.as_deref().unwrap_or_default()))
+                            format!("/data/{}/{src}", esc(t.from.as_deref().unwrap_or_default()))
                                 .into();
                         let v = data_cols[ci]
-                            .and_then(|k| ds.rows[ri].get(k))
+                            .and_then(|k| ds.rows[src].get(k))
                             .unwrap_or(&Json::Null);
                         let mut d = self.draft(&CellSpec::Empty, si, &cp);
                         d.content = self.scalar(v, &cp);
@@ -2640,7 +2816,9 @@ impl Builder<'_> {
             banded_columns: t.banded_columns,
             first_column: t.first_column,
             last_column: t.last_column,
-            filter: t.filter && t.header,
+            filter: t.filter != TableFilter::Off && t.header,
+            rules: Vec::new(),
+            sort,
         });
     }
 
@@ -2798,6 +2976,10 @@ impl Builder<'_> {
         }
         self.eng.max_steps = self.limits.calc_steps;
         self.eng.deadline = self.limits.calc_time.map(|d| Instant::now() + d);
+        for (si, s) in self.sheets.iter().enumerate() {
+            let rows = s.rows.iter().filter(|(_, r)| r.hidden);
+            self.eng.sheets[si].hidden_rows = rows.map(|(r, _)| (*r, false)).collect();
+        }
         self.eng.calculate();
 
         // Circles are mistakes.
@@ -2841,6 +3023,26 @@ impl Builder<'_> {
         }
         if self.eng.out_of_budget {
             self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
+        }
+
+        // Filters hide rows by what the cells give. Subtotals leave hidden
+        // rows out, so they are calculated again.
+        if self.cx.count() == 0 {
+            for si in 0..self.sheets.len() {
+                self.sheet_filter(si);
+                self.table_filters(si);
+            }
+            let filtered = self
+                .eng
+                .sheets
+                .iter()
+                .any(|s| s.hidden_rows.values().any(|f| *f));
+            if filtered && self.eng.minds_hidden_rows() {
+                self.eng.recalculate();
+                if self.eng.out_of_budget {
+                    self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
+                }
+            }
         }
 
         // Results.
@@ -3635,6 +3837,22 @@ impl Builder<'_> {
             .get("default")
             .and_then(|p| p.size)
             .map_or(11.0, |p| p.0)
+    }
+}
+
+/// Orders two values as sorting does: numbers, texts, false and true, errors.
+fn sort_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let rank = |v: &Value| match v {
+        Value::Num(_) => 0,
+        Value::Text(_) => 1,
+        Value::Bool(_) => 2,
+        _ => 3,
+    };
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => x.total_cmp(y),
+        (Value::Text(x), Value::Text(y)) => crate::formula::value::text_cmp(x, y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => rank(a).cmp(&rank(b)),
     }
 }
 

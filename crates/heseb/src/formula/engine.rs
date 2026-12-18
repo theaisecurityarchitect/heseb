@@ -64,6 +64,9 @@ pub struct SheetData {
     pub used_cols: u32,
     /// Formulas that may spill and are not calculated yet.
     pending_spills: Vec<u32>,
+    /// The rows that are not shown, and whether a filter hides them.
+    /// `SUBTOTAL` and `AGGREGATE` leave such rows out.
+    pub hidden_rows: HashMap<u32, bool>,
 }
 
 impl SheetData {
@@ -178,6 +181,8 @@ pub struct Formula {
     pub circular: bool,
     state: State,
     may_spill: bool,
+    /// Never calculated.
+    opaque: bool,
 }
 
 impl Formula {
@@ -287,12 +292,42 @@ impl Engine {
             circular: false,
             state: State::New,
             may_spill,
+            opaque: false,
         });
         let s = &mut self.sheets[sheet as usize];
         if may_spill {
             s.pending_spills.push(idx);
         }
         s.put(
+            cell.row,
+            cell.col,
+            Slot {
+                value: Value::Empty,
+                formula: Some(idx),
+                spill_of: None,
+            },
+        );
+        idx
+    }
+
+    /// Puts a formula into a cell that is not calculated: its value is
+    /// unknown, and so is that of every formula that reads it. The text
+    /// says why.
+    pub fn set_opaque(&mut self, sheet: u32, cell: CellRef, why: &str) -> u32 {
+        let idx = self.formulas.len() as u32;
+        self.formulas.push(Formula {
+            sheet,
+            cell,
+            expr: Arc::new(Expr::Error(ErrKind::Value)),
+            table: None,
+            outcome: Outcome::Unknown(why.to_owned()),
+            spill: None,
+            circular: false,
+            state: State::Done,
+            may_spill: false,
+            opaque: true,
+        });
+        self.sheets[sheet as usize].put(
             cell.row,
             cell.col,
             Slot {
@@ -698,6 +733,53 @@ impl Engine {
             slot.value = first.clone();
         }
         self.finish(f, Outcome::Value(first));
+    }
+
+    /// Whether a formula gives another result when rows are hidden.
+    pub fn minds_hidden_rows(&self) -> bool {
+        let mut found = false;
+        for e in self
+            .formulas
+            .iter()
+            .map(|f| &f.expr)
+            .chain(self.names.values().map(|n| &n.expr))
+        {
+            e.walk(|e| {
+                found |= matches!(e, Expr::Call(n, _) if n == "SUBTOTAL" || n == "AGGREGATE");
+            });
+            if found {
+                break;
+            }
+        }
+        found
+    }
+
+    /// Calculates everything again, within what is left of the budget.
+    /// Formulas set with [`Engine::set_opaque`] stay unknown.
+    pub fn recalculate(&mut self) {
+        if self.out_of_budget {
+            return;
+        }
+        for s in &mut self.sheets {
+            for rows in s.cols.values_mut() {
+                rows.retain(|_, slot| slot.spill_of.is_none());
+            }
+            s.pending_spills.clear();
+        }
+        self.circles.clear();
+        for (i, f) in self.formulas.iter_mut().enumerate() {
+            if f.opaque {
+                continue;
+            }
+            f.outcome = Outcome::Pending;
+            f.spill = None;
+            f.circular = false;
+            f.state = State::New;
+            if f.may_spill {
+                self.sheets[f.sheet as usize].pending_spills.push(i as u32);
+            }
+        }
+        self.calculate();
     }
 
     /// The formulas a formula names outright.

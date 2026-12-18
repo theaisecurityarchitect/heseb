@@ -223,7 +223,9 @@ buttons and stripes, and formulas can name its columns.
 | `from` | The name of data under `data` to take the rows from, instead of `rows`. `field` says which key of the data a column shows. |
 | `totals` | Whether there is a totals row. By default there is one when a column has a total. |
 | `style` | `"light1"` to `"light21"`, `"medium1"` to `"medium28"`, `"dark1"` to `"dark11"`, or `"none"`. |
-| `header`, `filter`, `banded_rows`, `banded_columns`, `first_column`, `last_column` | Parts of the look. |
+| `filter` | Whether the header has filter buttons (it has by default), or an object with what is shown by column; see [Filters](#filters). |
+| `sort` | The columns the rows are sorted by, the most important first: a name, `{ "column": "Net", "descending": true }`, or a list of these. |
+| `header`, `banded_rows`, `banded_columns`, `first_column`, `last_column` | Parts of the look. |
 
 A column with a `formula` is calculated in every row; its cells are left out
 of the rows. `total` is one of `sum`, `average`, `count`, `count-numbers`,
@@ -232,6 +234,11 @@ of the rows. `total` is one of `sum`, `average`, `count`, `count-numbers`,
 In a column with a date format, a text such as `"2026-01-31"` becomes a
 date. That is the one place where a text does not stay text, because JSON
 data has no dates of its own.
+
+`sort` puts the rows in order when the file is made: numbers, then texts,
+then true and false; empty cells come last either way, and equal rows keep
+their order. Only columns with given values can be sorted by, not calculated
+ones, and a row with a formula of its own cannot be moved.
 
 ## Charts
 
@@ -416,7 +423,15 @@ itself, also where the values come from formulas, so the file opens already
 filtered; in Excel the filter can be changed or cleared as usual. Let the
 range end with the last row of the content.
 
-Filters of tables are always open, and rows cannot be sorted yet.
+A table takes the same conditions, without a range:
+
+```json
+"filter": { "Region": { "only": ["East"] }, "Net": { "when": ">", "value": 100 } }
+```
+
+`SUBTOTAL`, and with it the totals row of a table, leaves out the rows a
+filter hides. Formulas are calculated first, then rows are hidden, then
+everything is calculated once more if a formula minds hidden rows.
 
 ## Pivot tables
 

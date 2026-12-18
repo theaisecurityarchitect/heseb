@@ -1181,6 +1181,19 @@ const PIVOT_DARK: [xl::PivotTableStyle; 28] = {
     ]
 };
 
+/// In a filter * and ? stand for any text; here they are meant as they are
+/// written.
+fn literal(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for ch in t.chars() {
+        if matches!(ch, '*' | '?' | '~') {
+            out.push('~');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn custom_filter(
     cond: xl::FilterCondition,
     (op, value): &(FilterOp, FilterValue),
@@ -1202,18 +1215,7 @@ fn custom_filter(
     };
     match value {
         FilterValue::Number(n) => cond.add_custom_filter(criteria, *n),
-        FilterValue::Text(t) => {
-            // In a filter * and ? stand for any text; here they are meant
-            // as they are written.
-            let mut literal = String::with_capacity(t.len());
-            for ch in t.chars() {
-                if matches!(ch, '*' | '?' | '~') {
-                    literal.push('~');
-                }
-                literal.push(ch);
-            }
-            cond.add_custom_filter(criteria, literal.as_str())
-        }
+        FilterValue::Text(t) => cond.add_custom_filter(criteria, literal(t).as_str()),
     }
 }
 

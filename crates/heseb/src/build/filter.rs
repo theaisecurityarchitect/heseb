@@ -5,7 +5,7 @@
 //! the rows itself.
 
 use super::*;
-use crate::model::FilterColumn;
+use crate::model::{FilterColumn, TableFilter};
 
 /// How a cell is compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,9 @@ pub struct PlanFilter {
 struct Seen {
     /// The number, if the cell holds one.
     number: Option<f64>,
-    /// The text it shows, trimmed and in lower case.
+    /// The text it shows, trimmed.
+    shown: String,
+    /// The same in lower case.
     text: String,
 }
 
@@ -159,26 +161,48 @@ fn passes(rule: &FilterRule, list: &HashSet<String>, cell: &Seen) -> bool {
 }
 
 impl Builder<'_> {
-    fn seen(&self, si: usize, row: u32, col: u32) -> Seen {
-        let Some(cell) = self.sheets[si].cells.get(&(row, col)) else {
-            return Seen {
-                number: None,
-                text: String::new(),
-            };
+    /// What a filter sees of a cell. Called after the calculation and before
+    /// its results are written into the plan.
+    fn seen(&mut self, si: usize, row: u32, col: u32) -> Seen {
+        let cell = self.sheets[si].cells.get(&(row, col));
+        let calculated = match cell.map(|c| &c.content) {
+            None | Some(Content::Blank | Content::Formula(_)) => {
+                match self.eng.cell(si as u32, row, col) {
+                    Ok(v) if !matches!(v, Value::Empty) => Some(Content::Spilled(v)),
+                    _ => None,
+                }
+            }
+            Some(_) => None,
         };
-        let number = match &cell.content {
+        let style = match cell {
+            Some(c) => c.style,
+            None if calculated.is_some() => self.context(si, row, col),
+            None => 0,
+        };
+        let content = match (&calculated, self.sheets[si].cells.get(&(row, col))) {
+            (Some(c), _) => c,
+            (None, Some(c)) if !matches!(c.content, Content::Formula(_)) => &c.content,
+            _ => &Content::Blank,
+        };
+        let number = match content {
             Content::Number(n) | Content::Spilled(Value::Num(n)) => Some(*n),
-            Content::Formula(f) => match &f.result {
-                Some(Value::Num(n)) => Some(*n),
-                _ => None,
-            },
             _ => None,
         };
-        let style = &self.styles[cell.style as usize];
-        let text = display_text(&cell.content, style, &self.fmt)
+        let shown = display_text(content, &self.styles[style as usize], &self.fmt)
             .trim()
-            .to_lowercase();
-        Seen { number, text }
+            .to_owned();
+        let text = shown.to_lowercase();
+        Seen {
+            number,
+            shown,
+            text,
+        }
+    }
+
+    /// The last row of a range that can hold content.
+    fn last_used(&self, si: usize, range: Range) -> u32 {
+        let used = self.sheets[si].used_rows.max(self.eng.sheets[si].used_rows);
+        range.r2.min(used.saturating_sub(1))
     }
 
     /// A number, a text or a date of a condition.
@@ -292,22 +316,16 @@ impl Builder<'_> {
                             // A filter keeps the text a cell shows. The
                             // cells with this number say what that is.
                             if shown_as.is_none() {
-                                let last =
-                                    range.r2.min(self.sheets[si].used_rows.saturating_sub(1));
+                                let last = self.last_used(si, range);
                                 if !self.spend_rows(u64::from(last.saturating_sub(range.r1)), &vp) {
                                     return None;
                                 }
                                 let mut map: HashMap<u64, Vec<String>> = HashMap::new();
                                 for row in range.r1 + 1..=last {
-                                    let Some(cell) = self.sheets[si].cells.get(&(row, col)) else {
+                                    let cell = self.seen(si, row, col);
+                                    let (Some(number), t) = (cell.number, cell.shown) else {
                                         continue;
                                     };
-                                    let Some(number) = self.seen(si, row, col).number else {
-                                        continue;
-                                    };
-                                    let style = &self.styles[cell.style as usize];
-                                    let t = display_text(&cell.content, style, &self.fmt);
-                                    let t = t.trim().to_owned();
                                     // 0 and -0 are the same number.
                                     let texts = map.entry((number + 0.0).to_bits()).or_default();
                                     if !t.is_empty() && !texts.contains(&t) && texts.len() < 100 {
@@ -516,13 +534,89 @@ impl Builder<'_> {
             );
             return;
         }
+        let columns = self.filter_columns(si, range, &f.columns, &format!("{path}/columns"));
+        // Hide what does not pass. The work is bounded by the cells of the
+        // sheet, not by the size of the range.
+        if !columns.is_empty() {
+            let last = self.last_used(si, range);
+            if !self.hide_rows(si, range.r1 + 1, last, &columns, &range_path) {
+                return;
+            }
+            let lists: Vec<HashSet<String>> = columns.iter().map(|(_, r)| list_set(r)).collect();
+            // Rows below the content are empty; they stay only if every
+            // rule lets empty cells through. Marking them one by one would
+            // be unbounded work, so the range has to end with the content.
+            let empty = Seen {
+                shown: String::new(),
+                number: None,
+                text: String::new(),
+            };
+            if range.r2 > last
+                && !columns
+                    .iter()
+                    .zip(&lists)
+                    .all(|((_, rule), list)| passes(rule, list, &empty))
+            {
+                self.warn(
+                    &range_path,
+                    format!(
+                        "the filter reaches to row {}, the content to row {}; the empty rows below are not hidden",
+                        range.r2 + 1,
+                        last + 1
+                    ),
+                    Some("let the range end with the last row of the content".into()),
+                );
+            }
+        }
+        self.sheets[si].filter = Some(PlanFilter { range, columns });
+    }
+
+    /// The filters of the tables of a sheet.
+    pub(super) fn table_filters(&mut self, si: usize) {
+        let wb = self.wb;
+        for (ti, t) in wb.sheets[si].tables.iter().enumerate() {
+            let TableFilter::Columns(wanted) = &t.filter else {
+                continue;
+            };
+            let Some((range, totals)) = self.sheets[si].tables.get(ti).map(|p| (p.range, p.totals))
+            else {
+                continue;
+            };
+            let path = format!("/sheets/{si}/tables/{ti}/filter");
+            let range = Range {
+                r2: range.r2 - u32::from(totals),
+                ..range
+            };
+            let rules = self.filter_columns(si, range, wanted, &path);
+            if !rules.is_empty() && !self.hide_rows(si, range.r1 + 1, range.r2, &rules, &path) {
+                return;
+            }
+            self.sheets[si].tables[ti].rules = rules
+                .into_iter()
+                .map(|(col, rule)| (col - range.c1, rule))
+                .collect();
+        }
+    }
+
+    /// Finds the columns of a filter and reads their conditions. `range`
+    /// has the header row and no totals row.
+    fn filter_columns(
+        &mut self,
+        si: usize,
+        range: Range,
+        wanted: &std::collections::BTreeMap<String, FilterColumn>,
+        path: &str,
+    ) -> Vec<(u32, FilterRule)> {
         let mut columns: Vec<(u32, FilterRule)> = Vec::new();
+        if wanted.is_empty() {
+            return columns;
+        }
         // The headers of the range, as the cells show them.
         let headers: Vec<String> = (range.c1..=range.c2)
             .map(|c| self.seen(si, range.r1, c).text)
             .collect();
-        for (key, spec) in &f.columns {
-            let cp = format!("{path}/columns/{}", esc(key));
+        for (key, spec) in wanted {
+            let cp = format!("{path}/{}", esc(key));
             let wanted = key.trim().to_lowercase();
             let by_header: Vec<u32> = headers
                 .iter()
@@ -571,48 +665,39 @@ impl Builder<'_> {
             }
         }
         columns.sort_by_key(|(c, _)| *c);
-        // Hide what does not pass. The work is bounded by the cells of the
-        // sheet, not by the size of the range.
-        if !columns.is_empty() {
-            let last = range.r2.min(self.sheets[si].used_rows.saturating_sub(1));
-            let work = u64::from(last.saturating_sub(range.r1)) * columns.len() as u64;
-            if !self.spend_rows(work, &range_path) {
-                return;
-            }
-            let lists: Vec<HashSet<String>> = columns.iter().map(|(_, r)| list_set(r)).collect();
-            for row in range.r1 + 1..=last {
-                let shown = columns
-                    .iter()
-                    .zip(&lists)
-                    .all(|((col, rule), list)| passes(rule, list, &self.seen(si, row, *col)));
-                if !shown {
-                    self.sheets[si].rows.entry(row).or_default().hidden = true;
+        columns
+    }
+
+    /// Hides the rows from `first` to `last` that do not pass.
+    fn hide_rows(
+        &mut self,
+        si: usize,
+        first: u32,
+        last: u32,
+        columns: &[(u32, FilterRule)],
+        path: &str,
+    ) -> bool {
+        if last < first {
+            return true;
+        }
+        let work = (u64::from(last - first) + 1) * columns.len() as u64;
+        if !self.spend_rows(work, path) {
+            return false;
+        }
+        let lists: Vec<HashSet<String>> = columns.iter().map(|(_, r)| list_set(r)).collect();
+        for row in first..=last {
+            let mut shown = true;
+            for ((col, rule), list) in columns.iter().zip(&lists) {
+                if !passes(rule, list, &self.seen(si, row, *col)) {
+                    shown = false;
+                    break;
                 }
             }
-            // Rows below the content are empty; they stay only if every
-            // rule lets empty cells through. Marking them one by one would
-            // be unbounded work, so the range has to end with the content.
-            let empty = Seen {
-                number: None,
-                text: String::new(),
-            };
-            if range.r2 > last
-                && !columns
-                    .iter()
-                    .zip(&lists)
-                    .all(|((_, rule), list)| passes(rule, list, &empty))
-            {
-                self.warn(
-                    &range_path,
-                    format!(
-                        "the filter reaches to row {}, the content to row {}; the empty rows below are not hidden",
-                        range.r2 + 1,
-                        last + 1
-                    ),
-                    Some("let the range end with the last row of the content".into()),
-                );
+            if !shown {
+                self.sheets[si].rows.entry(row).or_default().hidden = true;
+                self.eng.sheets[si].hidden_rows.insert(row, true);
             }
         }
-        self.sheets[si].filter = Some(PlanFilter { range, columns });
+        true
     }
 }

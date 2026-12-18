@@ -558,6 +558,68 @@ impl Decode for TableRow {
 }
 
 object! {
+    /// One step of sorting a table.
+    pub struct SortKey {
+        /// The name of the column.
+        pub column: String,
+        /// Whether the largest values come first.
+        pub descending: bool,
+    }
+    required(column)
+}
+
+/// A step of sorting: the name of a column, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortSpec(pub SortKey);
+
+impl Decode for SortSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self(SortKey {
+                column: s.clone(),
+                descending: false,
+            })),
+            _ => SortKey::decode(v, cx).map(Self),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "string" }, SortKey::schema(defs)] })
+    }
+}
+
+/// The filter of a table: buttons or none, or what is let through by column.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum TableFilter {
+    /// No buttons.
+    Off,
+    /// Buttons; everything is shown.
+    #[default]
+    Open,
+    /// Buttons, and only some rows are shown.
+    Columns(BTreeMap<String, FilterColumn>),
+}
+
+impl Decode for TableFilter {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) => Some(Self::Open),
+            Value::Bool(false) => Some(Self::Off),
+            Value::Object(_) => BTreeMap::<String, FilterColumn>::decode(v, cx).map(Self::Columns),
+            _ => {
+                cx.expected("true, false, or an object with conditions by column", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let c = FilterColumn::schema(defs);
+        json!({ "anyOf": [{ "type": "boolean" }, { "type": "object", "additionalProperties": c }] })
+    }
+}
+
+object! {
     /// A table: a header, rows of data and, if wanted, totals. Excel shows
     /// it with filters and stripes, and formulas can name its columns.
     pub struct Table {
@@ -585,8 +647,10 @@ object! {
         pub first_column: bool,
         /// Whether the last column stands out.
         pub last_column: bool,
-        /// Whether the header has filter buttons.
-        pub filter: bool = true,
+        /// Whether the header has filter buttons: true, false, or what is shown by column, such as { "Region": { "only": ["East"] } }.
+        pub filter: TableFilter,
+        /// The columns the rows are sorted by, the most important first: a name, or { column, descending }.
+        pub sort: OneOrMany<SortSpec>,
     }
     required(columns)
 }

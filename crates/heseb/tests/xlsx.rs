@@ -1139,3 +1139,173 @@ fn themes_that_are_turned_down() {
     no("", r#""split": "A5000","#, "up to 1000");
     no("", r#""split": "A5", "freeze": "A2","#, "either");
 }
+
+/// The numbers of the rows that are hidden, up to `last`.
+fn hidden_rows(sheet: &str, last: u32) -> Vec<u32> {
+    (1..=last)
+        .filter(|n| {
+            sheet.find(&format!("<row r=\"{n}\"")).is_some_and(|at| {
+                let end = at + sheet[at..].find('>').expect("a tag end");
+                sheet[at..end].contains("hidden=\"1\"")
+            })
+        })
+        .collect()
+}
+
+/// What a formula cell holds.
+fn stored(sheet: &str, at: &str) -> String {
+    let c = cell(sheet, at);
+    let from = c.find("<v>").unwrap_or_else(|| panic!("no value in {c}")) + 3;
+    c[from..from + c[from..].find("</v>").expect("an end")].to_owned()
+}
+
+#[test]
+fn filters_and_sorting_of_tables() {
+    let p = render(
+        r##"{ "heseb": 1, "sheets": [{ "name": "S", "cells": {
+                "H1": { "formula": "=SUM(Orders[Net])" }, "H2": { "formula": "=SUBTOTAL(9,Orders[Net])" }, "H3": { "formula": "=H2*2" },
+                "H4": { "formula": "=AGGREGATE(9,5,Orders[Net])" } },
+            "tables": [{ "name": "Orders", "at": "B3", "totals": true,
+              "columns": [{ "name": "Region", "total_label": "Total" }, { "name": "Net", "total": "sum" },
+                { "name": "Double", "formula": "=[@Net]*2", "total": "max" }, { "name": "Day", "format": "date" }],
+              "rows": [["East", 10, null, "2026-03-01"], ["West", 30, null, null], ["east", 20, null, "2026-01-05"],
+                       ["North", null, null, "2026-02-01"], ["West", 40, null, "2026-05-01"]],
+              "sort": ["Region", { "column": "Net", "descending": true }],
+              "filter": { "Double": { "when": ">", "value": 20 }, "Region": { "only": ["East", "West"] } } }] }] }"##,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    // Sorted: east 20, East 10, North, West 40, West 30.
+    let nets: Vec<String> = ["C4", "C5", "C7", "C8"]
+        .iter()
+        .map(|a| stored(s, a))
+        .collect();
+    assert_eq!(nets, ["20", "10", "40", "30"]);
+    // Formulas of the column stay with their rows.
+    assert_eq!(stored(s, "D7"), "80");
+    // East 10 gives 20, which is not more than 20; North is not listed.
+    assert_eq!(hidden_rows(s, 9), [5, 6]);
+    // Totals leave the hidden rows out; SUM does not.
+    assert_eq!(stored(s, "C9"), "90");
+    assert_eq!(stored(s, "D9"), "80");
+    assert_eq!(stored(s, "H1"), "100");
+    assert_eq!(stored(s, "H2"), "90");
+    assert_eq!(stored(s, "H3"), "180");
+    assert_eq!(stored(s, "H4"), "90");
+    let t = &p["xl/tables/table1.xml"];
+    assert!(
+        t.contains(concat!(
+            "<autoFilter ref=\"B3:E8\">",
+            "<filterColumn colId=\"0\"><filters><filter val=\"East\"/><filter val=\"West\"/></filters></filterColumn>",
+            "<filterColumn colId=\"2\"><customFilters><customFilter operator=\"greaterThan\" val=\"20\"/></customFilters></filterColumn>",
+            "</autoFilter><sortState ref=\"B4:E8\"><sortCondition ref=\"B4:B8\"/>",
+            "<sortCondition descending=\"1\" ref=\"C4:C8\"/></sortState><tableColumns"
+        )),
+        "{t}"
+    );
+}
+
+#[test]
+fn tables_sorted_from_data() {
+    // Empty cells come last both ways; dates go by the day; equal rows keep
+    // their order.
+    let order = |sort: &str| -> Vec<String> {
+        let p = render(&format!(
+            r##"{{ "heseb": 1, "data": {{ "d": [
+                  {{ "n": "a", "day": "2026-10-01" }}, {{ "n": "b" }}, {{ "n": "c", "day": "2026-02-01" }},
+                  {{ "n": "d", "day": "2026-10-01" }}] }},
+                "sheets": [{{ "name": "S", "tables": [{{ "from": "d", "filter": false, "sort": {sort},
+                  "columns": [{{ "name": "Name", "field": "n" }}, {{ "name": "Day", "field": "day", "format": "date" }}] }}] }}] }}"##
+        ));
+        assert!(!p["xl/tables/table1.xml"].contains("<autoFilter"));
+        let texts: Vec<&str> = p["xl/sharedStrings.xml"]
+            .split("<t>")
+            .skip(1)
+            .map(|t| &t[..t.find('<').expect("an end")])
+            .collect();
+        (2..=5)
+            .map(|r| {
+                let i: usize = stored(&p["xl/worksheets/sheet1.xml"], &format!("A{r}"))
+                    .parse()
+                    .expect("a text");
+                texts[i].to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(order(r#""Day""#), ["c", "a", "d", "b"]);
+    assert_eq!(
+        order(r#"{ "column": "day", "descending": true }"#),
+        ["a", "d", "c", "b"]
+    );
+    assert_eq!(
+        order(r#"["Day", { "column": "Name", "descending": true }]"#),
+        ["c", "d", "a", "b"]
+    );
+}
+
+#[test]
+fn subtotals_leave_out_hidden_rows() {
+    let p = render(
+        r##"{ "heseb": 1, "sheets": [{ "name": "S",
+            "cells": { "C1": { "formula": "=SUBTOTAL(9,A2:A5)" }, "C2": { "formula": "=SUBTOTAL(109,A2:A5)" }, "C3": { "formula": "=AGGREGATE(9,4,A2:A5)" }, "C4": { "formula": "=AGGREGATE(9,5,A2:A5)" } },
+            "rows": [["n"], [1], { "cells": [10], "hidden": true }, [100], [1000]] }] }"##,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert_eq!(hidden_rows(s, 5), [3]);
+    let got: Vec<String> = ["C1", "C2", "C3", "C4"]
+        .iter()
+        .map(|a| stored(s, a))
+        .collect();
+    assert_eq!(got, ["1111", "1101", "1111", "1101"]);
+    // A filter on a range counts for every number of SUBTOTAL.
+    let p = render(
+        r##"{ "heseb": 1, "sheets": [{ "name": "S",
+            "cells": { "C1": { "formula": "=SUBTOTAL(9,A2:A5)" } }, "filter": { "range": "A1:A5", "columns": { "n": { "when": "<", "value": 50 } } },
+            "rows": [["n"], [1], [10], [100], [1000]] }] }"##,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert_eq!(hidden_rows(s, 5), [4, 5]);
+    assert_eq!(stored(s, "C1"), "11");
+}
+
+#[test]
+fn table_filters_and_sorting_that_are_turned_down() {
+    let problems = |more: &str| -> String {
+        let json = format!(
+            r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{
+                "columns": ["Region", "Net", {{ "name": "Double", "formula": "=[@Net]*2" }}],
+                {more} }}] }}] }}"##
+        );
+        match heseb::render(&json, &Limits::default()) {
+            Ok(_) => panic!("expected problems for {more}"),
+            Err(e) => e.to_string(),
+        }
+    };
+    let rows = r#""rows": [["East", 1, null], ["West", 2, null]]"#;
+    let p = problems(&format!(r#"{rows}, "sort": "Double""#));
+    assert!(
+        p.contains("/tables/0/sort/0") && p.contains("is calculated"),
+        "{p}"
+    );
+    let p = problems(&format!(r#"{rows}, "sort": "Regoin""#));
+    assert!(
+        p.contains("no column \"Regoin\"") && p.contains("Region"),
+        "{p}"
+    );
+    let p = problems(&format!(r#"{rows}, "sort": ["Net", "net"]"#));
+    assert!(p.contains("named twice"), "{p}");
+    let p = problems(r#""rows": [["East", { "formula": "=1+1" }, null]], "sort": "Region""#);
+    assert!(
+        p.contains("/rows/0") && p.contains("formula of its own"),
+        "{p}"
+    );
+    let p = problems(&format!(
+        r#"{rows}, "header": false, "filter": {{ "Net": {{ "when": "=", "value": 1 }} }}"#
+    ));
+    assert!(p.contains("without a header row"), "{p}");
+    let p = problems(&format!(
+        r#"{rows}, "filter": {{ "Nett": {{ "only": [1] }} }}"#
+    ));
+    assert!(p.contains("/tables/0/filter/Nett"), "{p}");
+    let p = problems(&format!(r#"{rows}, "filter": "Net""#));
+    assert!(p.contains("true, false, or an object"), "{p}");
+}

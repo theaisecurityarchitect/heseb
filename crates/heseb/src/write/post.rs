@@ -1,6 +1,7 @@
 //! What the writer does not know, added to the file it wrote.
 
-use crate::build::{Plan, PlanSheet, PlanTheme};
+use crate::addr::CellRef;
+use crate::build::{FilterOp, FilterRule, FilterValue, Plan, PlanSheet, PlanTable, PlanTheme};
 use crate::package::{Package, PackageLimits};
 use crate::xml::escape_attr;
 
@@ -50,7 +51,7 @@ fn pane(s: &PlanSheet, xml: &str) -> Result<String, String> {
     let start = xml.find("<pane ").ok_or_else(lost)?;
     let end = start + xml[start..].find("/>").ok_or_else(lost)? + 2;
     let (x, y) = split_at(s);
-    let first = crate::addr::CellRef::new(s.split.rows, s.split.columns);
+    let first = CellRef::new(s.split.rows, s.split.columns);
     let active = match (x, y) {
         (0, _) => "bottomLeft",
         (_, 0) => "topRight",
@@ -107,10 +108,122 @@ fn theme(t: &PlanTheme, mut xml: String) -> Result<String, String> {
     Ok(xml)
 }
 
+fn custom(out: &mut String, (op, value): &(FilterOp, FilterValue)) {
+    let operator = match op {
+        FilterOp::NotEqual | FilterOp::NotContains | FilterOp::NotBegins | FilterOp::NotEnds => {
+            " operator=\"notEqual\""
+        }
+        FilterOp::Greater => " operator=\"greaterThan\"",
+        FilterOp::GreaterEqual => " operator=\"greaterThanOrEqual\"",
+        FilterOp::Less => " operator=\"lessThan\"",
+        FilterOp::LessEqual => " operator=\"lessThanOrEqual\"",
+        _ => "",
+    };
+    let value = match value {
+        FilterValue::Number(n) => format!("{n}"),
+        FilterValue::Text(t) => {
+            let t = super::literal(t);
+            match op {
+                FilterOp::Contains | FilterOp::NotContains => format!("*{t}*"),
+                FilterOp::Begins | FilterOp::NotBegins => format!("{t}*"),
+                FilterOp::Ends | FilterOp::NotEnds => format!("*{t}"),
+                _ => t,
+            }
+        }
+    };
+    out.push_str(&format!(
+        "<customFilter{operator} val=\"{}\"/>",
+        escape_attr(&value)
+    ));
+}
+
+fn rule(out: &mut String, column: u32, rule: &FilterRule) {
+    out.push_str(&format!("<filterColumn colId=\"{column}\">"));
+    match rule {
+        FilterRule::List { values, blanks } => {
+            out.push_str(if *blanks {
+                "<filters blank=\"1\">"
+            } else {
+                "<filters>"
+            });
+            for v in values {
+                out.push_str(&format!("<filter val=\"{}\"/>", escape_attr(v)));
+            }
+            out.push_str("</filters>");
+        }
+        FilterRule::NotBlank => {
+            out.push_str(
+                "<customFilters><customFilter operator=\"notEqual\" val=\" \"/></customFilters>",
+            );
+        }
+        FilterRule::Custom { first, second, or } => {
+            out.push_str(if second.is_some() && !or {
+                "<customFilters and=\"1\">"
+            } else {
+                "<customFilters>"
+            });
+            custom(out, first);
+            if let Some(second) = second {
+                custom(out, second);
+            }
+            out.push_str("</customFilters>");
+        }
+    }
+    out.push_str("</filterColumn>");
+}
+
+/// The conditions of a table's filter, and what its rows are sorted by.
+fn table(t: &PlanTable, xml: &str) -> Result<String, String> {
+    let lost = || format!("the table \"{}\" was written in an unknown form", t.name);
+    if !xml.contains(&format!(" displayName=\"{}\"", escape_attr(&t.name))) {
+        return Err(lost());
+    }
+    let columns = xml.find("<tableColumns").ok_or_else(lost)?;
+    let mut filter = String::new();
+    if !t.rules.is_empty() {
+        for (column, r) in &t.rules {
+            rule(&mut filter, *column, r);
+        }
+    }
+    let mut sort = String::new();
+    if !t.sort.is_empty() {
+        let r1 = t.range.r1 + u32::from(t.header);
+        let r2 = t.range.r2 - u32::from(t.totals);
+        let area = |c1: u32, c2: u32| format!("{}:{}", CellRef::new(r1, c1), CellRef::new(r2, c2));
+        sort.push_str(&format!(
+            "<sortState ref=\"{}\">",
+            area(t.range.c1, t.range.c2)
+        ));
+        for (column, descending) in &t.sort {
+            let c = t.range.c1 + column;
+            sort.push_str(&format!(
+                "<sortCondition{} ref=\"{}\"/>",
+                if *descending { " descending=\"1\"" } else { "" },
+                area(c, c)
+            ));
+        }
+        sort.push_str("</sortState>");
+    }
+    let head = &xml[..columns];
+    let head = if filter.is_empty() {
+        head.to_owned()
+    } else {
+        let start = head.find("<autoFilter ").ok_or_else(lost)?;
+        let end = start + head[start..].find("/>").ok_or_else(lost)?;
+        format!("{}>{filter}</autoFilter>{}", &head[..end], &head[end + 2..])
+    };
+    Ok(format!("{head}{sort}{}", &xml[columns..]))
+}
+
 /// Adds to the written file what the writer left out.
 pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let splits = plan.sheets.iter().any(|s| s.split != Default::default());
-    if !plan.theme.is_set() && !splits {
+    let tables = plan
+        .sheets
+        .iter()
+        .flat_map(|s| &s.tables)
+        .any(|t| !t.rules.is_empty() || !t.sort.is_empty());
+    if !plan.theme.is_set() && !splits && !tables {
         return Ok(bytes);
     }
     // The file is our own; it may be as large as it came out.
@@ -130,6 +243,13 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         if s.split != Default::default() {
             let part = format!("xl/worksheets/sheet{}.xml", i + 1);
             let xml = pane(s, &pkg.read_text(&part)?)?;
+            pkg.write(&part, xml.into_bytes());
+        }
+    }
+    for (i, t) in plan.sheets.iter().flat_map(|s| &s.tables).enumerate() {
+        if !t.rules.is_empty() || !t.sort.is_empty() {
+            let part = format!("xl/tables/table{}.xml", i + 1);
+            let xml = table(t, &pkg.read_text(&part)?)?;
             pkg.write(&part, xml.into_bytes());
         }
     }

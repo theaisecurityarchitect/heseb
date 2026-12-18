@@ -310,6 +310,25 @@ fn eliminate(n: usize, mut m: Vec<f64>, want_inverse: bool) -> (f64, Option<Vec<
     (det, want_inverse.then_some(inv))
 }
 
+/// Whether a cell is itself a subtotal. Subtotals leave such cells out, so
+/// that totals of totals do not count twice.
+fn is_subtotal(
+    eng: &crate::formula::engine::Engine,
+    sheet: &crate::formula::engine::SheetData,
+    row: u32,
+    col: u32,
+) -> bool {
+    sheet
+        .slot(row, col)
+        .and_then(|s| s.formula)
+        .is_some_and(|f| {
+            matches!(
+                eng.formulas[f as usize].expr.unparen(),
+                crate::formula::ast::Expr::Call(n, _) if n == "SUBTOTAL" || n == "AGGREGATE"
+            )
+        })
+}
+
 /// What `SUBTOTAL` and `AGGREGATE` calculate, by number.
 fn aggregate_by(code: i64, nums: &mut [f64]) -> Result<f64, ErrKind> {
     let n = nums.len() as f64;
@@ -731,11 +750,12 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("SUBTOTAL", 2, MANY, NONE, |cx, a| {
         let code = cx.int(&a[0])?;
-        // 101 to 111 leave out rows hidden by hand; Heseb treats them alike.
-        let code = if (101..=111).contains(&code) {
-            code - 100
+        // 101 to 111 also leave out rows hidden by hand. Rows hidden by a
+        // filter are always left out.
+        let (code, by_hand) = if (101..=111).contains(&code) {
+            (code - 100, true)
         } else {
-            code
+            (code, false)
         };
         if !(1..=11).contains(&code) {
             return Err(ErrKind::Value.into());
@@ -743,39 +763,28 @@ pub const FUNCS: &[FuncDef] = &[
         let mut nums = Vec::new();
         let mut counta = 0u64;
         for arg in &a[1..] {
-            let mut skip: Vec<(u32, u32)> = Vec::new();
-            // Cells that are themselves subtotals are left out, so that
-            // totals of totals do not count twice.
-            if let Value::Ref(area) = arg {
-                let sheet = &cx.eng.sheets[area.sheet as usize];
-                cx.eng.visit(*area, &mut |r, c, _| {
-                    if let Some(f) = sheet.slot(r, c).and_then(|s| s.formula) {
-                        let e = cx.eng.formulas[f as usize].expr.unparen();
-                        if matches!(e, crate::formula::ast::Expr::Call(n, _) if n == "SUBTOTAL" || n == "AGGREGATE") {
-                            skip.push((r, c));
-                        }
+            let Value::Ref(area) = arg else {
+                return Err(ErrKind::Value.into());
+            };
+            let sheet = &cx.eng.sheets[area.sheet as usize];
+            cx.eng.visit(*area, &mut |r, c, v| {
+                if sheet.hidden_rows.get(&r).is_some_and(|f| *f || by_hand)
+                    || is_subtotal(cx.eng, sheet, r, c)
+                {
+                    return Ok(());
+                }
+                match v {
+                    Value::Num(n) => {
+                        nums.push(*n);
+                        counta += 1;
                     }
-                    Ok(())
-                })?;
-            }
-            match arg {
-                Value::Ref(area) => cx.eng.visit(*area, &mut |r, c, v| {
-                    if skip.contains(&(r, c)) {
-                        return Ok(());
-                    }
-                    match v {
-                        Value::Num(n) => {
-                            nums.push(*n);
-                            counta += 1;
-                        }
-                        Value::Err(e) if code != 3 => return Err((*e).into()),
-                        Value::Empty => {}
-                        _ => counta += 1,
-                    }
-                    Ok(())
-                })?,
-                _ => return Err(ErrKind::Value.into()),
-            }
+                    Value::Err(_) if code == 2 => {}
+                    Value::Err(e) if code != 3 => return Err((*e).into()),
+                    Value::Empty => {}
+                    _ => counta += 1,
+                }
+                Ok(())
+            })?;
         }
         if code == 3 {
             return ok(counta as f64);
@@ -791,9 +800,11 @@ pub const FUNCS: &[FuncDef] = &[
         let ignore_errors = matches!(option, 2 | 3 | 6 | 7);
         let mut nums = Vec::new();
         let mut counta = 0u64;
+        let skip_hidden = option % 2 == 1;
+        let skip_nested = option <= 3;
         let data_args = if code >= 14 { &a[2..3] } else { &a[2..] };
         for arg in data_args {
-            cx.each(arg, &mut |v, _| {
+            let mut take = |v: &Value| -> R<()> {
                 match v {
                     Value::Num(n) => {
                         nums.push(*n);
@@ -804,6 +815,26 @@ pub const FUNCS: &[FuncDef] = &[
                     _ => counta += 1,
                 }
                 Ok(())
+            };
+            let Value::Ref(area) = arg else {
+                cx.each(arg, &mut |v, _| take(v))?;
+                continue;
+            };
+            let sheet = &cx.eng.sheets[area.sheet as usize];
+            cx.eng.visit(*area, &mut |r, c, v| {
+                match sheet.hidden_rows.get(&r) {
+                    Some(_) if skip_hidden => return Ok(()),
+                    Some(true) => {
+                        return Err(Stop::Unknown(
+                            "AGGREGATE counts rows that a filter hides".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                if skip_nested && is_subtotal(cx.eng, sheet, r, c) {
+                    return Ok(());
+                }
+                take(v)
             })?;
         }
         match code {
