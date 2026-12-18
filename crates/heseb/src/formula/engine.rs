@@ -1,0 +1,720 @@
+//! The cells of a workbook as the calculator sees them, and the order in
+//! which formulas are calculated.
+//!
+//! The calculator never reaches outside the workbook: no files, no network,
+//! no clock unless the caller hands one in. Every step is counted against a
+//! budget, so hostile input cannot keep it busy for ever.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::ast::{ErrKind, Expr};
+use super::eval::Cx;
+use super::value::{AreaRef, Array, Value};
+use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
+
+/// Why the calculation of a formula stops before it has a value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stop {
+    /// Another formula must be calculated first.
+    Need(u32),
+    /// The value cannot be known here; the text says why.
+    Unknown(String),
+    /// The budget of steps or of time is used up.
+    Budget,
+    /// The result is this error.
+    Err(ErrKind),
+}
+
+impl From<ErrKind> for Stop {
+    fn from(e: ErrKind) -> Self {
+        Self::Err(e)
+    }
+}
+
+/// The result of a step of a calculation.
+pub type R<T> = Result<T, Stop>;
+
+/// The most cells one array may hold during a calculation.
+pub const MAX_ARRAY_CELLS: usize = 1_000_000;
+
+/// A cell with content.
+#[derive(Debug, Clone)]
+pub struct Slot {
+    /// The value: given, calculated or spilled into the cell.
+    pub value: Value,
+    /// The formula in the cell, as an index into the formulas.
+    pub formula: Option<u32>,
+    /// The formula whose result spilled into the cell.
+    pub spill_of: Option<u32>,
+}
+
+/// The cells of one sheet.
+#[derive(Debug, Clone, Default)]
+pub struct SheetData {
+    /// The name of the sheet.
+    pub name: String,
+    /// Cells by column, then by row.
+    cols: BTreeMap<u32, BTreeMap<u32, Slot>>,
+    /// The number of rows in use.
+    pub used_rows: u32,
+    /// The number of columns in use.
+    pub used_cols: u32,
+    /// Formulas that may spill and are not calculated yet.
+    pending_spills: Vec<u32>,
+}
+
+impl SheetData {
+    /// The cell, if it has content.
+    pub fn slot(&self, row: u32, col: u32) -> Option<&Slot> {
+        self.cols.get(&col)?.get(&row)
+    }
+
+    fn put(&mut self, row: u32, col: u32, slot: Slot) {
+        self.used_rows = self.used_rows.max(row + 1);
+        self.used_cols = self.used_cols.max(col + 1);
+        self.cols.entry(col).or_default().insert(row, slot);
+    }
+
+    /// The part of a range that can hold content.
+    pub fn clip(&self, r: Range) -> Option<Range> {
+        if self.used_rows == 0 || r.r1 >= self.used_rows || r.c1 >= self.used_cols {
+            return None;
+        }
+        Some(Range {
+            r1: r.r1,
+            c1: r.c1,
+            r2: r.r2.min(self.used_rows - 1),
+            c2: r.c2.min(self.used_cols - 1),
+        })
+    }
+}
+
+/// A table as formulas refer to it.
+#[derive(Debug, Clone)]
+pub struct TableInfo {
+    /// The name.
+    pub name: String,
+    /// The sheet it stands on.
+    pub sheet: u32,
+    /// All its cells, with the header and the totals row.
+    pub range: Range,
+    /// Whether the first row holds the headers.
+    pub header: bool,
+    /// Whether the last row holds totals.
+    pub totals: bool,
+    /// The names of the columns, from the left.
+    pub columns: Vec<String>,
+}
+
+impl TableInfo {
+    /// The data rows, or `None` if the table has none.
+    pub fn data(&self) -> Option<Range> {
+        let r1 = self.range.r1 + u32::from(self.header);
+        let r2 = self.range.r2.checked_sub(u32::from(self.totals))?;
+        (r1 <= r2).then_some(Range {
+            r1,
+            r2,
+            ..self.range
+        })
+    }
+
+    /// The index of a column by its name, without regard to case.
+    pub fn column(&self, name: &str) -> Option<u32> {
+        self.columns
+            .iter()
+            .position(|c| c.to_lowercase() == name.to_lowercase())
+            .map(|i| i as u32)
+    }
+}
+
+/// A defined name.
+#[derive(Debug, Clone)]
+pub struct NameDef {
+    /// The name as written.
+    pub name: String,
+    /// What it stands for.
+    pub expr: Arc<Expr>,
+    /// The sheet it belongs to, or `None` for the whole workbook.
+    pub scope: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    New,
+    Running,
+    Done,
+}
+
+/// What became of a formula.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Not calculated yet.
+    Pending,
+    /// The value. For a result of several cells, the value of the first.
+    Value(Value),
+    /// Heseb cannot calculate it; the text says why.
+    Unknown(String),
+}
+
+/// A formula in a cell.
+#[derive(Debug, Clone)]
+pub struct Formula {
+    /// The sheet.
+    pub sheet: u32,
+    /// The cell.
+    pub cell: CellRef,
+    /// The formula.
+    pub expr: Arc<Expr>,
+    /// The table whose rows the formula stands in, for `[@Column]`.
+    pub table: Option<u32>,
+    /// What became of it.
+    pub outcome: Outcome,
+    /// The cells its result fills, if more than its own.
+    pub spill: Option<Range>,
+    /// Whether it is part of a circle.
+    pub circular: bool,
+    state: State,
+    may_spill: bool,
+}
+
+/// A circle of formulas that need each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Circle {
+    /// The formulas on the circle, in order, as indexes.
+    pub formulas: Vec<u32>,
+}
+
+/// The workbook as the calculator sees it.
+#[derive(Debug, Default)]
+pub struct Engine {
+    /// The sheets.
+    pub sheets: Vec<SheetData>,
+    sheet_index: HashMap<String, u32>,
+    /// The defined names, by lower-case name; names of a sheet as `sheet!name`.
+    names: HashMap<String, NameDef>,
+    /// The tables.
+    pub tables: Vec<TableInfo>,
+    table_index: HashMap<String, u32>,
+    /// The formulas.
+    pub formulas: Vec<Formula>,
+    /// The moment `NOW` and `TODAY` give, as a serial number. Without it
+    /// formulas that ask for the time cannot be calculated.
+    pub now: Option<f64>,
+    /// The circles found.
+    pub circles: Vec<Circle>,
+    /// Steps taken.
+    steps: Cell<u64>,
+    /// The most steps allowed.
+    pub max_steps: u64,
+    /// When the calculation must be over.
+    pub deadline: Option<Instant>,
+    /// Whether the budget ran out.
+    pub out_of_budget: bool,
+}
+
+/// The default budget of steps.
+pub const DEFAULT_MAX_STEPS: u64 = 400_000_000;
+
+impl Engine {
+    /// An empty workbook.
+    pub fn new() -> Self {
+        Self {
+            max_steps: DEFAULT_MAX_STEPS,
+            ..Self::default()
+        }
+    }
+
+    /// Adds a sheet and gives its index.
+    pub fn add_sheet(&mut self, name: &str) -> u32 {
+        let idx = self.sheets.len() as u32;
+        self.sheet_index.insert(name.to_lowercase(), idx);
+        self.sheets.push(SheetData {
+            name: name.to_owned(),
+            ..SheetData::default()
+        });
+        idx
+    }
+
+    /// The index of a sheet by its name, without regard to case.
+    pub fn sheet_by_name(&self, name: &str) -> Option<u32> {
+        self.sheet_index.get(&name.to_lowercase()).copied()
+    }
+
+    /// Puts a value into a cell.
+    pub fn set_value(&mut self, sheet: u32, cell: CellRef, value: Value) {
+        if matches!(value, Value::Empty) {
+            return;
+        }
+        self.sheets[sheet as usize].put(
+            cell.row,
+            cell.col,
+            Slot {
+                value,
+                formula: None,
+                spill_of: None,
+            },
+        );
+    }
+
+    /// Puts a formula into a cell and gives its index.
+    pub fn set_formula(
+        &mut self,
+        sheet: u32,
+        cell: CellRef,
+        expr: Arc<Expr>,
+        table: Option<u32>,
+    ) -> u32 {
+        let idx = self.formulas.len() as u32;
+        let may_spill = self.may_spill(&expr, sheet);
+        self.formulas.push(Formula {
+            sheet,
+            cell,
+            expr,
+            table,
+            outcome: Outcome::Pending,
+            spill: None,
+            circular: false,
+            state: State::New,
+            may_spill,
+        });
+        let s = &mut self.sheets[sheet as usize];
+        if may_spill {
+            s.pending_spills.push(idx);
+        }
+        s.put(
+            cell.row,
+            cell.col,
+            Slot {
+                value: Value::Empty,
+                formula: Some(idx),
+                spill_of: None,
+            },
+        );
+        idx
+    }
+
+    /// Adds a table and gives its index.
+    pub fn add_table(&mut self, t: TableInfo) -> u32 {
+        let idx = self.tables.len() as u32;
+        self.table_index.insert(t.name.to_lowercase(), idx);
+        self.tables.push(t);
+        idx
+    }
+
+    /// The index of a table by its name.
+    pub fn table_by_name(&self, name: &str) -> Option<u32> {
+        self.table_index.get(&name.to_lowercase()).copied()
+    }
+
+    /// The table whose data rows hold a cell.
+    pub fn table_at(&self, sheet: u32, cell: CellRef) -> Option<u32> {
+        self.tables
+            .iter()
+            .position(|t| t.sheet == sheet && t.range.contains(cell))
+            .map(|i| i as u32)
+    }
+
+    /// Defines a name for the workbook or for one sheet.
+    pub fn define_name(&mut self, name: &str, scope: Option<u32>, expr: Arc<Expr>) {
+        let key = match scope {
+            Some(s) => format!(
+                "{}!{}",
+                self.sheets[s as usize].name.to_lowercase(),
+                name.to_lowercase()
+            ),
+            None => name.to_lowercase(),
+        };
+        self.names.insert(
+            key,
+            NameDef {
+                name: name.to_owned(),
+                expr,
+                scope,
+            },
+        );
+    }
+
+    /// Looks a name up as a formula on `sheet` sees it: the sheet's own
+    /// names first, then those of the workbook. `Sheet!Name` names a sheet.
+    pub fn name(&self, name: &str, sheet: u32) -> Option<&NameDef> {
+        let lower = name.to_lowercase();
+        if lower.contains('!') {
+            return self.names.get(&lower);
+        }
+        let local = format!(
+            "{}!{lower}",
+            self.sheets.get(sheet as usize)?.name.to_lowercase()
+        );
+        self.names.get(&local).or_else(|| self.names.get(&lower))
+    }
+
+    /// All defined names.
+    pub fn names(&self) -> impl Iterator<Item = &NameDef> {
+        self.names.values()
+    }
+
+    /// Counts work against the budget.
+    pub fn tick(&self, n: u64) -> R<()> {
+        let before = self.steps.get();
+        let after = before.saturating_add(n);
+        self.steps.set(after);
+        if after > self.max_steps {
+            return Err(Stop::Budget);
+        }
+        // Look at the clock about every hundred thousand steps.
+        if before >> 17 != after >> 17 {
+            if let Some(d) = self.deadline {
+                if Instant::now() >= d {
+                    return Err(Stop::Budget);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The steps taken so far.
+    pub fn steps(&self) -> u64 {
+        self.steps.get()
+    }
+
+    fn ready(&self, f: u32) -> R<()> {
+        let fm = &self.formulas[f as usize];
+        match fm.state {
+            State::Done => match &fm.outcome {
+                Outcome::Unknown(why) => Err(Stop::Unknown(why.clone())),
+                _ => Ok(()),
+            },
+            _ => Err(Stop::Need(f)),
+        }
+    }
+
+    /// Stops if a formula that may spill into `range` is not calculated yet.
+    fn spills_ready(&self, sheet: u32, range: Range) -> R<()> {
+        let s = &self.sheets[sheet as usize];
+        for &f in &s.pending_spills {
+            let fm = &self.formulas[f as usize];
+            if fm.state == State::New && fm.cell.row <= range.r2 && fm.cell.col <= range.c2 {
+                return Err(Stop::Need(f));
+            }
+        }
+        Ok(())
+    }
+
+    /// The value of a cell during a calculation.
+    pub fn cell(&self, sheet: u32, row: u32, col: u32) -> R<Value> {
+        self.tick(1)?;
+        let s = &self.sheets[sheet as usize];
+        match s.slot(row, col) {
+            Some(slot) => {
+                if let Some(f) = slot.formula.or(slot.spill_of) {
+                    self.ready(f)?;
+                }
+                Ok(slot.value.clone())
+            }
+            None => {
+                if !s.pending_spills.is_empty() {
+                    self.spills_ready(sheet, Range::cell(CellRef::new(row, col)))?;
+                }
+                Ok(Value::Empty)
+            }
+        }
+    }
+
+    /// Calls `f` for every cell with content in an area, column by column.
+    pub fn visit(&self, a: AreaRef, f: &mut dyn FnMut(u32, u32, &Value) -> R<()>) -> R<()> {
+        let s = &self.sheets[a.sheet as usize];
+        if !s.pending_spills.is_empty() {
+            self.spills_ready(a.sheet, a.range)?;
+        }
+        for (&col, rows) in s.cols.range(a.range.c1..=a.range.c2) {
+            self.tick(1)?;
+            for (&row, slot) in rows.range(a.range.r1..=a.range.r2) {
+                self.tick(1)?;
+                if let Some(fi) = slot.formula.or(slot.spill_of) {
+                    self.ready(fi)?;
+                }
+                f(row, col, &slot.value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The values of an area as a grid of `rows` by `cols` places, starting
+    /// at its first cell. Places outside the area or without content are empty.
+    pub fn dense(&self, a: AreaRef, rows: usize, cols: usize) -> R<Array> {
+        if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
+            return Err(Stop::Unknown(format!(
+                "a range of {rows} by {cols} cells is too large to calculate with"
+            )));
+        }
+        self.tick((rows * cols) as u64 / 8 + 1)?;
+        let mut out = Array::filled(rows.max(1), cols.max(1), Value::Empty);
+        let window = Range {
+            r1: a.range.r1,
+            c1: a.range.c1,
+            r2: a
+                .range
+                .r2
+                .min(a.range.r1.saturating_add(rows.max(1) as u32 - 1)),
+            c2: a
+                .range
+                .c2
+                .min(a.range.c1.saturating_add(cols.max(1) as u32 - 1)),
+        };
+        let width = out.cols;
+        self.visit(
+            AreaRef {
+                sheet: a.sheet,
+                range: window,
+            },
+            &mut |r, c, v| {
+                out.data[(r - a.range.r1) as usize * width + (c - a.range.c1) as usize] = v.clone();
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// How many rows and columns of an area can hold content.
+    pub fn extent(&self, a: AreaRef) -> (usize, usize) {
+        match self.sheets[a.sheet as usize].clip(a.range) {
+            Some(c) => (c.rows() as usize, c.cols() as usize),
+            None => (0, 0),
+        }
+    }
+
+    /// The values of an area as a grid. Whole columns and rows are cut down
+    /// to the part of the sheet that is in use.
+    pub fn to_array(&self, a: AreaRef) -> R<Array> {
+        let (rows, cols) = self.extent(a);
+        self.dense(a, rows.max(1), cols.max(1))
+    }
+
+    /// Calculates every formula. Afterwards each has an outcome, and cells
+    /// hold their values.
+    pub fn calculate(&mut self) {
+        for f in 0..self.formulas.len() as u32 {
+            if self.formulas[f as usize].state == State::Done {
+                continue;
+            }
+            self.run(f);
+            if self.out_of_budget {
+                break;
+            }
+        }
+        if self.out_of_budget {
+            for f in &mut self.formulas {
+                if f.state != State::Done {
+                    f.state = State::Done;
+                    f.outcome = Outcome::Unknown("the calculation budget ran out".into());
+                }
+            }
+            for s in &mut self.sheets {
+                s.pending_spills.clear();
+            }
+        }
+    }
+
+    fn run(&mut self, start: u32) {
+        let mut stack: Vec<u32> = vec![start];
+        while let Some(&f) = stack.last() {
+            match self.formulas[f as usize].state {
+                State::Done => {
+                    stack.pop();
+                    continue;
+                }
+                State::New => {
+                    self.formulas[f as usize].state = State::Running;
+                    // What the formula names outright is calculated first.
+                    match self.precedents(f) {
+                        Ok(pre) => {
+                            let mut pushed = false;
+                            for p in pre {
+                                match self.formulas[p as usize].state {
+                                    State::Done => {}
+                                    State::Running => self.circle(&stack, p),
+                                    State::New => {
+                                        stack.push(p);
+                                        pushed = true;
+                                    }
+                                }
+                            }
+                            if pushed {
+                                continue;
+                            }
+                        }
+                        Err(_) => {
+                            self.out_of_budget = true;
+                            return;
+                        }
+                    }
+                }
+                State::Running => {}
+            }
+            let result = {
+                let fm = &self.formulas[f as usize];
+                if fm.circular {
+                    // Excel shows 0 in the cells of a circle.
+                    Ok(Value::Num(0.0))
+                } else {
+                    let mut cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
+                    let expr = Arc::clone(&fm.expr);
+                    cx.eval_top(&expr)
+                }
+            };
+            match result {
+                Ok(v) => {
+                    self.commit(f, v);
+                    stack.pop();
+                }
+                Err(Stop::Err(e)) => {
+                    self.commit(f, Value::Err(e));
+                    stack.pop();
+                }
+                Err(Stop::Unknown(why)) => {
+                    self.finish(f, Outcome::Unknown(why));
+                    stack.pop();
+                }
+                Err(Stop::Budget) => {
+                    self.out_of_budget = true;
+                    return;
+                }
+                Err(Stop::Need(g)) => match self.formulas[g as usize].state {
+                    State::Running => {
+                        self.circle(&stack, g);
+                        // Calculated again, the formulas on the circle give 0.
+                    }
+                    State::Done => {}
+                    State::New => stack.push(g),
+                },
+            }
+        }
+    }
+
+    /// Notes the circle that closes at `at`, which is on the stack.
+    fn circle(&mut self, stack: &[u32], at: u32) {
+        let Some(pos) = stack.iter().position(|&x| x == at) else {
+            return;
+        };
+        // Only formulas that are running lie on the path; others on the
+        // stack wait for their turn beside it.
+        let path: Vec<u32> = stack[pos..]
+            .iter()
+            .copied()
+            .filter(|&x| self.formulas[x as usize].state == State::Running)
+            .collect();
+        for &x in &path {
+            self.formulas[x as usize].circular = true;
+        }
+        if self.circles.len() < 100 {
+            self.circles.push(Circle { formulas: path });
+        }
+    }
+
+    fn finish(&mut self, f: u32, outcome: Outcome) {
+        let fm = &mut self.formulas[f as usize];
+        fm.outcome = outcome;
+        fm.state = State::Done;
+        if fm.may_spill {
+            let sheet = fm.sheet as usize;
+            self.sheets[sheet].pending_spills.retain(|&x| x != f);
+        }
+    }
+
+    fn commit(&mut self, f: u32, v: Value) {
+        let (sheet, cell) = {
+            let fm = &self.formulas[f as usize];
+            (fm.sheet as usize, fm.cell)
+        };
+        let scalar = |v: &Value| match v {
+            Value::Empty => Value::Num(0.0),
+            Value::Lambda(_) => Value::Err(ErrKind::Calc),
+            Value::Array(_) | Value::Ref(_) | Value::Refs(_) => Value::Err(ErrKind::Value),
+            other => other.clone(),
+        };
+        let first = match &v {
+            Value::Array(a) if a.rows * a.cols > 1 => {
+                let range = Range {
+                    r1: cell.row,
+                    c1: cell.col,
+                    r2: cell.row.saturating_add(a.rows as u32 - 1),
+                    c2: cell.col.saturating_add(a.cols as u32 - 1),
+                };
+                let fits = range.r2 < MAX_ROWS && range.c2 < MAX_COLS && {
+                    let s = &self.sheets[sheet];
+                    let mut free = true;
+                    'scan: for (&col, rows) in s.cols.range(range.c1..=range.c2) {
+                        for (&row, _) in rows.range(range.r1..=range.r2) {
+                            if (row, col) != (cell.row, cell.col) {
+                                free = false;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    free
+                };
+                if fits {
+                    for r in 0..a.rows {
+                        for c in 0..a.cols {
+                            if r == 0 && c == 0 {
+                                continue;
+                            }
+                            self.sheets[sheet].put(
+                                cell.row + r as u32,
+                                cell.col + c as u32,
+                                Slot {
+                                    value: scalar(a.get(r, c)),
+                                    formula: None,
+                                    spill_of: Some(f),
+                                },
+                            );
+                        }
+                    }
+                    self.formulas[f as usize].spill = Some(range);
+                    scalar(a.get(0, 0))
+                } else {
+                    Value::Err(ErrKind::Spill)
+                }
+            }
+            Value::Array(a) => scalar(a.get(0, 0)),
+            other => scalar(other),
+        };
+        if let Some(slot) = self.sheets[sheet]
+            .cols
+            .get_mut(&cell.col)
+            .and_then(|c| c.get_mut(&cell.row))
+        {
+            slot.value = first.clone();
+        }
+        self.finish(f, Outcome::Value(first));
+    }
+
+    /// The formulas a formula names outright.
+    fn precedents(&self, f: u32) -> R<Vec<u32>> {
+        let fm = &self.formulas[f as usize];
+        let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
+        let mut areas = Vec::new();
+        cx.static_areas(&fm.expr, &mut areas, 0);
+        let mut out = Vec::new();
+        for a in areas {
+            let s = &self.sheets[a.sheet as usize];
+            for (_, rows) in s.cols.range(a.range.c1..=a.range.c2) {
+                self.tick(1)?;
+                for (_, slot) in rows.range(a.range.r1..=a.range.r2) {
+                    self.tick(1)?;
+                    if let Some(p) = slot.formula {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        // The first to be calculated is pushed last.
+        out.reverse();
+        Ok(out)
+    }
+}

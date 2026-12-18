@@ -1,0 +1,14 @@
+//! Formulas: reading them, checking them and calculating them.
+
+pub mod ast;
+pub mod check;
+pub mod engine;
+pub mod eval;
+pub mod functions;
+pub mod parse;
+pub mod value;
+
+pub use ast::{ErrKind, Expr};
+pub use engine::{Engine, Outcome};
+pub use parse::{ParseError, parse};
+pub use value::Value;

@@ -1,0 +1,1054 @@
+//! Arithmetic, rounding, trigonometry, conditional sums and matrices.
+
+use std::sync::Arc;
+
+use super::criteria::Criteria;
+use super::{ALL, FuncDef, MANY, NONE, func, func_a};
+use crate::formula::ast::ErrKind;
+use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
+use crate::formula::eval::{Cx, finite, power};
+use crate::formula::value::{AreaRef, Array, Value};
+
+fn ok(n: f64) -> R<Value> {
+    Ok(Value::Num(finite(n)?))
+}
+
+macro_rules! num1 {
+    ($name:literal, |$x:ident| $body:expr) => {
+        func($name, 1, 1, ALL, |cx, a| {
+            let $x = cx.num(&a[0])?;
+            let r: Result<f64, ErrKind> = $body;
+            ok(r?)
+        })
+    };
+}
+
+/// Rounds half away from zero at fifteen digits, as Excel does: 1.005 to two
+/// places gives 1.01 although the binary number is a little below.
+pub fn round_half(x: f64, digits: i32) -> f64 {
+    scaled(x, digits, |y| (y + y * 1e-15).round())
+}
+
+fn round_down(x: f64, digits: i32) -> f64 {
+    scaled(x, digits, |y| (y + y * 1e-15).floor())
+}
+
+fn round_up(x: f64, digits: i32) -> f64 {
+    scaled(x, digits, |y| (y - y * 1e-15).ceil())
+}
+
+fn scaled(x: f64, digits: i32, f: impl Fn(f64) -> f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let digits = digits.clamp(-320, 320);
+    let p = 10f64.powi(digits.abs());
+    let y = if digits >= 0 {
+        x.abs() * p
+    } else {
+        x.abs() / p
+    };
+    if !y.is_finite() || y >= 9.0e15 {
+        // Nothing behind the point is left to round.
+        return x;
+    }
+    let r = f(y);
+    let out = if digits >= 0 { r / p } else { r * p };
+    if x < 0.0 { -out } else { out }
+}
+
+fn digits(cx: &Cx, v: Option<&Value>) -> R<i32> {
+    match v {
+        Some(v) => Ok(cx.num(v)?.trunc().clamp(-400.0, 400.0) as i32),
+        None => Ok(0),
+    }
+}
+
+/// A multiple of `sig`, towards the ceiling or the floor, forgiving the last
+/// binary digit.
+fn multiple(x: f64, sig: f64, up: bool) -> f64 {
+    let q = x / sig;
+    let near = q.round();
+    let q = if (q - near).abs() <= q.abs() * 1e-14 {
+        near
+    } else if up {
+        q.ceil()
+    } else {
+        q.floor()
+    };
+    sig15(q * sig)
+}
+
+/// A number cut to the fifteen digits Excel keeps, so that a multiple of
+/// 0.1 is the decimal number it looks like.
+fn sig15(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    format!("{x:.14e}").parse().unwrap_or(x)
+}
+
+fn fact(n: f64) -> Result<f64, ErrKind> {
+    if n < 0.0 || n > 170.0 {
+        return Err(ErrKind::Num);
+    }
+    Ok((1..=n as u64).fold(1.0, |acc, k| acc * k as f64))
+}
+
+fn combin(n: f64, k: f64) -> Result<f64, ErrKind> {
+    let (n, k) = (n.trunc(), k.trunc());
+    if n < 0.0 || k < 0.0 || k > n {
+        return Err(ErrKind::Num);
+    }
+    let k = k.min(n - k);
+    let mut r = 1.0;
+    let mut i = 0.0;
+    while i < k {
+        r = r * (n - i) / (i + 1.0);
+        i += 1.0;
+        if i > 1e6 {
+            return Err(ErrKind::Num);
+        }
+    }
+    Ok(r.round())
+}
+
+fn gcd(mut a: f64, mut b: f64) -> f64 {
+    while b != 0.0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// The grids of several arguments, cut to one common window. All must have
+/// the same size. Whole columns are cut down to the rows in use; the second
+/// part of the result is how many cells of each argument lie outside.
+pub fn aligned(cx: &Cx, args: &[&Value]) -> R<(Vec<Arc<Array>>, u64)> {
+    let dims = |v: &Value| -> R<(u64, u64)> {
+        Ok(match v {
+            Value::Ref(a) => (u64::from(a.range.rows()), u64::from(a.range.cols())),
+            Value::Array(a) => (a.rows as u64, a.cols as u64),
+            Value::Refs(_) | Value::Lambda(_) => return Err(ErrKind::Value.into()),
+            _ => (1, 1),
+        })
+    };
+    let Some(first) = args.first() else {
+        return Ok((Vec::new(), 0));
+    };
+    let full = dims(first)?;
+    let (mut rows, mut cols) = (1usize, 1usize);
+    for v in args {
+        if dims(v)? != full {
+            return Err(ErrKind::Value.into());
+        }
+        let (r, c) = match v {
+            Value::Ref(a) => cx.eng.extent(*a),
+            Value::Array(a) => (a.rows, a.cols),
+            _ => (1, 1),
+        };
+        rows = rows.max(r);
+        cols = cols.max(c);
+    }
+    let mut out = Vec::with_capacity(args.len());
+    for v in args {
+        out.push(match v {
+            Value::Ref(a) => Arc::new(cx.eng.dense(*a, rows, cols)?),
+            other => cx.array(other)?,
+        });
+    }
+    let outside = (full.0 * full.1).saturating_sub((rows * cols) as u64);
+    Ok((out, outside))
+}
+
+/// The range of the same size as `like` that starts where `v` starts, as
+/// `SUMIF` reads its third argument.
+fn resized(v: &Value, like: &Value) -> Value {
+    match (v, like) {
+        (Value::Ref(a), Value::Ref(l)) => {
+            let mut range = a.range;
+            range.r2 = range
+                .r1
+                .saturating_add(l.range.rows() - 1)
+                .min(crate::addr::MAX_ROWS - 1);
+            range.c2 = range
+                .c1
+                .saturating_add(l.range.cols() - 1)
+                .min(crate::addr::MAX_COLS - 1);
+            Value::Ref(AreaRef {
+                sheet: a.sheet,
+                range,
+            })
+        }
+        _ => v.clone(),
+    }
+}
+
+/// The cells of `values` at the places where every condition holds, and how
+/// many places hold in all, counting the empty cells beyond the used part.
+pub fn matching(cx: &Cx, values: Option<&Value>, pairs: &[Value]) -> R<(Vec<Value>, u64)> {
+    if pairs.len() % 2 != 0 {
+        return Err(ErrKind::Value.into());
+    }
+    let mut ranges: Vec<&Value> = Vec::new();
+    let mut crits = Vec::new();
+    for pair in pairs.chunks(2) {
+        ranges.push(&pair[0]);
+        crits.push(Criteria::new(&cx.scalar(&pair[1])?));
+    }
+    if let Some(v) = values {
+        ranges.push(v);
+    }
+    let (grids, outside) = aligned(cx, &ranges)?;
+    let n = grids.first().map_or(0, |g| g.data.len());
+    cx.eng.tick((n * crits.len()) as u64)?;
+    let mut out = Vec::new();
+    let mut count = 0u64;
+    for i in 0..n {
+        if crits
+            .iter()
+            .enumerate()
+            .all(|(k, c)| c.matches(&grids[k].data[i]))
+        {
+            count += 1;
+            if values.is_some() {
+                out.push(grids[crits.len()].data[i].clone());
+            }
+        }
+    }
+    if outside > 0 && crits.iter().all(|c| c.matches(&Value::Empty)) {
+        count += outside;
+    }
+    Ok((out, count))
+}
+
+fn sum_values(vals: &[Value]) -> R<f64> {
+    let mut s = 0.0;
+    for v in vals {
+        match v {
+            Value::Num(n) => s += n,
+            Value::Err(e) => return Err((*e).into()),
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
+fn matrix(cx: &Cx, v: &Value) -> R<(usize, usize, Vec<f64>)> {
+    let a = cx.array(v)?;
+    let mut data = Vec::with_capacity(a.data.len());
+    for x in &a.data {
+        match x {
+            Value::Num(n) => data.push(*n),
+            Value::Err(e) => return Err((*e).into()),
+            _ => return Err(ErrKind::Value.into()),
+        }
+    }
+    Ok((a.rows, a.cols, data))
+}
+
+fn from_matrix(rows: usize, cols: usize, data: Vec<f64>) -> Value {
+    Array {
+        rows,
+        cols,
+        data: data
+            .into_iter()
+            .map(|n| {
+                if n.is_finite() {
+                    Value::Num(n)
+                } else {
+                    Value::Err(ErrKind::Num)
+                }
+            })
+            .collect(),
+    }
+    .into_value()
+}
+
+/// Solves by elimination. Gives the determinant and, if asked, the inverse.
+fn eliminate(n: usize, mut m: Vec<f64>, want_inverse: bool) -> (f64, Option<Vec<f64>>) {
+    let mut inv: Vec<f64> = (0..n * n)
+        .map(|i| if i / n == i % n { 1.0 } else { 0.0 })
+        .collect();
+    let mut det = 1.0;
+    for col in 0..n {
+        let mut pivot = col;
+        for r in col + 1..n {
+            if m[r * n + col].abs() > m[pivot * n + col].abs() {
+                pivot = r;
+            }
+        }
+        if m[pivot * n + col].abs() < 1e-300 {
+            return (0.0, None);
+        }
+        if pivot != col {
+            for k in 0..n {
+                m.swap(pivot * n + k, col * n + k);
+                inv.swap(pivot * n + k, col * n + k);
+            }
+            det = -det;
+        }
+        let p = m[col * n + col];
+        det *= p;
+        for k in 0..n {
+            m[col * n + k] /= p;
+            inv[col * n + k] /= p;
+        }
+        for r in 0..n {
+            if r != col {
+                let factor = m[r * n + col];
+                if factor != 0.0 {
+                    for k in 0..n {
+                        m[r * n + k] -= factor * m[col * n + k];
+                        inv[r * n + k] -= factor * inv[col * n + k];
+                    }
+                }
+            }
+        }
+    }
+    (det, want_inverse.then_some(inv))
+}
+
+/// What `SUBTOTAL` and `AGGREGATE` calculate, by number.
+fn aggregate_by(code: i64, nums: &mut [f64]) -> Result<f64, ErrKind> {
+    let n = nums.len() as f64;
+    let mean = || nums.iter().sum::<f64>() / n;
+    let ss = |m: f64| nums.iter().map(|x| (x - m).powi(2)).sum::<f64>();
+    match code {
+        1 => {
+            if nums.is_empty() {
+                Err(ErrKind::Div0)
+            } else {
+                Ok(mean())
+            }
+        }
+        2 | 3 => Ok(n),
+        4 => Ok(nums
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max)
+            .max(if nums.is_empty() {
+                0.0
+            } else {
+                f64::NEG_INFINITY
+            })),
+        5 => Ok(nums
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+            .min(if nums.is_empty() { 0.0 } else { f64::INFINITY })),
+        6 => Ok(nums.iter().product()),
+        7 | 10 => {
+            if nums.len() < 2 {
+                return Err(ErrKind::Div0);
+            }
+            let v = ss(mean()) / (n - 1.0);
+            Ok(if code == 7 { v.sqrt() } else { v })
+        }
+        8 | 11 => {
+            if nums.is_empty() {
+                return Err(ErrKind::Div0);
+            }
+            let v = ss(mean()) / n;
+            Ok(if code == 8 { v.sqrt() } else { v })
+        }
+        9 => Ok(nums.iter().sum()),
+        12 => {
+            if nums.is_empty() {
+                return Err(ErrKind::Num);
+            }
+            nums.sort_by(f64::total_cmp);
+            let mid = nums.len() / 2;
+            Ok(if nums.len() % 2 == 1 {
+                nums[mid]
+            } else {
+                (nums[mid - 1] + nums[mid]) / 2.0
+            })
+        }
+        _ => Err(ErrKind::Value),
+    }
+}
+
+pub const FUNCS: &[FuncDef] = &[
+    func("SUM", 1, MANY, NONE, |cx, a| {
+        ok(cx.numbers(a)?.iter().sum())
+    }),
+    func("PRODUCT", 1, MANY, NONE, |cx, a| {
+        let n = cx.numbers(a)?;
+        ok(if n.is_empty() {
+            0.0
+        } else {
+            n.iter().product()
+        })
+    }),
+    func("SUMSQ", 1, MANY, NONE, |cx, a| {
+        ok(cx.numbers(a)?.iter().map(|x| x * x).sum())
+    }),
+    num1!("ABS", |x| Ok(x.abs())),
+    num1!("SIGN", |x| Ok(if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    })),
+    num1!("SQRT", |x| if x < 0.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok(x.sqrt())
+    }),
+    num1!("SQRTPI", |x| if x < 0.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok((x * std::f64::consts::PI).sqrt())
+    }),
+    num1!("EXP", |x| Ok(x.exp())),
+    num1!("LN", |x| if x <= 0.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok(x.ln())
+    }),
+    num1!("LOG10", |x| if x <= 0.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok(x.log10())
+    }),
+    num1!("INT", |x| Ok(x.floor())),
+    num1!("SIN", |x| Ok(x.sin())),
+    num1!("COS", |x| Ok(x.cos())),
+    num1!("TAN", |x| Ok(x.tan())),
+    num1!("ASIN", |x| if x.abs() > 1.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok(x.asin())
+    }),
+    num1!("ACOS", |x| if x.abs() > 1.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok(x.acos())
+    }),
+    num1!("ATAN", |x| Ok(x.atan())),
+    num1!("SINH", |x| Ok(x.sinh())),
+    num1!("COSH", |x| Ok(x.cosh())),
+    num1!("TANH", |x| Ok(x.tanh())),
+    num1!("ASINH", |x| Ok(x.asinh())),
+    num1!("ACOSH", |x| if x < 1.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok(x.acosh())
+    }),
+    num1!("ATANH", |x| if x.abs() >= 1.0 {
+        Err(ErrKind::Num)
+    } else {
+        Ok(x.atanh())
+    }),
+    num1!("COT", |x| if x.tan() == 0.0 {
+        Err(ErrKind::Div0)
+    } else {
+        Ok(1.0 / x.tan())
+    }),
+    num1!("SEC", |x| Ok(1.0 / x.cos())),
+    num1!("CSC", |x| if x.sin() == 0.0 {
+        Err(ErrKind::Div0)
+    } else {
+        Ok(1.0 / x.sin())
+    }),
+    num1!("ACOT", |x| Ok(std::f64::consts::FRAC_PI_2 - x.atan())),
+    num1!("DEGREES", |x| Ok(x.to_degrees())),
+    num1!("RADIANS", |x| Ok(x.to_radians())),
+    num1!("FACT", |x| fact(x.trunc())),
+    num1!("FACTDOUBLE", |x| {
+        let n = x.trunc();
+        if n < -1.0 || n > 300.0 {
+            Err(ErrKind::Num)
+        } else {
+            let mut r = 1.0;
+            let mut k = n;
+            while k > 1.0 {
+                r *= k;
+                k -= 2.0;
+            }
+            Ok(r)
+        }
+    }),
+    num1!("EVEN", |x| Ok({
+        let r = (x.abs() / 2.0).ceil() * 2.0;
+        if x < 0.0 { -r } else { r }
+    })),
+    num1!("ODD", |x| Ok({
+        let a = x.abs().ceil();
+        let r = if a % 2.0 == 0.0 { a + 1.0 } else { a };
+        if x < 0.0 { -r } else { r }
+    })),
+    func("PI", 0, 0, ALL, |_, _| Ok(Value::Num(std::f64::consts::PI))),
+    func("POWER", 2, 2, ALL, |cx, a| {
+        ok(power(cx.num(&a[0])?, cx.num(&a[1])?)?)
+    }),
+    func("ATAN2", 2, 2, ALL, |cx, a| {
+        let (x, y) = (cx.num(&a[0])?, cx.num(&a[1])?);
+        if x == 0.0 && y == 0.0 {
+            return Err(ErrKind::Div0.into());
+        }
+        ok(y.atan2(x))
+    }),
+    func("LOG", 1, 2, ALL, |cx, a| {
+        let x = cx.num(&a[0])?;
+        let base = match a.get(1) {
+            Some(b) => cx.num(b)?,
+            None => 10.0,
+        };
+        if x <= 0.0 || base <= 0.0 {
+            return Err(ErrKind::Num.into());
+        }
+        if base == 1.0 {
+            return Err(ErrKind::Div0.into());
+        }
+        ok(x.ln() / base.ln())
+    }),
+    func("MOD", 2, 2, ALL, |cx, a| {
+        let (x, y) = (cx.num(&a[0])?, cx.num(&a[1])?);
+        if y == 0.0 {
+            return Err(ErrKind::Div0.into());
+        }
+        let r = x - y * (x / y).floor();
+        // The remainder has the sign of the divisor and is smaller than it.
+        ok(
+            if r != 0.0 && (r.abs() >= y.abs() || (r < 0.0) != (y < 0.0)) {
+                0.0
+            } else {
+                r
+            },
+        )
+    }),
+    func("QUOTIENT", 2, 2, ALL, |cx, a| {
+        let (x, y) = (cx.num(&a[0])?, cx.num(&a[1])?);
+        if y == 0.0 {
+            return Err(ErrKind::Div0.into());
+        }
+        ok((x / y).trunc())
+    }),
+    func("ROUND", 2, 2, ALL, |cx, a| {
+        ok(round_half(cx.num(&a[0])?, digits(cx, a.get(1))?))
+    }),
+    func("ROUNDUP", 2, 2, ALL, |cx, a| {
+        ok(round_up(cx.num(&a[0])?, digits(cx, a.get(1))?))
+    }),
+    func("ROUNDDOWN", 2, 2, ALL, |cx, a| {
+        ok(round_down(cx.num(&a[0])?, digits(cx, a.get(1))?))
+    }),
+    func("TRUNC", 1, 2, ALL, |cx, a| {
+        ok(round_down(cx.num(&a[0])?, digits(cx, a.get(1))?))
+    }),
+    func("MROUND", 2, 2, ALL, |cx, a| {
+        let (x, m) = (cx.num(&a[0])?, cx.num(&a[1])?);
+        if m == 0.0 {
+            return ok(0.0);
+        }
+        if (x < 0.0) != (m < 0.0) && x != 0.0 {
+            return Err(ErrKind::Num.into());
+        }
+        ok(round_half(x / m, 0) * m)
+    }),
+    func("CEILING", 2, 2, ALL, |cx, a| {
+        let (x, s) = (cx.num(&a[0])?, cx.num(&a[1])?);
+        if s == 0.0 || x == 0.0 {
+            return ok(0.0);
+        }
+        if x > 0.0 && s < 0.0 {
+            return Err(ErrKind::Num.into());
+        }
+        ok(multiple(x, s, true))
+    }),
+    func("FLOOR", 2, 2, ALL, |cx, a| {
+        let (x, s) = (cx.num(&a[0])?, cx.num(&a[1])?);
+        if x == 0.0 {
+            return ok(0.0);
+        }
+        if s == 0.0 {
+            return Err(ErrKind::Div0.into());
+        }
+        if x > 0.0 && s < 0.0 {
+            return Err(ErrKind::Num.into());
+        }
+        ok(multiple(x, s, false))
+    }),
+    func("CEILING.MATH", 1, 3, ALL, |cx, a| {
+        let x = cx.num(&a[0])?;
+        let s = match a.get(1) {
+            Some(v) => cx.num(v)?.abs(),
+            None => 1.0,
+        };
+        let mode = match a.get(2) {
+            Some(v) => cx.num(v)? != 0.0,
+            None => false,
+        };
+        if s == 0.0 {
+            return ok(0.0);
+        }
+        ok(if x < 0.0 && mode {
+            -multiple(-x, s, true)
+        } else {
+            multiple(x, s, true)
+        })
+    }),
+    func("FLOOR.MATH", 1, 3, ALL, |cx, a| {
+        let x = cx.num(&a[0])?;
+        let s = match a.get(1) {
+            Some(v) => cx.num(v)?.abs(),
+            None => 1.0,
+        };
+        let mode = match a.get(2) {
+            Some(v) => cx.num(v)? != 0.0,
+            None => false,
+        };
+        if s == 0.0 {
+            return ok(0.0);
+        }
+        ok(if x < 0.0 && mode {
+            -multiple(-x, s, false)
+        } else {
+            multiple(x, s, false)
+        })
+    }),
+    func("CEILING.PRECISE", 1, 2, ALL, ceiling_precise),
+    func("ISO.CEILING", 1, 2, ALL, ceiling_precise),
+    func("FLOOR.PRECISE", 1, 2, ALL, |cx, a| {
+        let x = cx.num(&a[0])?;
+        let s = match a.get(1) {
+            Some(v) => cx.num(v)?.abs(),
+            None => 1.0,
+        };
+        ok(if s == 0.0 { 0.0 } else { multiple(x, s, false) })
+    }),
+    func("COMBIN", 2, 2, ALL, |cx, a| {
+        ok(combin(cx.num(&a[0])?, cx.num(&a[1])?)?)
+    }),
+    func("COMBINA", 2, 2, ALL, |cx, a| {
+        let (n, k) = (cx.num(&a[0])?.trunc(), cx.num(&a[1])?.trunc());
+        if n < 0.0 || k < 0.0 {
+            return Err(ErrKind::Num.into());
+        }
+        if n == 0.0 && k == 0.0 {
+            return ok(1.0);
+        }
+        ok(combin(n + k - 1.0, k)?)
+    }),
+    func("PERMUT", 2, 2, ALL, |cx, a| {
+        let (n, k) = (cx.num(&a[0])?.trunc(), cx.num(&a[1])?.trunc());
+        if n < 0.0 || k < 0.0 || k > n {
+            return Err(ErrKind::Num.into());
+        }
+        let mut r = 1.0;
+        let mut i = 0.0;
+        while i < k {
+            r *= n - i;
+            i += 1.0;
+            if !f64::is_finite(r) {
+                return Err(ErrKind::Num.into());
+            }
+        }
+        ok(r)
+    }),
+    func("GCD", 1, MANY, NONE, |cx, a| {
+        let mut g = 0.0;
+        for n in cx.numbers(a)? {
+            let n = n.trunc();
+            if n < 0.0 || n > 9.0e15 {
+                return Err(ErrKind::Num.into());
+            }
+            g = gcd(g, n);
+        }
+        ok(g)
+    }),
+    func("LCM", 1, MANY, NONE, |cx, a| {
+        let mut l = 1.0;
+        for n in cx.numbers(a)? {
+            let n = n.trunc();
+            if n < 0.0 || n > 9.0e15 {
+                return Err(ErrKind::Num.into());
+            }
+            if n == 0.0 {
+                return ok(0.0);
+            }
+            l = l / gcd(l, n) * n;
+        }
+        ok(l)
+    }),
+    func("MULTINOMIAL", 1, MANY, NONE, |cx, a| {
+        let nums = cx.numbers(a)?;
+        let mut total = 0.0;
+        let mut r = 1.0;
+        for n in nums {
+            let n = n.trunc();
+            if n < 0.0 {
+                return Err(ErrKind::Num.into());
+            }
+            total += n;
+            r *= combin(total, n)?;
+        }
+        ok(r)
+    }),
+    func("SUMPRODUCT", 1, MANY, NONE, |cx, a| {
+        let refs: Vec<&Value> = a.iter().collect();
+        let (grids, _) = aligned(cx, &refs)?;
+        let n = grids.first().map_or(0, |g| g.data.len());
+        cx.eng.tick((n * grids.len()) as u64 / 2 + 1)?;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let mut p = 1.0;
+            for g in &grids {
+                match &g.data[i] {
+                    Value::Num(x) => p *= x,
+                    Value::Err(e) => return Err((*e).into()),
+                    _ => p = 0.0,
+                }
+            }
+            sum += p;
+        }
+        ok(sum)
+    }),
+    func("SUMX2MY2", 2, 2, NONE, |cx, a| {
+        pairwise(cx, a, |x, y| x * x - y * y)
+    }),
+    func("SUMX2PY2", 2, 2, NONE, |cx, a| {
+        pairwise(cx, a, |x, y| x * x + y * y)
+    }),
+    func("SUMXMY2", 2, 2, NONE, |cx, a| {
+        pairwise(cx, a, |x, y| (x - y) * (x - y))
+    }),
+    func("SUMIF", 2, 3, 0b010, |cx, a| {
+        let values = match a.get(2) {
+            Some(v) if !matches!(v, Value::Empty) => resized(v, &a[0]),
+            _ => a[0].clone(),
+        };
+        let (vals, _) = matching(cx, Some(&values), &a[..2])?;
+        ok(sum_values(&vals)?)
+    }),
+    func("SUMIFS", 3, MANY, NONE, |cx, a| {
+        let (vals, _) = matching(cx, Some(&a[0]), &a[1..])?;
+        ok(sum_values(&vals)?)
+    }),
+    func("SUBTOTAL", 2, MANY, NONE, |cx, a| {
+        let code = cx.int(&a[0])?;
+        // 101 to 111 leave out rows hidden by hand; Heseb treats them alike.
+        let code = if (101..=111).contains(&code) {
+            code - 100
+        } else {
+            code
+        };
+        if !(1..=11).contains(&code) {
+            return Err(ErrKind::Value.into());
+        }
+        let mut nums = Vec::new();
+        let mut counta = 0u64;
+        for arg in &a[1..] {
+            let mut skip: Vec<(u32, u32)> = Vec::new();
+            // Cells that are themselves subtotals are left out, so that
+            // totals of totals do not count twice.
+            if let Value::Ref(area) = arg {
+                let sheet = &cx.eng.sheets[area.sheet as usize];
+                cx.eng.visit(*area, &mut |r, c, _| {
+                    if let Some(f) = sheet.slot(r, c).and_then(|s| s.formula) {
+                        let e = cx.eng.formulas[f as usize].expr.unparen();
+                        if matches!(e, crate::formula::ast::Expr::Call(n, _) if n == "SUBTOTAL" || n == "AGGREGATE") {
+                            skip.push((r, c));
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            match arg {
+                Value::Ref(area) => cx.eng.visit(*area, &mut |r, c, v| {
+                    if skip.contains(&(r, c)) {
+                        return Ok(());
+                    }
+                    match v {
+                        Value::Num(n) => {
+                            nums.push(*n);
+                            counta += 1;
+                        }
+                        Value::Err(e) if code != 3 => return Err((*e).into()),
+                        Value::Empty => {}
+                        _ => counta += 1,
+                    }
+                    Ok(())
+                })?,
+                _ => return Err(ErrKind::Value.into()),
+            }
+        }
+        if code == 3 {
+            return ok(counta as f64);
+        }
+        ok(aggregate_by(code, &mut nums)?)
+    }),
+    func("AGGREGATE", 3, MANY, NONE, |cx, a| {
+        let code = cx.int(&a[0])?;
+        let option = cx.int(&a[1])?;
+        if !(1..=19).contains(&code) || !(0..=7).contains(&option) {
+            return Err(ErrKind::Value.into());
+        }
+        let ignore_errors = matches!(option, 2 | 3 | 6 | 7);
+        let mut nums = Vec::new();
+        let mut counta = 0u64;
+        let data_args = if code >= 14 { &a[2..3] } else { &a[2..] };
+        for arg in data_args {
+            cx.each(arg, &mut |v, _| {
+                match v {
+                    Value::Num(n) => {
+                        nums.push(*n);
+                        counta += 1;
+                    }
+                    Value::Err(e) if !ignore_errors => return Err((*e).into()),
+                    Value::Err(_) | Value::Empty => {}
+                    _ => counta += 1,
+                }
+                Ok(())
+            })?;
+        }
+        match code {
+            3 => ok(counta as f64),
+            1..=12 => ok(aggregate_by(code, &mut nums)?),
+            14 | 15 => {
+                let k = cx.int(a.get(3).ok_or(Stop::Err(ErrKind::Value))?)?;
+                nums.sort_by(f64::total_cmp);
+                if k < 1 || k as usize > nums.len() {
+                    return Err(ErrKind::Num.into());
+                }
+                let i = if code == 14 {
+                    nums.len() - k as usize
+                } else {
+                    k as usize - 1
+                };
+                ok(nums[i])
+            }
+            _ => Err(Stop::Unknown(format!(
+                "Heseb cannot calculate AGGREGATE with function {code}"
+            ))),
+        }
+    }),
+    func("SERIESSUM", 4, 4, 0b0111, |cx, a| {
+        let (x, n, m) = (cx.num(&a[0])?, cx.num(&a[1])?, cx.num(&a[2])?);
+        let coeffs = cx.numbers(&a[3..])?;
+        let mut s = 0.0;
+        for (i, c) in coeffs.iter().enumerate() {
+            s += c * x.powf(n + m * i as f64);
+        }
+        ok(s)
+    }),
+    func_a("SEQUENCE", 1, 4, ALL, |cx, a| {
+        let opt = |i: usize, d: f64| -> R<f64> {
+            match a.get(i) {
+                Some(Value::Empty) | None => Ok(d),
+                Some(v) => cx.num(v),
+            }
+        };
+        let rows = opt(0, 1.0)?.trunc();
+        let cols = opt(1, 1.0)?.trunc();
+        let (start, step) = (opt(2, 1.0)?, opt(3, 1.0)?);
+        if rows < 1.0 || cols < 1.0 {
+            return Err(ErrKind::Calc.into());
+        }
+        if rows * cols > MAX_ARRAY_CELLS as f64 {
+            return Err(Stop::Unknown(
+                "SEQUENCE gives more cells than Heseb calculates with".into(),
+            ));
+        }
+        let (rows, cols) = (rows as usize, cols as usize);
+        cx.eng.tick((rows * cols) as u64)?;
+        let data = (0..rows * cols)
+            .map(|i| Value::Num(start + step * i as f64))
+            .collect();
+        Ok(Array { rows, cols, data }.into_value())
+    }),
+    func_a("MUNIT", 1, 1, ALL, |cx, a| {
+        let n = cx.int(&a[0])?;
+        if n < 1 {
+            return Err(ErrKind::Value.into());
+        }
+        if n > 1000 {
+            return Err(Stop::Unknown(
+                "MUNIT is larger than Heseb calculates with".into(),
+            ));
+        }
+        let n = n as usize;
+        cx.eng.tick((n * n) as u64)?;
+        let data = (0..n * n)
+            .map(|i| Value::Num(f64::from(u8::from(i / n == i % n))))
+            .collect();
+        Ok(Array {
+            rows: n,
+            cols: n,
+            data,
+        }
+        .into_value())
+    }),
+    func_a("MMULT", 2, 2, NONE, |cx, a| {
+        let (r1, c1, m1) = matrix(cx, &a[0])?;
+        let (r2, c2, m2) = matrix(cx, &a[1])?;
+        if c1 != r2 {
+            return Err(ErrKind::Value.into());
+        }
+        cx.eng.tick((r1 * c2 * c1) as u64)?;
+        let mut out = vec![0.0; r1 * c2];
+        for i in 0..r1 {
+            for k in 0..c1 {
+                let x = m1[i * c1 + k];
+                for j in 0..c2 {
+                    out[i * c2 + j] += x * m2[k * c2 + j];
+                }
+            }
+        }
+        Ok(from_matrix(r1, c2, out))
+    }),
+    func("MDETERM", 1, 1, NONE, |cx, a| {
+        let (r, c, m) = matrix(cx, &a[0])?;
+        if r != c {
+            return Err(ErrKind::Value.into());
+        }
+        cx.eng.tick((r * r * r) as u64)?;
+        ok(eliminate(r, m, false).0)
+    }),
+    func_a("MINVERSE", 1, 1, NONE, |cx, a| {
+        let (r, c, m) = matrix(cx, &a[0])?;
+        if r != c {
+            return Err(ErrKind::Value.into());
+        }
+        cx.eng.tick((r * r * r) as u64)?;
+        match eliminate(r, m, true).1 {
+            Some(inv) => Ok(from_matrix(r, r, inv)),
+            None => Err(ErrKind::Num.into()),
+        }
+    }),
+    func("RAND", 0, 0, ALL, |_, _| {
+        Err(Stop::Unknown("RAND gives a new number every time".into()))
+    }),
+    func("RANDBETWEEN", 2, 2, ALL, |_, _| {
+        Err(Stop::Unknown(
+            "RANDBETWEEN gives a new number every time".into(),
+        ))
+    }),
+    func("ROMAN", 1, 2, ALL, |cx, a| {
+        let mut n = cx.int(&a[0])?;
+        if !(0..=3999).contains(&n) {
+            return Err(ErrKind::Value.into());
+        }
+        const T: [(i64, &str); 13] = [
+            (1000, "M"),
+            (900, "CM"),
+            (500, "D"),
+            (400, "CD"),
+            (100, "C"),
+            (90, "XC"),
+            (50, "L"),
+            (40, "XL"),
+            (10, "X"),
+            (9, "IX"),
+            (5, "V"),
+            (4, "IV"),
+            (1, "I"),
+        ];
+        let mut s = String::new();
+        for (v, r) in T {
+            while n >= v {
+                s.push_str(r);
+                n -= v;
+            }
+        }
+        Ok(Value::from(s))
+    }),
+    func("ARABIC", 1, 1, ALL, |cx, a| {
+        let s = cx.text(&a[0])?.trim().to_ascii_uppercase();
+        let (neg, body) = match s.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, s.as_str()),
+        };
+        let val = |c: char| match c {
+            'I' => Some(1.0),
+            'V' => Some(5.0),
+            'X' => Some(10.0),
+            'L' => Some(50.0),
+            'C' => Some(100.0),
+            'D' => Some(500.0),
+            'M' => Some(1000.0),
+            _ => None,
+        };
+        let digits: Option<Vec<f64>> = body.chars().take(256).map(val).collect();
+        let digits = digits.ok_or(Stop::Err(ErrKind::Value))?;
+        let mut total = 0.0;
+        for (i, d) in digits.iter().enumerate() {
+            if digits.get(i + 1).is_some_and(|n| n > d) {
+                total -= d;
+            } else {
+                total += d;
+            }
+        }
+        ok(if neg { -total } else { total })
+    }),
+    func("BASE", 2, 3, ALL, |cx, a| {
+        let n = cx.num(&a[0])?.trunc();
+        let radix = cx.int(&a[1])?;
+        let min_len = match a.get(2) {
+            Some(v) => cx.int(v)?,
+            None => 0,
+        };
+        if !(0.0..9.0e15).contains(&n)
+            || !(2..=36).contains(&radix)
+            || !(0..=255).contains(&min_len)
+        {
+            return Err(ErrKind::Num.into());
+        }
+        let mut n = n as u64;
+        let mut s = Vec::new();
+        loop {
+            s.push(
+                char::from_digit((n % radix as u64) as u32, radix as u32)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+            n /= radix as u64;
+            if n == 0 {
+                break;
+            }
+        }
+        while (s.len() as i64) < min_len {
+            s.push('0');
+        }
+        Ok(Value::from(s.into_iter().rev().collect::<String>()))
+    }),
+    func("DECIMAL", 2, 2, ALL, |cx, a| {
+        let s = cx.text(&a[0])?;
+        let radix = cx.int(&a[1])?;
+        if !(2..=36).contains(&radix) || s.len() > 255 {
+            return Err(ErrKind::Num.into());
+        }
+        let mut n = 0.0;
+        for c in s.trim().chars() {
+            let d = c.to_digit(radix as u32).ok_or(Stop::Err(ErrKind::Num))?;
+            n = n * radix as f64 + f64::from(d);
+        }
+        ok(n)
+    }),
+];
+
+fn ceiling_precise(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    let x = cx.num(&a[0])?;
+    let s = match a.get(1) {
+        Some(v) => cx.num(v)?.abs(),
+        None => 1.0,
+    };
+    ok(if s == 0.0 { 0.0 } else { multiple(x, s, true) })
+}
+
+fn pairwise(cx: &mut Cx, a: &[Value], f: fn(f64, f64) -> f64) -> R<Value> {
+    let (grids, _) = aligned(cx, &[&a[0], &a[1]])?;
+    let mut sum = 0.0;
+    for (x, y) in grids[0].data.iter().zip(&grids[1].data) {
+        match (x, y) {
+            (Value::Err(e), _) | (_, Value::Err(e)) => return Err((*e).into()),
+            (Value::Num(x), Value::Num(y)) => sum += f(*x, *y),
+            _ => {}
+        }
+    }
+    ok(sum)
+}

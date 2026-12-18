@@ -1,0 +1,426 @@
+//! The values a formula works with, and how one kind turns into another.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use super::ast::{ErrKind, Expr};
+use crate::addr::Range;
+use crate::date;
+
+/// Cells on one sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AreaRef {
+    /// The index of the sheet.
+    pub sheet: u32,
+    /// The cells.
+    pub range: Range,
+}
+
+/// A grid of values, by rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Array {
+    /// The number of rows; at least 1.
+    pub rows: usize,
+    /// The number of columns; at least 1.
+    pub cols: usize,
+    /// The values, row after row. Never an array or a reference.
+    pub data: Vec<Value>,
+}
+
+impl Array {
+    /// An array of one value repeated.
+    pub fn filled(rows: usize, cols: usize, v: Value) -> Self {
+        Self {
+            rows,
+            cols,
+            data: vec![v; rows * cols],
+        }
+    }
+
+    /// An array of one column.
+    pub fn column(data: Vec<Value>) -> Self {
+        Self {
+            rows: data.len(),
+            cols: 1,
+            data,
+        }
+    }
+
+    /// An array of one row.
+    pub fn row(data: Vec<Value>) -> Self {
+        Self {
+            rows: 1,
+            cols: data.len(),
+            data,
+        }
+    }
+
+    /// The value at a row and a column.
+    pub fn get(&self, r: usize, c: usize) -> &Value {
+        &self.data[r * self.cols + c]
+    }
+
+    /// The value at a place, where an array of one row, one column or one
+    /// value stands for every place along the missing direction.
+    pub fn get_broadcast(&self, r: usize, c: usize) -> Value {
+        let rr = if self.rows == 1 { 0 } else { r };
+        let cc = if self.cols == 1 { 0 } else { c };
+        if rr < self.rows && cc < self.cols {
+            self.get(rr, cc).clone()
+        } else {
+            Value::Err(ErrKind::NA)
+        }
+    }
+
+    /// The array as a value: a single value if it has one place only.
+    pub fn into_value(mut self) -> Value {
+        if self.rows == 1 && self.cols == 1 {
+            self.data.pop().unwrap_or(Value::Empty)
+        } else {
+            Value::Array(Arc::new(self))
+        }
+    }
+}
+
+/// A function made with `LAMBDA`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lambda {
+    /// The names of the parameters.
+    pub params: Vec<String>,
+    /// What it calculates.
+    pub body: Arc<Expr>,
+    /// The names that were bound where it was made.
+    pub scope: Vec<(String, Value)>,
+}
+
+/// A value in a calculation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// An empty cell.
+    Empty,
+    /// A number; dates and times are numbers too.
+    Num(f64),
+    /// A text.
+    Text(Arc<str>),
+    /// `TRUE` or `FALSE`.
+    Bool(bool),
+    /// An error.
+    Err(ErrKind),
+    /// A grid of values.
+    Array(Arc<Array>),
+    /// A reference to cells on one sheet.
+    Ref(AreaRef),
+    /// A reference to several areas.
+    Refs(Arc<Vec<AreaRef>>),
+    /// A function made with `LAMBDA`.
+    Lambda(Arc<Lambda>),
+}
+
+impl Value {
+    /// A text value.
+    pub fn text(s: impl AsRef<str>) -> Self {
+        Self::Text(Arc::from(s.as_ref()))
+    }
+
+    /// Whether this is an error.
+    pub const fn is_err(&self) -> bool {
+        matches!(self, Self::Err(_))
+    }
+
+    /// The order of kinds when values of different kinds are compared:
+    /// numbers, then texts, then booleans.
+    const fn rank(&self) -> u8 {
+        match self {
+            Self::Empty | Self::Num(_) => 0,
+            Self::Text(_) => 1,
+            Self::Bool(_) => 2,
+            _ => 3,
+        }
+    }
+}
+
+impl From<f64> for Value {
+    fn from(n: f64) -> Self {
+        Self::Num(n)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Self::Bool(b)
+    }
+}
+
+impl From<ErrKind> for Value {
+    fn from(e: ErrKind) -> Self {
+        Self::Err(e)
+    }
+}
+
+impl From<String> for Value {
+    fn from(s: String) -> Self {
+        Self::Text(Arc::from(s))
+    }
+}
+
+/// Whether two numbers are equal as Excel sees them: to fifteen digits.
+pub fn num_eq(a: f64, b: f64) -> bool {
+    a == b || (a - b).abs() <= a.abs().max(b.abs()) * 1e-15
+}
+
+/// Orders two numbers as Excel does.
+pub fn num_cmp(a: f64, b: f64) -> Ordering {
+    if num_eq(a, b) {
+        Ordering::Equal
+    } else if a < b {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
+}
+
+/// Orders two texts without regard to case.
+pub fn text_cmp(a: &str, b: &str) -> Ordering {
+    let mut x = a.chars().flat_map(char::to_lowercase);
+    let mut y = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (x.next(), y.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(p), Some(q)) => match p.cmp(&q) {
+                Ordering::Equal => {}
+                o => return o,
+            },
+        }
+    }
+}
+
+/// Orders two single values the way the comparison operators and sorting do.
+/// An empty cell counts as zero, or as an empty text next to a text.
+pub fn compare(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Empty, Value::Empty) => Ordering::Equal,
+        (Value::Empty, Value::Text(t)) => text_cmp("", t),
+        (Value::Text(t), Value::Empty) => text_cmp(t, ""),
+        (Value::Empty, Value::Bool(b)) => false.cmp(b),
+        (Value::Bool(b), Value::Empty) => b.cmp(&false),
+        (Value::Empty, Value::Num(n)) => num_cmp(0.0, *n),
+        (Value::Num(n), Value::Empty) => num_cmp(*n, 0.0),
+        (Value::Num(x), Value::Num(y)) => num_cmp(*x, *y),
+        (Value::Text(x), Value::Text(y)) => text_cmp(x, y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => a.rank().cmp(&b.rank()),
+    }
+}
+
+/// A number as text when no format is given: up to fifteen digits, and an
+/// exponent for the very large and the very small.
+pub fn general(n: f64) -> String {
+    if n == 0.0 {
+        return "0".into();
+    }
+    if !n.is_finite() {
+        return "#NUM!".into();
+    }
+    // Fifteen significant digits, as a mantissa and an exponent.
+    let sci = format!("{n:.14e}");
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let neg = mant.starts_with('-');
+    let digits: String = mant.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_end_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    if exp >= 15 || exp < -9 {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('E');
+        out.push(if exp < 0 { '-' } else { '+' });
+        out.push_str(&format!("{:02}", exp.abs()));
+    } else if exp < 0 {
+        out.push_str("0.");
+        for _ in 0..(-exp - 1) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    } else {
+        let int_len = exp as usize + 1;
+        if digits.len() <= int_len {
+            out.push_str(digits);
+            for _ in digits.len()..int_len {
+                out.push('0');
+            }
+        } else {
+            out.push_str(&digits[..int_len]);
+            out.push('.');
+            out.push_str(&digits[int_len..]);
+        }
+    }
+    out
+}
+
+/// Reads a text as a number the way a cell entry is read: `1,234.5`, `12%`,
+/// `-3`, `1.5E3`, `(5)`, a currency sign, an ISO date or a time.
+pub fn parse_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(n) = t.parse::<f64>() {
+        // Rust also reads "inf", "nan" and "infinity".
+        if n.is_finite()
+            && t.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'))
+        {
+            return Some(n);
+        }
+        return None;
+    }
+    let mut body = t;
+    let mut neg = false;
+    let mut percent = false;
+    if let Some(inner) = body.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        neg = true;
+        body = inner.trim();
+    }
+    if let Some(r) = body.strip_prefix('-') {
+        neg = !neg;
+        body = r.trim_start();
+    } else if let Some(r) = body.strip_prefix('+') {
+        body = r.trim_start();
+    }
+    for sign in ['$', '€', '£', '¥'] {
+        if let Some(r) = body.strip_prefix(sign) {
+            body = r.trim_start();
+        } else if let Some(r) = body.strip_suffix(sign) {
+            body = r.trim_end();
+        }
+    }
+    if let Some(r) = body.strip_suffix('%') {
+        percent = true;
+        body = r.trim_end();
+    }
+    if body.is_empty() || body.starts_with(['-', '+']) {
+        return None;
+    }
+    let finish = |n: f64| {
+        let n = if percent { n / 100.0 } else { n };
+        Some(if neg { -n } else { n })
+    };
+    if body.contains(',') {
+        // Commas group thousands: every group after the first has three digits.
+        let (int, frac) = match body.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (body, None),
+        };
+        let mut groups = int.split(',');
+        let first = groups.next()?;
+        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut digits = first.to_owned();
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.push_str(g);
+        }
+        if let Some(f) = frac {
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.push('.');
+            digits.push_str(f);
+        }
+        return finish(digits.parse().ok()?);
+    }
+    if body
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'-' | b'+'))
+        && body
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit() || b == b'.')
+    {
+        if let Ok(n) = body.parse::<f64>() {
+            return if n.is_finite() { finish(n) } else { None };
+        }
+    }
+    if percent || neg {
+        return None;
+    }
+    date::parse_iso(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn general_format() {
+        for (n, s) in [
+            (0.0, "0"),
+            (1.0, "1"),
+            (-1.5, "-1.5"),
+            (0.1 + 0.2, "0.3"),
+            (1.0 / 3.0, "0.333333333333333"),
+            (2.0 / 3.0, "0.666666666666667"),
+            (123_456_789_012_345.0, "123456789012345"),
+            (1e15, "1E+15"),
+            (1_234_567_890_123_456.0, "1.23456789012346E+15"),
+            (0.000_000_001, "0.000000001"),
+            (0.000_000_000_1, "1E-10"),
+            (1.234e-10, "1.234E-10"),
+            (100.0, "100"),
+            (1e21, "1E+21"),
+            (-0.5, "-0.5"),
+        ] {
+            assert_eq!(general(n), s);
+        }
+    }
+
+    #[test]
+    fn numbers_from_text() {
+        assert_eq!(parse_number("12"), Some(12.0));
+        assert_eq!(parse_number(" 1,234.5 "), Some(1234.5));
+        assert_eq!(parse_number("12%"), Some(0.12));
+        assert_eq!(parse_number("-3"), Some(-3.0));
+        assert_eq!(parse_number("(5)"), Some(-5.0));
+        assert_eq!(parse_number("$1,000"), Some(1000.0));
+        assert_eq!(parse_number("1.5E3"), Some(1500.0));
+        assert_eq!(parse_number("2026-12-18"), Some(46_374.0));
+        assert_eq!(parse_number("12:00"), Some(0.5));
+        assert_eq!(parse_number("inf"), None);
+        assert_eq!(parse_number("nan"), None);
+        assert_eq!(parse_number("1,23"), None);
+        assert_eq!(parse_number("abc"), None);
+        assert_eq!(parse_number(""), None);
+        assert_eq!(parse_number("--1"), None);
+    }
+
+    #[test]
+    fn comparing() {
+        assert!(num_eq(0.1 + 0.2, 0.3));
+        assert_eq!(
+            compare(&Value::text("abc"), &Value::text("ABC")),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare(&Value::Num(99.0), &Value::text("1")),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare(&Value::text("z"), &Value::Bool(false)),
+            Ordering::Less
+        );
+        assert_eq!(compare(&Value::Empty, &Value::Num(0.0)), Ordering::Equal);
+        assert_eq!(compare(&Value::Empty, &Value::text("")), Ordering::Equal);
+    }
+}

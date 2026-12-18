@@ -1,0 +1,620 @@
+//! Functions on text. Lengths and positions count as Excel counts them, in
+//! UTF-16 units: a letter is one, most emoji are two.
+
+use super::criteria::wildcard_match;
+use super::math::round_half;
+use super::{ALL, FuncDef, MANY, NONE, func, func_a, func_e};
+use crate::formula::ast::ErrKind;
+use crate::formula::engine::R;
+use crate::formula::eval::{Cx, to_text};
+use crate::formula::value::{Array, Value, general, parse_number};
+
+/// The longest text a cell holds, in UTF-16 units.
+pub const MAX_TEXT: usize = 32_767;
+
+fn units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn from_units(u: &[u16]) -> String {
+    String::from_utf16_lossy(u)
+}
+
+/// A text as a result, refused if a cell could not hold it.
+pub fn txt(s: String) -> R<Value> {
+    if s.len() > MAX_TEXT && s.encode_utf16().count() > MAX_TEXT {
+        return Err(ErrKind::Value.into());
+    }
+    Ok(Value::from(s))
+}
+
+fn count_arg(cx: &Cx, v: Option<&Value>, default: i64) -> R<usize> {
+    let n = match v {
+        Some(v) => cx.int(v)?,
+        None => default,
+    };
+    if n < 0 {
+        return Err(ErrKind::Value.into());
+    }
+    Ok(n.min(MAX_TEXT as i64 * 2) as usize)
+}
+
+/// The position of `needle` in `hay` from `start`, both as UTF-16 units.
+fn find_units(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return (start <= hay.len()).then_some(start);
+    }
+    if needle.len() > hay.len() {
+        return None;
+    }
+    (start..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
+}
+
+fn lower(s: &str) -> String {
+    s.to_lowercase()
+}
+
+fn group_thousands(int: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn fixed(n: f64, decimals: i32, commas: bool) -> String {
+    let r = round_half(n, decimals);
+    let s = format!("{:.*}", decimals.max(0) as usize, r.abs());
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i.to_owned(), Some(f.to_owned())),
+        None => (s, None),
+    };
+    let int = if commas { group_thousands(&int) } else { int };
+    let mut out = String::new();
+    if r < 0.0 {
+        out.push('-');
+    }
+    out.push_str(&int);
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(&f);
+    }
+    out
+}
+
+/// The characters Windows shows for the codes 128 to 159.
+const CP1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+fn join_all(cx: &mut Cx, a: &[Value], delim: &str, ignore_empty: bool) -> R<Value> {
+    let mut out = String::new();
+    let mut first = true;
+    for arg in a {
+        // In reading order, row by row.
+        let grid = cx.array(arg)?;
+        cx.eng.tick(grid.data.len() as u64 + 1)?;
+        for v in &grid.data {
+            let s = to_text(v)?;
+            if ignore_empty && s.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push_str(delim);
+            }
+            first = false;
+            out.push_str(&s);
+            if out.len() > MAX_TEXT * 4 {
+                return Err(ErrKind::Value.into());
+            }
+        }
+    }
+    txt(out)
+}
+
+fn before_after(cx: &mut Cx, a: &[Value], before: bool) -> R<Value> {
+    let text = cx.text(&a[0])?;
+    let delim = cx.text(&a[1])?;
+    let instance = match a.get(2) {
+        Some(Value::Empty) | None => 1,
+        Some(v) => cx.int(v)?,
+    };
+    let insensitive = match a.get(3) {
+        Some(v) => cx.num(v)? != 0.0,
+        None => false,
+    };
+    let match_end = match a.get(4) {
+        Some(v) => cx.num(v)? != 0.0,
+        None => false,
+    };
+    let not_found = || match a.get(5) {
+        Some(v) => Ok(v.clone()),
+        None => Err(ErrKind::NA.into()),
+    };
+    if instance == 0 {
+        return Err(ErrKind::Value.into());
+    }
+    let (hay, needle) = if insensitive {
+        (lower(&text), lower(&delim))
+    } else {
+        (text.clone(), delim.clone())
+    };
+    if needle.is_empty() {
+        return txt(if before == (instance > 0) {
+            String::new()
+        } else {
+            text
+        });
+    }
+    // Lower-casing can change byte lengths; fall back to the plain text then.
+    let hay = if hay.len() == text.len() {
+        hay
+    } else {
+        text.clone()
+    };
+    let mut hits: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
+    hits.truncate(MAX_TEXT);
+    let n = instance.unsigned_abs() as usize;
+    let pos = if n <= hits.len() {
+        Some(if instance > 0 {
+            hits[n - 1]
+        } else {
+            hits[hits.len() - n]
+        })
+    } else if match_end && n == hits.len() + 1 {
+        None
+    } else {
+        return not_found();
+    };
+    let out = match pos {
+        Some(p) => {
+            if before {
+                &text[..p]
+            } else {
+                &text[p + needle.len()..]
+            }
+        }
+        // The end of the text counts as one more delimiter.
+        None => {
+            if before == (instance > 0) {
+                &text[..]
+            } else {
+                ""
+            }
+        }
+    };
+    txt(out.to_owned())
+}
+
+pub const FUNCS: &[FuncDef] = &[
+    func("LEN", 1, 1, ALL, |cx, a| {
+        Ok(Value::Num(cx.text(&a[0])?.encode_utf16().count() as f64))
+    }),
+    func("LOWER", 1, 1, ALL, |cx, a| {
+        txt(cx.text(&a[0])?.to_lowercase())
+    }),
+    func("UPPER", 1, 1, ALL, |cx, a| {
+        txt(cx.text(&a[0])?.to_uppercase())
+    }),
+    func("PROPER", 1, 1, ALL, |cx, a| {
+        let s = cx.text(&a[0])?;
+        let mut out = String::with_capacity(s.len());
+        let mut start = true;
+        for c in s.chars() {
+            if c.is_alphabetic() {
+                if start {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.extend(c.to_lowercase());
+                }
+                start = false;
+            } else {
+                out.push(c);
+                start = true;
+            }
+        }
+        txt(out)
+    }),
+    func("TRIM", 1, 1, ALL, |cx, a| {
+        let s = cx.text(&a[0])?;
+        txt(s
+            .split(' ')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }),
+    func("CLEAN", 1, 1, ALL, |cx, a| {
+        txt(cx.text(&a[0])?.chars().filter(|c| *c >= ' ').collect())
+    }),
+    func("LEFT", 1, 2, ALL, |cx, a| {
+        let u = units(&cx.text(&a[0])?);
+        let n = count_arg(cx, a.get(1), 1)?.min(u.len());
+        txt(from_units(&u[..n]))
+    }),
+    func("RIGHT", 1, 2, ALL, |cx, a| {
+        let u = units(&cx.text(&a[0])?);
+        let n = count_arg(cx, a.get(1), 1)?.min(u.len());
+        txt(from_units(&u[u.len() - n..]))
+    }),
+    func("MID", 3, 3, ALL, |cx, a| {
+        let u = units(&cx.text(&a[0])?);
+        let start = cx.int(&a[1])?;
+        let n = count_arg(cx, a.get(2), 0)?;
+        if start < 1 {
+            return Err(ErrKind::Value.into());
+        }
+        let s = ((start - 1) as usize).min(u.len());
+        let e = s.saturating_add(n).min(u.len());
+        txt(from_units(&u[s..e]))
+    }),
+    func("CONCATENATE", 1, MANY, ALL, |cx, a| {
+        let mut out = String::new();
+        for v in a {
+            out.push_str(&cx.text(v)?);
+            if out.len() > MAX_TEXT * 4 {
+                return Err(ErrKind::Value.into());
+            }
+        }
+        txt(out)
+    }),
+    func("CONCAT", 1, MANY, NONE, |cx, a| join_all(cx, a, "", false)),
+    func("TEXTJOIN", 3, MANY, 0b11, |cx, a| {
+        let delim = cx.text(&a[0])?;
+        let ignore = cx.boolean(&a[1])?;
+        join_all(cx, &a[2..], &delim, ignore)
+    }),
+    func("REPT", 2, 2, ALL, |cx, a| {
+        let s = cx.text(&a[0])?;
+        let n = count_arg(cx, a.get(1), 0)?;
+        if s.encode_utf16().count().saturating_mul(n) > MAX_TEXT {
+            return Err(ErrKind::Value.into());
+        }
+        txt(s.repeat(n))
+    }),
+    func("EXACT", 2, 2, ALL, |cx, a| {
+        Ok(Value::Bool(cx.text(&a[0])? == cx.text(&a[1])?))
+    }),
+    func("FIND", 2, 3, ALL, |cx, a| {
+        let needle = units(&cx.text(&a[0])?);
+        let hay = units(&cx.text(&a[1])?);
+        let start = match a.get(2) {
+            Some(v) => cx.int(v)?,
+            None => 1,
+        };
+        if start < 1 || start as usize > hay.len() + 1 {
+            return Err(ErrKind::Value.into());
+        }
+        cx.eng.tick(hay.len() as u64 / 8 + 1)?;
+        match find_units(&hay, &needle, start as usize - 1) {
+            Some(i) => Ok(Value::Num(i as f64 + 1.0)),
+            None => Err(ErrKind::Value.into()),
+        }
+    }),
+    func("SEARCH", 2, 3, ALL, |cx, a| {
+        let needle = lower(&cx.text(&a[0])?);
+        let hay = lower(&cx.text(&a[1])?);
+        let start = match a.get(2) {
+            Some(v) => cx.int(v)?,
+            None => 1,
+        };
+        let hay_u = units(&hay);
+        if start < 1 || start as usize > hay_u.len() + 1 {
+            return Err(ErrKind::Value.into());
+        }
+        let start = start as usize - 1;
+        if !needle.contains(['*', '?', '~']) {
+            cx.eng.tick(hay_u.len() as u64 / 8 + 1)?;
+            return match find_units(&hay_u, &units(&needle), start) {
+                Some(i) => Ok(Value::Num(i as f64 + 1.0)),
+                None => Err(ErrKind::Value.into()),
+            };
+        }
+        // With wildcards: the first place from which the pattern fits.
+        let mut pattern: Vec<char> = needle.chars().take(255).collect();
+        pattern.push('*');
+        let hay_c: Vec<char> = hay.chars().collect();
+        let mut unit_pos = 0;
+        for (i, c) in hay_c.iter().enumerate() {
+            if unit_pos >= start {
+                cx.eng.tick((hay_c.len() - i) as u64 + 1)?;
+                if wildcard_match(&pattern, &hay_c[i..]) {
+                    return Ok(Value::Num(unit_pos as f64 + 1.0));
+                }
+            }
+            unit_pos += c.len_utf16();
+        }
+        Err(ErrKind::Value.into())
+    }),
+    func("SUBSTITUTE", 3, 4, ALL, |cx, a| {
+        let text = cx.text(&a[0])?;
+        let old = cx.text(&a[1])?;
+        let new = cx.text(&a[2])?;
+        if old.is_empty() {
+            return txt(text);
+        }
+        match a.get(3) {
+            None => {
+                let count = text.matches(&old).count();
+                if text.len() + count.saturating_mul(new.len()) > MAX_TEXT * 4 {
+                    return Err(ErrKind::Value.into());
+                }
+                txt(text.replace(&old, &new))
+            }
+            Some(v) => {
+                let n = cx.int(v)?;
+                if n < 1 {
+                    return Err(ErrKind::Value.into());
+                }
+                match text.match_indices(&old).nth(n as usize - 1) {
+                    Some((i, _)) => txt(format!("{}{}{}", &text[..i], new, &text[i + old.len()..])),
+                    None => txt(text),
+                }
+            }
+        }
+    }),
+    func("REPLACE", 4, 4, ALL, |cx, a| {
+        let u = units(&cx.text(&a[0])?);
+        let start = cx.int(&a[1])?;
+        let n = count_arg(cx, a.get(2), 0)?;
+        let new = cx.text(&a[3])?;
+        if start < 1 {
+            return Err(ErrKind::Value.into());
+        }
+        let s = ((start - 1) as usize).min(u.len());
+        let e = s.saturating_add(n).min(u.len());
+        txt(format!(
+            "{}{}{}",
+            from_units(&u[..s]),
+            new,
+            from_units(&u[e..])
+        ))
+    }),
+    func("TEXT", 2, 2, ALL, |cx, a| {
+        let code = cx.text(&a[1])?;
+        let v = cx.scalar(&a[0])?;
+        match crate::numfmt::format_value(&code, &v, &crate::numfmt::Locale::EN) {
+            Some(s) => txt(s),
+            None => Err(ErrKind::Value.into()),
+        }
+    }),
+    func("VALUE", 1, 1, ALL, |cx, a| match cx.scalar(&a[0])? {
+        Value::Num(n) => Ok(Value::Num(n)),
+        Value::Text(s) => parse_number(&s)
+            .map(Value::Num)
+            .ok_or_else(|| ErrKind::Value.into()),
+        Value::Empty => Ok(Value::Num(0.0)),
+        _ => Err(ErrKind::Value.into()),
+    }),
+    func("NUMBERVALUE", 1, 3, ALL, |cx, a| {
+        let text = cx.text(&a[0])?;
+        let dec = match a.get(1) {
+            Some(v) => cx.text(v)?.chars().next().unwrap_or('.'),
+            None => '.',
+        };
+        let group = match a.get(2) {
+            Some(v) => cx.text(v)?.chars().next().unwrap_or(','),
+            None => ',',
+        };
+        if dec == group {
+            return Err(ErrKind::Value.into());
+        }
+        let mut s = String::new();
+        let mut percents = 0;
+        let mut seen_dec = false;
+        for c in text.chars().filter(|c| !c.is_whitespace()) {
+            if c == dec {
+                if seen_dec {
+                    return Err(ErrKind::Value.into());
+                }
+                seen_dec = true;
+                s.push('.');
+            } else if c == group {
+                if seen_dec {
+                    return Err(ErrKind::Value.into());
+                }
+            } else if c == '%' {
+                percents += 1;
+            } else {
+                s.push(c);
+            }
+        }
+        if s.is_empty() {
+            return Ok(Value::Num(0.0));
+        }
+        let n = parse_number(&s).ok_or(ErrKind::Value)?;
+        Ok(Value::Num(n / 100f64.powi(percents.min(100))))
+    }),
+    func("CHAR", 1, 1, ALL, |cx, a| {
+        let n = cx.int(&a[0])?;
+        let c = match n {
+            1..=127 => char::from(n as u8),
+            128..=159 => CP1252[(n - 128) as usize],
+            160..=255 => char::from(n as u8),
+            _ => return Err(ErrKind::Value.into()),
+        };
+        txt(c.to_string())
+    }),
+    func("CODE", 1, 1, ALL, |cx, a| {
+        let s = cx.text(&a[0])?;
+        let c = s.chars().next().ok_or(ErrKind::Value)?;
+        let n = match CP1252.iter().position(|x| *x == c) {
+            Some(i) => i as u32 + 128,
+            None if (c as u32) < 256 => c as u32,
+            // What Windows cannot show in its own code page reads as "?".
+            None => 63,
+        };
+        Ok(Value::Num(f64::from(n)))
+    }),
+    func("UNICHAR", 1, 1, ALL, |cx, a| {
+        let n = cx.int(&a[0])?;
+        match u32::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+            .and_then(char::from_u32)
+        {
+            Some(c) => txt(c.to_string()),
+            None => Err(ErrKind::Value.into()),
+        }
+    }),
+    func("UNICODE", 1, 1, ALL, |cx, a| {
+        let s = cx.text(&a[0])?;
+        let c = s.chars().next().ok_or(ErrKind::Value)?;
+        Ok(Value::Num(f64::from(c as u32)))
+    }),
+    func("FIXED", 1, 3, ALL, |cx, a| {
+        let n = cx.num(&a[0])?;
+        let d = match a.get(1) {
+            Some(v) => cx.int(v)?,
+            None => 2,
+        };
+        let no_commas = match a.get(2) {
+            Some(v) => cx.boolean(v)?,
+            None => false,
+        };
+        if d > 127 {
+            return Err(ErrKind::Value.into());
+        }
+        txt(fixed(n, d.max(-127) as i32, !no_commas))
+    }),
+    func("DOLLAR", 1, 2, ALL, |cx, a| {
+        let n = cx.num(&a[0])?;
+        let d = match a.get(1) {
+            Some(v) => cx.int(v)?,
+            None => 2,
+        };
+        if d > 127 {
+            return Err(ErrKind::Value.into());
+        }
+        let body = fixed(n.abs(), d.max(-127) as i32, true);
+        txt(if round_half(n, d.max(-127) as i32) < 0.0 {
+            format!("(${body})")
+        } else {
+            format!("${body}")
+        })
+    }),
+    func_e("T", 1, 1, ALL, |cx, a| match cx.scalar(&a[0])? {
+        Value::Text(s) => Ok(Value::Text(s)),
+        Value::Err(e) => Ok(Value::Err(e)),
+        _ => Ok(Value::text("")),
+    }),
+    func("VALUETOTEXT", 1, 2, ALL, |cx, a| {
+        let strict = match a.get(1) {
+            Some(v) => cx.num(v)? != 0.0,
+            None => false,
+        };
+        match cx.scalar(&a[0])? {
+            Value::Text(s) if strict => txt(format!("\"{}\"", s.replace('"', "\"\""))),
+            Value::Num(n) => txt(general(n)),
+            other => txt(to_text(&other)?),
+        }
+    }),
+    func("TEXTBEFORE", 2, 6, 0b01_1111, |cx, a| {
+        before_after(cx, a, true)
+    }),
+    func("TEXTAFTER", 2, 6, 0b01_1111, |cx, a| {
+        before_after(cx, a, false)
+    }),
+    func_a("TEXTSPLIT", 2, 6, NONE, |cx, a| {
+        let text = cx.text(&a[0])?;
+        let delims = |v: Option<&Value>| -> R<Vec<String>> {
+            let mut out = Vec::new();
+            if let Some(v) = v {
+                cx.each(v, &mut |x, _| {
+                    let s = to_text(x)?;
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(out)
+        };
+        let col_delims = delims(a.get(1))?;
+        let row_delims = delims(a.get(2))?;
+        let ignore_empty = match a.get(3) {
+            Some(v) => cx.boolean(v)?,
+            None => false,
+        };
+        let insensitive = match a.get(4) {
+            Some(v) => cx.num(v)? != 0.0,
+            None => false,
+        };
+        let pad = match a.get(5) {
+            Some(v) => cx.scalar(v)?,
+            None => Value::Err(ErrKind::NA),
+        };
+        let split = |s: &str, ds: &[String]| -> Vec<String> {
+            if ds.is_empty() {
+                return vec![s.to_owned()];
+            }
+            let mut parts = Vec::new();
+            let mut rest = s;
+            loop {
+                // The delimiter that comes first; of several at one place, the longest.
+                let mut best: Option<(usize, usize)> = None;
+                for d in ds {
+                    let found = if insensitive {
+                        let (lr, ld) = (rest.to_lowercase(), d.to_lowercase());
+                        if lr.len() == rest.len() {
+                            lr.find(&ld)
+                        } else {
+                            rest.find(d.as_str())
+                        }
+                    } else {
+                        rest.find(d.as_str())
+                    };
+                    if let Some(i) = found {
+                        if best.is_none_or(|(bi, bl)| i < bi || (i == bi && d.len() > bl)) {
+                            best = Some((i, d.len()));
+                        }
+                    }
+                }
+                match best {
+                    Some((i, l)) => {
+                        parts.push(rest[..i].to_owned());
+                        rest = &rest[i + l..];
+                    }
+                    None => {
+                        parts.push(rest.to_owned());
+                        break;
+                    }
+                }
+                if parts.len() > MAX_TEXT {
+                    break;
+                }
+            }
+            if ignore_empty {
+                parts.retain(|p| !p.is_empty());
+            }
+            parts
+        };
+        cx.eng
+            .tick(text.len() as u64 * (col_delims.len() + row_delims.len() + 1) as u64)?;
+        let rows: Vec<Vec<String>> = split(&text, &row_delims)
+            .iter()
+            .map(|r| split(r, &col_delims))
+            .collect();
+        let width = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let height = rows.len().max(1);
+        let mut data = Vec::with_capacity(width * height);
+        for r in 0..height {
+            for c in 0..width {
+                data.push(match rows.get(r).and_then(|row| row.get(c)) {
+                    Some(s) => Value::text(s),
+                    None if rows.get(r).is_none_or(Vec::is_empty) && c == 0 => Value::text(""),
+                    None => pad.clone(),
+                });
+            }
+        }
+        Ok(Array {
+            rows: height,
+            cols: width,
+            data,
+        }
+        .into_value())
+    }),
+];

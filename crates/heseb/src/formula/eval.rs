@@ -1,0 +1,1112 @@
+//! Calculates one formula.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, TableRef, UnOp};
+use super::engine::{Engine, MAX_ARRAY_CELLS, R, Stop};
+use super::functions::{self, Kind};
+use super::value::{AreaRef, Array, Lambda, Value, compare, general, parse_number};
+use crate::addr::{CellRef, Range};
+
+/// How deep names and `LAMBDA` calls may nest.
+const MAX_CALL_DEPTH: u32 = 48;
+
+/// The state of the calculation of one formula.
+pub struct Cx<'e> {
+    /// The workbook.
+    pub eng: &'e Engine,
+    /// The sheet of the formula.
+    pub sheet: u32,
+    /// The cell of the formula.
+    pub cell: CellRef,
+    /// The table the formula stands in.
+    pub table: Option<u32>,
+    scope: Vec<(String, Value)>,
+    depth: u32,
+}
+
+impl<'e> Cx<'e> {
+    /// A fresh state for the formula in `cell`.
+    pub fn new(eng: &'e Engine, sheet: u32, cell: CellRef, table: Option<u32>) -> Self {
+        Self {
+            eng,
+            sheet,
+            cell,
+            table,
+            scope: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    /// Calculates a formula to what its cell shows: a value or an array.
+    pub fn eval_top(&mut self, e: &Expr) -> R<Value> {
+        let v = self.eval(e)?;
+        match v {
+            Value::Ref(a) if a.range.area() == 1 => self.eng.cell(a.sheet, a.range.r1, a.range.c1),
+            Value::Ref(a) => Ok(Value::Array(Arc::new(self.eng.to_array(a)?))),
+            Value::Refs(_) => Ok(Value::Err(ErrKind::Value)),
+            other => Ok(other),
+        }
+    }
+
+    /// Calculates an expression. References stay references.
+    pub fn eval(&mut self, e: &Expr) -> R<Value> {
+        self.eng.tick(1)?;
+        match e {
+            Expr::Num(n) => Ok(Value::Num(*n)),
+            Expr::Str(s) => Ok(Value::text(s)),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Error(k) => Ok(Value::Err(*k)),
+            Expr::Missing => Ok(Value::Empty),
+            Expr::Paren(inner) => self.eval(inner),
+            Expr::Ref(r) => Ok(self.resolve_ref(r)),
+            Expr::Table(t) => Ok(match self.table_area(t) {
+                Ok(a) => Value::Ref(a),
+                Err(e) => Value::Err(e),
+            }),
+            Expr::Name(n) => self.eval_name(n),
+            Expr::Array(rows) => {
+                let cols = rows.first().map_or(0, Vec::len);
+                let mut data = Vec::with_capacity(rows.len() * cols);
+                for row in rows {
+                    for v in row {
+                        data.push(match v {
+                            Expr::Num(n) => Value::Num(*n),
+                            Expr::Str(s) => Value::text(s),
+                            Expr::Bool(b) => Value::Bool(*b),
+                            Expr::Error(k) => Value::Err(*k),
+                            _ => Value::Err(ErrKind::Value),
+                        });
+                    }
+                }
+                Ok(Value::Array(Arc::new(Array {
+                    rows: rows.len().max(1),
+                    cols: cols.max(1),
+                    data,
+                })))
+            }
+            Expr::Unary(op, a) => {
+                let v = self.eval(a)?;
+                self.unary(*op, v)
+            }
+            Expr::Binary(..) => {
+                // Chains lean to the left; walk that side in a loop.
+                let mut spine = Vec::new();
+                let mut cur = e;
+                while let Expr::Binary(op, a, b) = cur {
+                    spine.push((*op, &**b));
+                    cur = a;
+                }
+                let mut acc = self.eval(cur)?;
+                for (op, b) in spine.into_iter().rev() {
+                    let rhs = self.eval(b)?;
+                    acc = self.binary(op, acc, rhs)?;
+                }
+                Ok(acc)
+            }
+            Expr::Call(name, args) => self.call(name, args),
+        }
+    }
+
+    fn eval_name(&mut self, n: &str) -> R<Value> {
+        if let Some((_, v)) = self
+            .scope
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(n))
+        {
+            return Ok(v.clone());
+        }
+        let Some(def) = self.eng.name(n, self.sheet) else {
+            return Ok(Value::Err(ErrKind::Name));
+        };
+        if self.depth >= MAX_CALL_DEPTH {
+            return Ok(Value::Err(ErrKind::Name));
+        }
+        let expr = Arc::clone(&def.expr);
+        // A name of another sheet reads its own sheet where it names none.
+        let home = def.scope.unwrap_or(self.sheet);
+        let saved_scope = std::mem::take(&mut self.scope);
+        let saved_sheet = std::mem::replace(&mut self.sheet, home);
+        self.depth += 1;
+        let out = self.eval(&expr);
+        self.depth -= 1;
+        self.sheet = saved_sheet;
+        self.scope = saved_scope;
+        out
+    }
+
+    /// The cells a reference names.
+    pub fn resolve_ref(&self, r: &Ref) -> Value {
+        match &r.sheet {
+            None => Value::Ref(AreaRef {
+                sheet: self.sheet,
+                range: r.area.range,
+            }),
+            Some(SheetRef::One(name)) => match self.eng.sheet_by_name(name) {
+                Some(sheet) => Value::Ref(AreaRef {
+                    sheet,
+                    range: r.area.range,
+                }),
+                None => Value::Err(ErrKind::Ref),
+            },
+            Some(SheetRef::Span(a, b)) => {
+                match (self.eng.sheet_by_name(a), self.eng.sheet_by_name(b)) {
+                    (Some(a), Some(b)) => {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        Value::Refs(Arc::new(
+                            (lo..=hi)
+                                .map(|sheet| AreaRef {
+                                    sheet,
+                                    range: r.area.range,
+                                })
+                                .collect(),
+                        ))
+                    }
+                    _ => Value::Err(ErrKind::Ref),
+                }
+            }
+        }
+    }
+
+    /// The cells a table reference names.
+    pub fn table_area(&self, t: &TableRef) -> Result<AreaRef, ErrKind> {
+        let idx = if t.table.is_empty() {
+            self.table.ok_or(ErrKind::Name)?
+        } else {
+            self.eng.table_by_name(&t.table).ok_or(ErrKind::Name)?
+        };
+        let info = &self.eng.tables[idx as usize];
+        let full = info.range;
+        let (mut r1, mut r2) = match info.data() {
+            Some(d) => (d.r1, d.r2),
+            None => (u32::MAX, 0),
+        };
+        if !t.items.is_empty() {
+            (r1, r2) = (u32::MAX, 0);
+            for item in &t.items {
+                let (a, b) = match item {
+                    TableItem::All => (full.r1, full.r2),
+                    TableItem::Data => match info.data() {
+                        Some(d) => (d.r1, d.r2),
+                        None => return Err(ErrKind::Ref),
+                    },
+                    TableItem::Headers => {
+                        if !info.header {
+                            return Err(ErrKind::Ref);
+                        }
+                        (full.r1, full.r1)
+                    }
+                    TableItem::Totals => {
+                        if !info.totals {
+                            return Err(ErrKind::Ref);
+                        }
+                        (full.r2, full.r2)
+                    }
+                    TableItem::ThisRow => {
+                        let inside = info.sheet == self.sheet
+                            && info
+                                .data()
+                                .is_some_and(|d| d.r1 <= self.cell.row && self.cell.row <= d.r2);
+                        if !inside {
+                            return Err(ErrKind::Value);
+                        }
+                        (self.cell.row, self.cell.row)
+                    }
+                };
+                r1 = r1.min(a);
+                r2 = r2.max(b);
+            }
+        }
+        if r1 > r2 {
+            return Err(ErrKind::Ref);
+        }
+        let (c1, c2) = match &t.columns {
+            None => (full.c1, full.c2),
+            Some((a, b)) => {
+                let a = info.column(a).ok_or(ErrKind::Ref)?;
+                let b = info.column(b).ok_or(ErrKind::Ref)?;
+                (full.c1 + a.min(b), full.c1 + a.max(b))
+            }
+        };
+        Ok(AreaRef {
+            sheet: info.sheet,
+            range: Range { r1, c1, r2, c2 },
+        })
+    }
+
+    /// Turns a reference into what it holds: a value for one cell, an array
+    /// for more. Other values pass through.
+    pub fn deref(&self, v: Value) -> R<Value> {
+        match v {
+            Value::Ref(a) if a.range.area() == 1 => self.eng.cell(a.sheet, a.range.r1, a.range.c1),
+            Value::Ref(a) => Ok(Value::Array(Arc::new(self.eng.to_array(a)?))),
+            Value::Refs(_) => Ok(Value::Err(ErrKind::Value)),
+            other => Ok(other),
+        }
+    }
+
+    /// One value from anything: of an array or a range, the first.
+    pub fn scalar(&self, v: &Value) -> R<Value> {
+        match v {
+            Value::Ref(a) => self.eng.cell(a.sheet, a.range.r1, a.range.c1),
+            Value::Refs(areas) => match areas.first() {
+                Some(a) => self.eng.cell(a.sheet, a.range.r1, a.range.c1),
+                None => Ok(Value::Err(ErrKind::Value)),
+            },
+            Value::Array(a) => Ok(a.data.first().cloned().unwrap_or(Value::Empty)),
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// A number from an argument.
+    pub fn num(&self, v: &Value) -> R<f64> {
+        Ok(to_num(&self.scalar(v)?)?)
+    }
+
+    /// A whole number from an argument, cut towards zero.
+    pub fn int(&self, v: &Value) -> R<i64> {
+        let n = self.num(v)?.trunc();
+        if n.abs() > 9.0e15 {
+            return Err(ErrKind::Num.into());
+        }
+        Ok(n as i64)
+    }
+
+    /// A text from an argument.
+    pub fn text(&self, v: &Value) -> R<String> {
+        Ok(to_text(&self.scalar(v)?)?)
+    }
+
+    /// A truth value from an argument.
+    pub fn boolean(&self, v: &Value) -> R<bool> {
+        Ok(to_bool(&self.scalar(v)?)?)
+    }
+
+    /// An argument as a grid of values.
+    pub fn array(&self, v: &Value) -> R<Arc<Array>> {
+        match v {
+            Value::Array(a) => Ok(Arc::clone(a)),
+            Value::Ref(a) => Ok(Arc::new(self.eng.to_array(*a)?)),
+            Value::Refs(_) => Err(ErrKind::Value.into()),
+            other => Ok(Arc::new(Array {
+                rows: 1,
+                cols: 1,
+                data: vec![other.clone()],
+            })),
+        }
+    }
+
+    /// Calls `f` with every value of an argument. The flag says whether the
+    /// value comes from a range or an array rather than standing there itself.
+    pub fn each(&self, v: &Value, f: &mut dyn FnMut(&Value, bool) -> R<()>) -> R<()> {
+        match v {
+            Value::Ref(a) => self.eng.visit(*a, &mut |_, _, v| f(v, true)),
+            Value::Refs(areas) => {
+                for a in areas.iter() {
+                    self.eng.visit(*a, &mut |_, _, v| f(v, true))?;
+                }
+                Ok(())
+            }
+            Value::Array(a) => {
+                self.eng.tick(a.data.len() as u64 / 4 + 1)?;
+                for v in &a.data {
+                    f(v, true)?;
+                }
+                Ok(())
+            }
+            other => f(other, false),
+        }
+    }
+
+    /// The numbers of the arguments the way `SUM` counts them: in ranges only
+    /// numbers count, while a text or a boolean written as an argument is
+    /// turned into a number.
+    pub fn numbers(&self, args: &[Value]) -> R<Vec<f64>> {
+        let mut out = Vec::new();
+        for a in args {
+            self.each(a, &mut |v, from_range| {
+                match v {
+                    Value::Num(n) => out.push(*n),
+                    Value::Err(e) => return Err((*e).into()),
+                    Value::Empty => {}
+                    Value::Bool(_) | Value::Text(_) if from_range => {}
+                    other => out.push(to_num(other)?),
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// The numbers of the arguments the way `AVERAGEA` counts them: texts in
+    /// ranges count as 0 and booleans as 1 and 0.
+    pub fn numbers_a(&self, args: &[Value]) -> R<Vec<f64>> {
+        let mut out = Vec::new();
+        for a in args {
+            self.each(a, &mut |v, from_range| {
+                match v {
+                    Value::Num(n) => out.push(*n),
+                    Value::Err(e) => return Err((*e).into()),
+                    Value::Empty => {}
+                    Value::Bool(b) => out.push(f64::from(u8::from(*b))),
+                    Value::Text(_) if from_range => out.push(0.0),
+                    other => out.push(to_num(other)?),
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+
+    fn unary(&mut self, op: UnOp, v: Value) -> R<Value> {
+        match op {
+            UnOp::Implicit => Ok(match v {
+                Value::Ref(a) if a.range.area() > 1 => {
+                    // The one cell in the row or the column of the formula.
+                    let r = a.range;
+                    if a.sheet == self.sheet
+                        && r.cols() == 1
+                        && r.r1 <= self.cell.row
+                        && self.cell.row <= r.r2
+                    {
+                        self.eng.cell(a.sheet, self.cell.row, r.c1)?
+                    } else if a.sheet == self.sheet
+                        && r.rows() == 1
+                        && r.c1 <= self.cell.col
+                        && self.cell.col <= r.c2
+                    {
+                        self.eng.cell(a.sheet, r.r1, self.cell.col)?
+                    } else {
+                        Value::Err(ErrKind::Value)
+                    }
+                }
+                Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
+                other => self.deref(other)?,
+            }),
+            UnOp::Spill => Ok(match v {
+                Value::Ref(a) if a.range.area() == 1 => {
+                    let sheet = &self.eng.sheets[a.sheet as usize];
+                    match sheet.slot(a.range.r1, a.range.c1).and_then(|s| s.formula) {
+                        Some(f) => {
+                            // The anchor must be calculated to know its size.
+                            self.eng.cell(a.sheet, a.range.r1, a.range.c1)?;
+                            match self.eng.formulas[f as usize].spill {
+                                Some(range) => Value::Ref(AreaRef {
+                                    sheet: a.sheet,
+                                    range,
+                                }),
+                                None => Value::Ref(a),
+                            }
+                        }
+                        None => Value::Err(ErrKind::Ref),
+                    }
+                }
+                Value::Err(e) => Value::Err(e),
+                _ => Value::Err(ErrKind::Ref),
+            }),
+            UnOp::Neg | UnOp::Pos | UnOp::Percent => {
+                let v = self.deref(v)?;
+                let f = |x: &Value| -> Value {
+                    if op == UnOp::Pos {
+                        return x.clone();
+                    }
+                    match to_num(x) {
+                        Ok(n) if op == UnOp::Neg => Value::Num(-n),
+                        Ok(n) => Value::Num(n / 100.0),
+                        Err(e) => Value::Err(e),
+                    }
+                };
+                Ok(match v {
+                    Value::Array(a) => {
+                        self.eng.tick(a.data.len() as u64 / 4 + 1)?;
+                        Value::Array(Arc::new(Array {
+                            rows: a.rows,
+                            cols: a.cols,
+                            data: a.data.iter().map(f).collect(),
+                        }))
+                    }
+                    other => f(&other),
+                })
+            }
+        }
+    }
+
+    fn binary(&mut self, op: BinOp, a: Value, b: Value) -> R<Value> {
+        match op {
+            BinOp::Range => Ok(match (a, b) {
+                (Value::Ref(x), Value::Ref(y)) if x.sheet == y.sheet => Value::Ref(AreaRef {
+                    sheet: x.sheet,
+                    range: Range {
+                        r1: x.range.r1.min(y.range.r1),
+                        c1: x.range.c1.min(y.range.c1),
+                        r2: x.range.r2.max(y.range.r2),
+                        c2: x.range.c2.max(y.range.c2),
+                    },
+                }),
+                (Value::Err(e), _) | (_, Value::Err(e)) => Value::Err(e),
+                _ => Value::Err(ErrKind::Ref),
+            }),
+            BinOp::Union => {
+                let mut areas = Vec::new();
+                for v in [a, b] {
+                    match v {
+                        Value::Ref(x) => areas.push(x),
+                        Value::Refs(xs) => areas.extend(xs.iter().copied()),
+                        Value::Err(e) => return Ok(Value::Err(e)),
+                        _ => return Ok(Value::Err(ErrKind::Value)),
+                    }
+                }
+                Ok(Value::Refs(Arc::new(areas)))
+            }
+            BinOp::Intersect => Ok(match (a, b) {
+                (Value::Ref(x), Value::Ref(y)) if x.sheet == y.sheet => {
+                    match x.range.intersect(&y.range) {
+                        Some(range) => Value::Ref(AreaRef {
+                            sheet: x.sheet,
+                            range,
+                        }),
+                        None => Value::Err(ErrKind::Null),
+                    }
+                }
+                (Value::Err(e), _) | (_, Value::Err(e)) => Value::Err(e),
+                _ => Value::Err(ErrKind::Null),
+            }),
+            _ => {
+                let a = self.deref(a)?;
+                let b = self.deref(b)?;
+                match (&a, &b) {
+                    (Value::Array(_), _) | (_, Value::Array(_)) => {
+                        let (rows, cols) = shape(&[&a, &b]);
+                        self.eng.tick((rows * cols) as u64 / 2 + 1)?;
+                        let mut data = Vec::with_capacity(rows * cols);
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                data.push(scalar_binary(op, &at(&a, r, c), &at(&b, r, c)));
+                            }
+                        }
+                        Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+                    }
+                    _ => Ok(scalar_binary(op, &a, &b)),
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, name: &str, args: &[Expr]) -> R<Value> {
+        // A name bound to a LAMBDA, called like a function.
+        if let Some((_, v)) = self
+            .scope
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            let v = v.clone();
+            return self.call_value(&v, args);
+        }
+        let Some(def) = functions::lookup(name) else {
+            if self.eng.name(name, self.sheet).is_some() {
+                let v = self.eval_name(name)?;
+                return self.call_value(&v, args);
+            }
+            return Ok(Value::Err(ErrKind::Name));
+        };
+        if args.len() < def.min as usize || args.len() > def.max as usize {
+            return Ok(Value::Err(ErrKind::Value));
+        }
+        let out = match def.kind {
+            Kind::Unsupported => {
+                return Err(Stop::Unknown(format!(
+                    "Heseb cannot calculate the function {name}"
+                )));
+            }
+            Kind::Special => self.special(name, args),
+            Kind::Fn {
+                f,
+                lift,
+                pass_errors,
+            } => {
+                let mut vals = Vec::with_capacity(args.len());
+                let mut lifted = false;
+                for (i, a) in args.iter().enumerate() {
+                    let mut v = self.eval(a)?;
+                    if lift >> i.min(31) & 1 == 1 {
+                        v = self.deref(v)?;
+                        lifted |= matches!(v, Value::Array(_));
+                    }
+                    vals.push(v);
+                }
+                if !lifted {
+                    self.apply(f, lift, pass_errors, &vals)
+                } else {
+                    let refs: Vec<&Value> = vals
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| lift >> (*i).min(31) & 1 == 1)
+                        .map(|(_, v)| v)
+                        .collect();
+                    let (rows, cols) = shape(&refs);
+                    self.eng.tick((rows * cols) as u64)?;
+                    let mut data = Vec::with_capacity(rows * cols);
+                    let mut one = vals.clone();
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            for (i, v) in vals.iter().enumerate() {
+                                if lift >> i.min(31) & 1 == 1 {
+                                    one[i] = at(v, r, c);
+                                }
+                            }
+                            let v = self.apply(f, lift, pass_errors, &one)?;
+                            data.push(match v {
+                                Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
+                                Value::Ref(_) | Value::Refs(_) => self.scalar(&v)?,
+                                other => other,
+                            });
+                        }
+                    }
+                    Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+                }
+            }
+        };
+        match out {
+            Err(Stop::Err(e)) => Ok(Value::Err(e)),
+            other => other,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        f: functions::Func,
+        lift: u32,
+        pass_errors: bool,
+        vals: &[Value],
+    ) -> R<Value> {
+        if !pass_errors {
+            for (i, v) in vals.iter().enumerate() {
+                if lift >> i.min(31) & 1 == 1 {
+                    if let Value::Err(e) = v {
+                        return Ok(Value::Err(*e));
+                    }
+                }
+            }
+        }
+        match f(self, vals) {
+            Err(Stop::Err(e)) => Ok(Value::Err(e)),
+            other => other,
+        }
+    }
+
+    fn call_value(&mut self, f: &Value, args: &[Expr]) -> R<Value> {
+        match f {
+            Value::Lambda(l) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval(a)?);
+                }
+                self.apply_lambda(l, vals)
+            }
+            Value::Err(e) => Ok(Value::Err(*e)),
+            _ => Ok(Value::Err(ErrKind::Name)),
+        }
+    }
+
+    /// Calls a function made with `LAMBDA`.
+    pub fn apply_lambda(&mut self, l: &Lambda, args: Vec<Value>) -> R<Value> {
+        if args.len() > l.params.len() {
+            return Ok(Value::Err(ErrKind::Value));
+        }
+        if self.depth >= MAX_CALL_DEPTH {
+            return Ok(Value::Err(ErrKind::Num));
+        }
+        let mut scope = l.scope.clone();
+        let mut args = args.into_iter();
+        for p in &l.params {
+            // A parameter left out is empty; ISOMITTED can ask for it.
+            scope.push((p.clone(), args.next().unwrap_or(Value::Empty)));
+        }
+        let saved = std::mem::replace(&mut self.scope, scope);
+        self.depth += 1;
+        let out = self.eval(&l.body);
+        self.depth -= 1;
+        self.scope = saved;
+        match out {
+            Err(Stop::Err(e)) => Ok(Value::Err(e)),
+            other => other,
+        }
+    }
+
+    /// Functions that do not calculate all their arguments, or that bind names.
+    fn special(&mut self, name: &str, args: &[Expr]) -> R<Value> {
+        match name {
+            "IF" => {
+                let cond = self.eval(&args[0])?;
+                let cond = self.deref(cond)?;
+                if let Value::Array(c) = &cond {
+                    let yes = match args.get(1) {
+                        Some(a) => {
+                            let v = self.eval(a)?;
+                            self.deref(v)?
+                        }
+                        None => Value::Bool(true),
+                    };
+                    let no = match args.get(2) {
+                        Some(a) => {
+                            let v = self.eval(a)?;
+                            self.deref(v)?
+                        }
+                        None => Value::Bool(false),
+                    };
+                    let (rows, cols) = shape(&[&cond, &yes, &no]);
+                    self.eng.tick((rows * cols) as u64)?;
+                    let mut data = Vec::with_capacity(rows * cols);
+                    for r in 0..rows {
+                        for col in 0..cols {
+                            data.push(match to_bool(&c.get_broadcast(r, col)) {
+                                Ok(true) => zero_if_empty(at(&yes, r, col)),
+                                Ok(false) => zero_if_empty(at(&no, r, col)),
+                                Err(e) => Value::Err(e),
+                            });
+                        }
+                    }
+                    return Ok(Value::Array(Arc::new(Array { rows, cols, data })));
+                }
+                match to_bool(&cond) {
+                    Err(e) => Ok(Value::Err(e)),
+                    Ok(true) => match args.get(1) {
+                        Some(a) => self.eval(a),
+                        None => Ok(Value::Bool(true)),
+                    },
+                    Ok(false) => match args.get(2) {
+                        Some(a) => self.eval(a),
+                        None => Ok(Value::Bool(false)),
+                    },
+                }
+            }
+            "IFS" => {
+                if args.len() % 2 != 0 {
+                    return Ok(Value::Err(ErrKind::Value));
+                }
+                for pair in args.chunks(2) {
+                    let c = self.eval(&pair[0])?;
+                    match to_bool(&self.scalar(&c)?) {
+                        Err(e) => return Ok(Value::Err(e)),
+                        Ok(true) => return self.eval(&pair[1]),
+                        Ok(false) => {}
+                    }
+                }
+                Ok(Value::Err(ErrKind::NA))
+            }
+            "IFERROR" | "IFNA" => {
+                let v = match self.eval(&args[0]) {
+                    Err(Stop::Err(e)) => Value::Err(e),
+                    other => other?,
+                };
+                let v = self.deref(v)?;
+                let caught = |v: &Value| match v {
+                    Value::Err(e) => name == "IFERROR" || *e == ErrKind::NA,
+                    _ => false,
+                };
+                match &v {
+                    Value::Array(a) => {
+                        if !a.data.iter().any(caught) {
+                            return Ok(v);
+                        }
+                        let alt = self.eval(&args[1])?;
+                        let alt = self.deref(alt)?;
+                        let data = a
+                            .data
+                            .iter()
+                            .enumerate()
+                            .map(|(i, x)| {
+                                if caught(x) {
+                                    at(&alt, i / a.cols, i % a.cols)
+                                } else {
+                                    x.clone()
+                                }
+                            })
+                            .collect();
+                        Ok(Value::Array(Arc::new(Array {
+                            rows: a.rows,
+                            cols: a.cols,
+                            data,
+                        })))
+                    }
+                    x if caught(x) => self.eval(&args[1]),
+                    _ => Ok(v),
+                }
+            }
+            "CHOOSE" => {
+                let i = self.eval(&args[0])?;
+                let i = match to_num(&self.scalar(&i)?) {
+                    Ok(n) => n.trunc(),
+                    Err(e) => return Ok(Value::Err(e)),
+                };
+                if i < 1.0 || i as usize >= args.len() {
+                    return Ok(Value::Err(ErrKind::Value));
+                }
+                self.eval(&args[i as usize])
+            }
+            "SWITCH" => {
+                let v = self.eval(&args[0])?;
+                let v = self.scalar(&v)?;
+                if v.is_err() {
+                    return Ok(v);
+                }
+                let rest = &args[1..];
+                let mut i = 0;
+                while i + 1 < rest.len() {
+                    let k = self.eval(&rest[i])?;
+                    let k = self.scalar(&k)?;
+                    if k.is_err() {
+                        return Ok(k);
+                    }
+                    if compare(&v, &k) == Ordering::Equal && same_kind(&v, &k) {
+                        return self.eval(&rest[i + 1]);
+                    }
+                    i += 2;
+                }
+                if rest.len() % 2 == 1 {
+                    self.eval(&rest[rest.len() - 1])
+                } else {
+                    Ok(Value::Err(ErrKind::NA))
+                }
+            }
+            "LET" => {
+                if args.len() % 2 == 0 {
+                    return Ok(Value::Err(ErrKind::Value));
+                }
+                let before = self.scope.len();
+                let mut i = 0;
+                while i + 1 < args.len() {
+                    let Expr::Name(n) = &args[i] else {
+                        self.scope.truncate(before);
+                        return Ok(Value::Err(ErrKind::Value));
+                    };
+                    let v = match self.eval(&args[i + 1]) {
+                        Ok(v) => v,
+                        Err(Stop::Err(e)) => Value::Err(e),
+                        Err(stop) => {
+                            self.scope.truncate(before);
+                            return Err(stop);
+                        }
+                    };
+                    self.scope.push((n.clone(), v));
+                    i += 2;
+                }
+                let out = self.eval(&args[args.len() - 1]);
+                self.scope.truncate(before);
+                out
+            }
+            "LAMBDA" => {
+                let mut params = Vec::new();
+                for p in &args[..args.len() - 1] {
+                    let Expr::Name(n) = p else {
+                        return Ok(Value::Err(ErrKind::Value));
+                    };
+                    params.push(n.clone());
+                }
+                Ok(Value::Lambda(Arc::new(Lambda {
+                    params,
+                    body: Arc::new(args[args.len() - 1].clone()),
+                    scope: self.scope.clone(),
+                })))
+            }
+            _ => Ok(Value::Err(ErrKind::Name)),
+        }
+    }
+
+    /// The areas a formula names outright, for the order of calculation.
+    pub fn static_areas(&self, e: &Expr, out: &mut Vec<AreaRef>, depth: u32) {
+        let mut stack: Vec<&Expr> = vec![e];
+        while let Some(e) = stack.pop() {
+            match e {
+                Expr::Ref(r) => match self.resolve_ref(r) {
+                    Value::Ref(a) => out.push(a),
+                    Value::Refs(areas) => out.extend(areas.iter().copied()),
+                    _ => {}
+                },
+                Expr::Table(t) => {
+                    if let Ok(a) = self.table_area(t) {
+                        out.push(a);
+                    }
+                }
+                Expr::Name(n) => {
+                    if depth < 8 {
+                        if let Some(def) = self.eng.name(n, self.sheet) {
+                            let home = def.scope.unwrap_or(self.sheet);
+                            let cx = Cx::new(self.eng, home, self.cell, self.table);
+                            cx.static_areas(&def.expr, out, depth + 1);
+                        }
+                    }
+                }
+                Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
+                Expr::Binary(_, a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                Expr::Call(name, args) => match name.as_str() {
+                    // These ask where a reference is, not what it holds.
+                    "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "SHEET" | "SHEETS"
+                    | "ISREF" | "FORMULATEXT" | "ISFORMULA" => {}
+                    "OFFSET" => stack.extend(args.iter().skip(1)),
+                    _ => stack.extend(args.iter()),
+                },
+                Expr::Array(_)
+                | Expr::Num(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Error(_)
+                | Expr::Missing => {}
+            }
+        }
+    }
+}
+
+impl Engine {
+    /// Whether the result of a formula may fill more than one cell. Errs on
+    /// the side of yes.
+    pub fn may_spill(&self, e: &Expr, sheet: u32) -> bool {
+        // (expression, whether a range here would reach the result)
+        let mut stack: Vec<&Expr> = vec![e];
+        let mut budget = 10_000u32;
+        while let Some(e) = stack.pop() {
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                return true;
+            }
+            match e {
+                Expr::Ref(r) => {
+                    if r.area.kind != AreaKind::Cell || matches!(r.sheet, Some(SheetRef::Span(..)))
+                    {
+                        return true;
+                    }
+                }
+                Expr::Array(rows) => {
+                    if rows.len() > 1 || rows.first().is_some_and(|r| r.len() > 1) {
+                        return true;
+                    }
+                }
+                Expr::Table(t) => {
+                    if !t.items.contains(&TableItem::ThisRow)
+                        || t.columns.as_ref().is_none_or(|(a, b)| a != b)
+                    {
+                        return true;
+                    }
+                }
+                Expr::Name(n) => match self.name(n, sheet) {
+                    Some(def) => {
+                        if !matches!(
+                            def.expr.unparen(),
+                            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_)
+                        ) && !matches!(def.expr.unparen(), Expr::Ref(r) if r.area.kind == AreaKind::Cell && !matches!(r.sheet, Some(SheetRef::Span(..))))
+                        {
+                            return true;
+                        }
+                    }
+                    // Bound by LET or LAMBDA: what it holds was looked at
+                    // where it was bound.
+                    None => {}
+                },
+                Expr::Unary(UnOp::Spill, _) => return true,
+                Expr::Unary(UnOp::Implicit, _) => {}
+                Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
+                Expr::Binary(op, a, b) => {
+                    if matches!(op, BinOp::Range | BinOp::Union | BinOp::Intersect) {
+                        return true;
+                    }
+                    stack.push(a);
+                    stack.push(b);
+                }
+                Expr::Call(name, args) => match functions::lookup(name) {
+                    None => return true,
+                    Some(def) => {
+                        if def.array {
+                            return true;
+                        }
+                        match def.kind {
+                            Kind::Unsupported => {}
+                            Kind::Special => stack.extend(args.iter()),
+                            Kind::Fn { lift, .. } => {
+                                for (i, a) in args.iter().enumerate() {
+                                    if lift >> i.min(31) & 1 == 1 {
+                                        stack.push(a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {}
+            }
+        }
+        false
+    }
+}
+
+/// The shape that holds all the values when arrays of different sizes meet.
+pub fn shape(vals: &[&Value]) -> (usize, usize) {
+    let mut rows = 1;
+    let mut cols = 1;
+    for v in vals {
+        if let Value::Array(a) = v {
+            rows = rows.max(a.rows);
+            cols = cols.max(a.cols);
+        }
+    }
+    if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
+        // The caller counts the work against the budget and stops there.
+        return (rows.min(MAX_ARRAY_CELLS), 1);
+    }
+    (rows, cols)
+}
+
+/// The value at a place of an array, or the value itself.
+pub fn at(v: &Value, r: usize, c: usize) -> Value {
+    match v {
+        Value::Array(a) => a.get_broadcast(r, c),
+        other => other.clone(),
+    }
+}
+
+fn zero_if_empty(v: Value) -> Value {
+    match v {
+        Value::Empty => Value::Num(0.0),
+        other => other,
+    }
+}
+
+fn same_kind(a: &Value, b: &Value) -> bool {
+    matches!(
+        (a, b),
+        (Value::Num(_) | Value::Empty, Value::Num(_) | Value::Empty)
+            | (Value::Text(_) | Value::Empty, Value::Text(_) | Value::Empty)
+            | (Value::Bool(_), Value::Bool(_))
+    )
+}
+
+/// A number from a single value.
+pub fn to_num(v: &Value) -> Result<f64, ErrKind> {
+    match v {
+        Value::Num(n) => Ok(*n),
+        Value::Empty => Ok(0.0),
+        Value::Bool(b) => Ok(f64::from(u8::from(*b))),
+        Value::Text(s) => parse_number(s).ok_or(ErrKind::Value),
+        Value::Err(e) => Err(*e),
+        _ => Err(ErrKind::Value),
+    }
+}
+
+/// A text from a single value.
+pub fn to_text(v: &Value) -> Result<String, ErrKind> {
+    match v {
+        Value::Text(s) => Ok(s.to_string()),
+        Value::Num(n) => Ok(general(*n)),
+        Value::Empty => Ok(String::new()),
+        Value::Bool(b) => Ok(if *b { "TRUE" } else { "FALSE" }.into()),
+        Value::Err(e) => Err(*e),
+        _ => Err(ErrKind::Value),
+    }
+}
+
+/// A truth value from a single value.
+pub fn to_bool(v: &Value) -> Result<bool, ErrKind> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::Num(n) => Ok(*n != 0.0),
+        Value::Empty => Ok(false),
+        Value::Text(s) => {
+            if s.eq_ignore_ascii_case("TRUE") {
+                Ok(true)
+            } else if s.eq_ignore_ascii_case("FALSE") {
+                Ok(false)
+            } else {
+                Err(ErrKind::Value)
+            }
+        }
+        Value::Err(e) => Err(*e),
+        _ => Err(ErrKind::Value),
+    }
+}
+
+/// A number that Excel can hold, or `#NUM!`.
+pub fn finite(n: f64) -> Result<f64, ErrKind> {
+    if n.is_finite() {
+        Ok(n)
+    } else {
+        Err(ErrKind::Num)
+    }
+}
+
+fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
+    if let Value::Err(e) = a {
+        return Value::Err(*e);
+    }
+    if let Value::Err(e) = b {
+        return Value::Err(*e);
+    }
+    let arith = |f: fn(f64, f64) -> Result<f64, ErrKind>| -> Value {
+        match (to_num(a), to_num(b)) {
+            (Ok(x), Ok(y)) => match f(x, y).and_then(finite) {
+                Ok(n) => Value::Num(n),
+                Err(e) => Value::Err(e),
+            },
+            (Err(e), _) | (_, Err(e)) => Value::Err(e),
+        }
+    };
+    match op {
+        BinOp::Add => arith(|x, y| Ok(snap(x + y, x, y))),
+        BinOp::Sub => arith(|x, y| Ok(snap(x - y, x, y))),
+        BinOp::Mul => arith(|x, y| Ok(x * y)),
+        BinOp::Div => arith(|x, y| {
+            if y == 0.0 {
+                Err(ErrKind::Div0)
+            } else {
+                Ok(x / y)
+            }
+        }),
+        BinOp::Pow => arith(power),
+        BinOp::Concat => match (to_text(a), to_text(b)) {
+            (Ok(x), Ok(y)) => {
+                if x.len() + y.len() > 32_767 * 4 {
+                    Value::Err(ErrKind::Value)
+                } else {
+                    Value::from(x + &y)
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => Value::Err(e),
+        },
+        BinOp::Eq => Value::Bool(compare(a, b) == Ordering::Equal),
+        BinOp::Ne => Value::Bool(compare(a, b) != Ordering::Equal),
+        BinOp::Lt => Value::Bool(compare(a, b) == Ordering::Less),
+        BinOp::Le => Value::Bool(compare(a, b) != Ordering::Greater),
+        BinOp::Gt => Value::Bool(compare(a, b) == Ordering::Greater),
+        BinOp::Ge => Value::Bool(compare(a, b) != Ordering::Less),
+        BinOp::Range | BinOp::Union | BinOp::Intersect => Value::Err(ErrKind::Value),
+    }
+}
+
+/// A sum or a difference that is only rounding noise next to its operands
+/// is zero, as in Excel: `0.1+0.2-0.3` gives 0.
+fn snap(result: f64, x: f64, y: f64) -> f64 {
+    if result != 0.0 && result.abs() < x.abs().max(y.abs()) * 1e-15 {
+        0.0
+    } else {
+        result
+    }
+}
+
+/// `x^y` with the errors Excel gives.
+pub fn power(x: f64, y: f64) -> Result<f64, ErrKind> {
+    if x == 0.0 && y == 0.0 {
+        return Err(ErrKind::Num);
+    }
+    if x == 0.0 && y < 0.0 {
+        return Err(ErrKind::Div0);
+    }
+    let r = x.powf(y);
+    if r.is_nan() || r.is_infinite() {
+        return Err(ErrKind::Num);
+    }
+    Ok(r)
+}
