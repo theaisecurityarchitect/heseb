@@ -5,7 +5,7 @@
 //! no clock unless the caller hands one in. Every step is counted against a
 //! budget, so hostile input cannot keep it busy for ever.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -146,6 +146,9 @@ pub struct NameDef {
     pub expr: Arc<Expr>,
     /// The sheet it belongs to, or `None` for the whole workbook.
     pub scope: Option<u32>,
+    /// Whether formulas can be calculated with it. What uses another is
+    /// unknown.
+    pub known: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +192,20 @@ pub struct Formula {
     opaque: bool,
     /// The cells its result has to fill, for an array formula of a file.
     fills: Option<Range>,
+    /// What becomes of a result of several cells.
+    single: Single,
+}
+
+/// What a formula does with a result of several cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Single {
+    /// It fills the cells beside it.
+    #[default]
+    Fills,
+    /// Its cell takes the first value: an array formula over one cell.
+    First,
+    /// Excel takes the value beside the cell, which is not followed here.
+    Unknown,
 }
 
 impl Formula {
@@ -234,6 +251,12 @@ pub struct Engine {
     pub deadline: Option<Instant>,
     /// Whether the budget ran out.
     pub out_of_budget: bool,
+    /// Whether the workbook lets formulas in a circle run round it. What
+    /// they give then is not known here.
+    pub iterates: bool,
+    /// Formulas not calculated yet that may fill cells another formula has
+    /// already read as empty, with those cells.
+    early: RefCell<Vec<(u32, Range)>>,
 }
 
 /// The default budget of steps.
@@ -302,6 +325,7 @@ impl Engine {
             may_spill,
             opaque: false,
             fills: None,
+            single: Single::Fills,
         });
         let s = &mut self.sheets[sheet as usize];
         if may_spill {
@@ -336,6 +360,7 @@ impl Engine {
             may_spill: false,
             opaque: true,
             fills: None,
+            single: Single::Fills,
         });
         self.sheets[sheet as usize].put(
             cell.row,
@@ -367,6 +392,49 @@ impl Engine {
         self.sheets[sheet as usize]
             .pending_spills
             .insert((cell.row, cell.col, idx));
+        idx
+    }
+
+    /// Puts an array formula of a file that stands in one cell there: of a
+    /// result of several cells the cell shows the first.
+    pub fn set_single_array(
+        &mut self,
+        sheet: u32,
+        cell: CellRef,
+        expr: Arc<Expr>,
+        table: Option<u32>,
+    ) -> u32 {
+        self.set_one_cell(sheet, cell, expr, table, Single::First)
+    }
+
+    /// Puts a plain formula of a file into its cell. Such a formula never
+    /// fills other cells; if its result has several values, Excel takes one
+    /// by its place, and the result counts as unknown.
+    pub fn set_plain(
+        &mut self,
+        sheet: u32,
+        cell: CellRef,
+        expr: Arc<Expr>,
+        table: Option<u32>,
+    ) -> u32 {
+        self.set_one_cell(sheet, cell, expr, table, Single::Unknown)
+    }
+
+    fn set_one_cell(
+        &mut self,
+        sheet: u32,
+        cell: CellRef,
+        expr: Arc<Expr>,
+        table: Option<u32>,
+        single: Single,
+    ) -> u32 {
+        let idx = self.set_formula(sheet, cell, expr, table);
+        let f = &mut self.formulas[idx as usize];
+        f.single = single;
+        f.may_spill = false;
+        self.sheets[sheet as usize]
+            .pending_spills
+            .remove(&(cell.row, cell.col, idx));
         idx
     }
 
@@ -437,8 +505,22 @@ impl Engine {
                 name: name.to_owned(),
                 expr,
                 scope,
+                known: true,
             },
         );
+    }
+
+    /// Says that a name exists but that nobody here knows what it gives.
+    pub fn forget_name(&mut self, name: &str, scope: Option<u32>) {
+        self.define_name(name, scope, Arc::new(Expr::Error(ErrKind::Name)));
+        let sheet = scope.and_then(|s| self.sheets.get(s as usize));
+        let key = match sheet {
+            Some(s) => format!("{}!{}", s.name.to_lowercase(), name.to_lowercase()),
+            None => name.to_lowercase(),
+        };
+        if let Some(def) = self.names.get_mut(&key) {
+            def.known = false;
+        }
     }
 
     /// Looks a name up as a formula on `sheet` sees it: the sheet's own
@@ -501,8 +583,22 @@ impl Engine {
         let mut seen = 0u64;
         for &(_, col, f) in s.pending_spills.range(..=(range.r2, u32::MAX, u32::MAX)) {
             seen += 1;
-            if col <= range.c2 && self.formulas[f as usize].state == State::New {
-                return Err(Stop::Need(f));
+            if col > range.c2 {
+                continue;
+            }
+            let fm = &self.formulas[f as usize];
+            match (fm.state, fm.fills) {
+                (State::New, _) => return Err(Stop::Need(f)),
+                // It waits for the formula that reads here. If it fills
+                // these cells, the two need each other.
+                (State::Running, Some(r)) if r.overlaps(&range) => return Err(Stop::Need(f)),
+                (State::Running, None) => {
+                    let mut early = self.early.borrow_mut();
+                    if early.last() != Some(&(f, range)) && early.len() < 100_000 {
+                        early.push((f, range));
+                    }
+                }
+                _ => {}
             }
         }
         self.tick(seen / 8)?;
@@ -662,7 +758,11 @@ impl Engine {
             }
             let result = {
                 let fm = &self.formulas[f as usize];
-                if fm.circular {
+                if fm.circular && self.iterates {
+                    Err(Stop::Unknown(
+                        "it is part of a circle the workbook runs round".into(),
+                    ))
+                } else if fm.circular {
                     // Excel shows 0 in the cells of a circle.
                     Ok(Value::Num(0.0))
                 } else {
@@ -755,6 +855,17 @@ impl Engine {
                 return;
             }
         }
+        let v = match (self.formulas[f as usize].single, v) {
+            (Single::First, Value::Array(a)) => a.get(0, 0).clone(),
+            (Single::Unknown, Value::Array(a)) if a.rows * a.cols > 1 => {
+                self.finish(
+                    f,
+                    Outcome::Unknown("Excel takes one of several values by its place".into()),
+                );
+                return;
+            }
+            (_, v) => v,
+        };
         let scalar = |v: &Value| match v {
             Value::Empty => Value::Num(0.0),
             Value::Lambda(_) => Value::Err(ErrKind::Calc),
@@ -800,6 +911,14 @@ impl Engine {
                         }
                     }
                     self.formulas[f as usize].spill = Some(range);
+                    let read = self
+                        .early
+                        .borrow()
+                        .iter()
+                        .any(|(g, r)| *g == f && r.overlaps(&range));
+                    if read && self.circles.len() < 100 {
+                        self.circles.push(Circle { formulas: vec![f] });
+                    }
                     scalar(a.get(0, 0))
                 } else {
                     Value::Err(ErrKind::Spill)
@@ -845,8 +964,14 @@ impl Engine {
     /// Formulas set with [`Engine::set_opaque`] stay unknown.
     pub fn recalculate(&mut self) {
         if self.out_of_budget {
+            // Some of the results counted rows that are hidden by now, and
+            // there is nothing left to put them right with.
+            for f in self.formulas.iter_mut().filter(|f| !f.opaque) {
+                f.outcome = Outcome::Unknown("the calculation budget ran out".into());
+            }
             return;
         }
+        self.early.borrow_mut().clear();
         for s in &mut self.sheets {
             for rows in s.cols.values_mut() {
                 rows.retain(|_, slot| {

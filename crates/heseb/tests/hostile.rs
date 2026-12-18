@@ -1208,3 +1208,37 @@ fn long_chains_do_not_exhaust_the_stack() {
         .join()
         .expect("no overflow");
 }
+
+#[test]
+fn traps_found_in_the_second_review() {
+    let limits = Limits::default();
+    // A mark repeated without end, and a text too long for a formula.
+    let hashes = "#".repeat(8000);
+    let got = problems(
+        &sheet(&format!(r#""rows": [[{{ "formula": "=A1{hashes}" }}]]"#)),
+        &limits,
+    );
+    assert!(got.contains("one # at most"), "{got}");
+    let long = "x".repeat(256);
+    let got = problems(
+        &sheet(&format!(r#""rows": [[{{ "formula": "=\"{long}\"&1" }}]]"#)),
+        &limits,
+    );
+    assert!(got.contains("255 characters"), "{got}");
+    // The budget ends after the subtotal was counted: no wrong number stays.
+    let json = sheet(
+        r#""rows": [["n"], [1], [2], [4]], "cells": {
+            "C1": { "formula": "=SUBTOTAL(9,A2:A4)" },
+            "D1:D3000": { "formula": "=SUM($A$1:A1)+ROW()" } },
+            "filter": { "range": "A1:A4", "columns": { "n": { "when": ">", "value": 1 } } }"#,
+    );
+    let tight = Limits {
+        calc_steps: 10_000,
+        ..Limits::default()
+    };
+    let r = heseb::render(&json, &tight).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!r.calculated);
+    let s = fixture::text(&unzip(&r.xlsx), "xl/worksheets/sheet1.xml");
+    let c = fixture::cell(&s, "C1");
+    assert!(!c.contains("<v>7</v>"), "{c}");
+}

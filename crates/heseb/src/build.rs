@@ -1364,6 +1364,12 @@ impl Builder<'_> {
         path: &Arc<str>,
         check: bool,
     ) {
+        // A file has no cell with an empty text: such a cell is empty.
+        let content = match content {
+            Content::Text(s) if s.is_empty() => Content::Blank,
+            Content::Rich(runs) if runs.iter().all(|r| r.text.is_empty()) => Content::Blank,
+            other => other,
+        };
         let content = match formula {
             Some(expr) => {
                 self.pending.push(Pending {
@@ -2238,6 +2244,19 @@ impl Builder<'_> {
                 return None;
             }
         }
+        // Columns may share their texts; each is kept once.
+        let texts: std::cell::RefCell<HashMap<usize, Value>> = Default::default();
+        let keep = |s: &str| -> Value {
+            if s.is_empty() {
+                return Value::Empty;
+            }
+            let at = s.as_ptr() as usize;
+            texts
+                .borrow_mut()
+                .entry(at)
+                .or_insert_with(|| Value::text(s))
+                .clone()
+        };
         let plain = |v: &Json, date: bool| -> Value {
             match v {
                 Json::Number(n) => n.as_f64().map_or(Value::Empty, Value::Num),
@@ -2248,7 +2267,7 @@ impl Builder<'_> {
                     } else {
                         None
                     };
-                    as_date.map_or_else(|| Value::text(s), Value::Num)
+                    as_date.map_or_else(|| keep(s), Value::Num)
                 }
                 _ => Value::Empty,
             }
@@ -2279,7 +2298,11 @@ impl Builder<'_> {
                         number(date::parse_duration(s))
                     } else if let Some(runs) = &c.rich {
                         let all: String = runs.iter().map(|r| r.0.text.as_str()).collect();
-                        Value::text(all)
+                        if all.is_empty() {
+                            Value::Empty
+                        } else {
+                            Value::text(all)
+                        }
                     } else if let Some(s) = &c.error {
                         ErrKind::parse(s.trim()).map_or(Value::Empty, Value::Err)
                     } else {
@@ -3051,6 +3074,7 @@ impl Builder<'_> {
             for si in 0..self.sheets.len() {
                 self.sheet_filter(si);
                 self.table_filters(si);
+                self.hidden_in_filters(si);
             }
             let filtered = self
                 .eng
@@ -3058,8 +3082,9 @@ impl Builder<'_> {
                 .iter()
                 .any(|s| s.hidden_rows.values().any(|f| *f));
             if filtered && self.eng.minds_hidden_rows() {
+                let told = self.eng.out_of_budget;
                 self.eng.recalculate();
-                if self.eng.out_of_budget {
+                if self.eng.out_of_budget && !told {
                     self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
                 }
             }

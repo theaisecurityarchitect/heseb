@@ -133,6 +133,11 @@ impl<'e> Cx<'e> {
         let Some(def) = self.eng.name(n, self.sheet) else {
             return Ok(Value::Err(ErrKind::Name));
         };
+        if !def.known {
+            return Err(Stop::Unknown(format!(
+                "Heseb cannot tell what the name {n} stands for"
+            )));
+        }
         if self.depth >= MAX_CALL_DEPTH {
             return Ok(Value::Err(ErrKind::Name));
         }
@@ -981,6 +986,25 @@ impl Engine {
     /// as `SUM(A1:A3*B1:B3)` does. Such a formula is stored as an array
     /// formula; stored plainly, Excel would take one cell of each range.
     pub fn needs_array(&self, e: &Expr, sheet: u32) -> bool {
+        self.works_on_arrays(e, sheet, false)
+    }
+
+    /// The same for a formula that a file stores plainly. Excel hands whole
+    /// ranges to the arguments of a few functions even then.
+    pub fn takes_one_of_many(&self, e: &Expr, sheet: u32) -> bool {
+        self.works_on_arrays(e, sheet, true)
+    }
+
+    fn works_on_arrays(&self, e: &Expr, sheet: u32, plain: bool) -> bool {
+        const NATIVE: [&str; 7] = [
+            "SUMPRODUCT",
+            "LOOKUP",
+            "INDEX",
+            "AGGREGATE",
+            "MMULT",
+            "MDETERM",
+            "MINVERSE",
+        ];
         // (expression, whether one value is expected here)
         let mut stack: Vec<(&Expr, bool)> = vec![(e, false)];
         let mut budget = 10_000u32;
@@ -1041,6 +1065,31 @@ impl Engine {
                 }
                 Expr::Call(name, args) => match functions::lookup(name) {
                     None => {}
+                    Some(def) if plain && NATIVE.contains(&def.name) => {
+                        // Only what asks for one value by itself, such as
+                        // the condition of IF, still takes one of many.
+                        let mut inside: Vec<&Expr> = args.iter().collect();
+                        while let Some(e) = inside.pop() {
+                            budget = budget.saturating_sub(1);
+                            if budget == 0 {
+                                return true;
+                            }
+                            match e {
+                                Expr::Unary(_, a) | Expr::Paren(a) => inside.push(a),
+                                Expr::Binary(_, a, b) => {
+                                    inside.push(a);
+                                    inside.push(b);
+                                }
+                                Expr::Call(name, args) => match functions::lookup(name) {
+                                    Some(d) if matches!(d.kind, Kind::Special) => {
+                                        stack.extend(args.iter().map(|a| (a, true)));
+                                    }
+                                    _ => inside.extend(args.iter()),
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
                     Some(def) => {
                         if single && def.array {
                             let picks_one = def.name == "INDEX"
@@ -1196,7 +1245,11 @@ fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
         BinOp::Pow => arith(power),
         BinOp::Concat => match (to_text(a), to_text(b)) {
             (Ok(x), Ok(y)) => {
-                if x.len() + y.len() > 32_767 * 4 {
+                // A cell holds 32767 characters; a longer text is an error.
+                let max = functions::MAX_TEXT;
+                let long = x.len() + y.len() > max
+                    && x.encode_utf16().count() + y.encode_utf16().count() > max;
+                if long {
                     Value::Err(ErrKind::Value)
                 } else {
                     Value::from(x + &y)

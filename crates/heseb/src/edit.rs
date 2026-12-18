@@ -164,6 +164,8 @@ const MAX_NEW_BYTES: usize = 256 << 20;
 /// that many cells share takes little room in a file and much here.
 const MAX_NODES: u64 = 12_000_000;
 
+const ODD_ERROR: &str = "the cell holds an error Heseb does not know";
+
 /// What kind of date a value is, for the look of its cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DateKind {
@@ -199,14 +201,22 @@ fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
-fn same_number(a: f64, b: f64) -> bool {
-    a == b || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
+/// Whether two values are the same but for the last digits, in which
+/// calculators differ. This is for the comparison of Heseb with the file;
+/// whether a change changed a result is asked with [`same_value`].
+fn near_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(a), Value::Num(b)) => {
+            a == b || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
+        }
+        _ => same_value(a, b),
+    }
 }
 
 /// Whether two values are the same for a reader of the workbook.
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Num(x), Value::Num(y)) => same_number(*x, *y),
+        (Value::Num(x), Value::Num(y)) => x == y,
         (Value::Empty, Value::Num(x)) | (Value::Num(x), Value::Empty) => *x == 0.0,
         (Value::Empty, Value::Text(t)) | (Value::Text(t), Value::Empty) => t.is_empty(),
         (Value::Empty, Value::Empty) => true,
@@ -642,9 +652,14 @@ impl Work<'_, '_> {
             Body::Value(Value::Text(t)) => t.len(),
             Body::Value(_) => 16,
             Body::Formula(e) => {
-                let mut nodes = 0usize;
-                e.walk(|_| nodes += 1);
-                nodes * 16
+                let mut bytes = 0usize;
+                e.walk(|e| {
+                    bytes += std::mem::size_of::<Expr>() + 16;
+                    if let Expr::Str(s) | Expr::Name(s) | Expr::Call(s, _) = e {
+                        bytes += s.len();
+                    }
+                });
+                bytes
             }
         });
         if self.bytes > MAX_NEW_BYTES {
@@ -660,6 +675,16 @@ impl Work<'_, '_> {
                 &path,
                 format!("the changes name more than {} cells", self.limits.cells),
                 None,
+            );
+            return;
+        }
+        if let Some(old) = self.ops.get(&key) {
+            let place = self.place(key);
+            let other = Arc::clone(&old.path);
+            self.err(
+                &path,
+                format!("{place} is set twice, here and by {other}"),
+                Some("name every cell once, also where a range or a name covers it".into()),
             );
             return;
         }
@@ -768,6 +793,14 @@ impl Work<'_, '_> {
         }
     }
 
+    /// Whether a cell holds an error value Heseb has no name for. What it
+    /// does to the formulas that read it is not known.
+    fn odd_error(&self, sheet: &SheetIndex, c: &CellIx) -> bool {
+        c.kind == CellKind::Error
+            && c.value
+                .is_some_and(|v| ErrKind::parse(sheet.slice(v).trim()).is_none())
+    }
+
     /// The rows of a sheet that are not shown, and whether a filter hides
     /// them.
     fn hidden_rows(&self, si: usize, sheet: &SheetIndex) -> HashMap<u32, bool> {
@@ -814,22 +847,46 @@ impl Work<'_, '_> {
                 columns: t.columns.clone(),
             });
         }
+        // A name that means another cell for every cell is not known here,
+        // nor one that cannot be read. A formula that uses it is neither.
+        let mut readable: Vec<(&str, Option<u32>, Arc<Expr>)> = Vec::new();
         for n in &self.book.names {
+            let scope = n.scope.map(|s| s as u32);
             let body = n.refers.trim();
             let body = body.strip_prefix('=').unwrap_or(body);
-            if body.len() <= crate::formula::parse::MAX_FORMULA_LEN {
-                if let Ok(e) = parse(body) {
-                    // A name that means another cell for every cell is not
-                    // known here, and neither is a formula that uses it.
-                    if fixed(&e) {
-                        eng.define_name(&n.name, n.scope.map(|s| s as u32), Arc::new(e));
-                    }
+            let body = (body.len() <= crate::formula::parse::MAX_FORMULA_LEN)
+                .then(|| parse(body).ok())
+                .flatten()
+                .filter(fixed);
+            match body {
+                Some(e) => {
+                    let e = Arc::new(e);
+                    eng.define_name(&n.name, scope, Arc::clone(&e));
+                    readable.push((&n.name, scope, e));
                 }
+                None => eng.forget_name(&n.name, scope),
             }
         }
+        // The same for a name that holds what Heseb does not know.
+        let unsound: Vec<(&str, Option<u32>)> = readable
+            .iter()
+            .filter(|(_, scope, e)| !sound(e, &eng, scope.unwrap_or(0), CellRef::new(0, 0), None))
+            .map(|(name, scope, _)| (*name, *scope))
+            .collect();
+        for (name, scope) in unsound {
+            eng.forget_name(name, scope);
+        }
+        eng.iterates = self.book.iterates;
         let mut at: HashMap<Key, u32> = HashMap::new();
         let mut exprs: HashMap<Key, Option<Arc<Expr>>> = HashMap::new();
-        let frozen = self.book.date1904;
+        // How the workbook calculates, where Heseb does it otherwise.
+        let frozen = if self.book.date1904 {
+            Some("the workbook counts dates from 1904")
+        } else if self.book.as_shown {
+            Some("the workbook calculates with the numbers as they are shown")
+        } else {
+            None
+        };
         let mut nodes = 0u64;
         for (si, sheet) in self.sheets.iter().enumerate() {
             let Some(sheet) = sheet else {
@@ -845,7 +902,11 @@ impl Work<'_, '_> {
                 }
                 let cell = CellRef::new(c.row, c.col);
                 let Some(f) = &c.formula else {
-                    if !self.members.contains_key(&key) {
+                    if self.members.contains_key(&key) {
+                        // Its formula fills it.
+                    } else if self.odd_error(sheet, c) {
+                        eng.set_opaque(si as u32, cell, ODD_ERROR);
+                    } else {
                         eng.set_value(si as u32, cell, self.cached(sheet, c));
                     }
                     continue;
@@ -881,23 +942,38 @@ impl Work<'_, '_> {
                 let why = match &expr {
                     None => Some("Heseb cannot read the formula"),
                     Some(_) if wide => Some("it fills more cells than Heseb follows"),
-                    Some(_) if frozen => Some("the workbook counts dates from 1904"),
+                    Some(_) if frozen.is_some() => frozen,
                     Some(_) if distrust.contains(&key) => {
                         Some("Heseb does not calculate it as the file says")
                     }
                     Some(e) if !sound(e, &eng, si as u32, cell, table) => {
                         Some("Heseb cannot calculate the formula")
                     }
+                    Some(e)
+                        if !matches!(f.kind, FormulaKind::Array { .. })
+                            && eng.takes_one_of_many(e, si as u32) =>
+                    {
+                        Some("Excel takes one of several values by its place")
+                    }
                     Some(_) => None,
                 };
                 let idx = match (why, expr) {
                     (None, Some(e)) => match fills {
                         Some(r) => eng.set_array(si as u32, cell, e, table, r),
-                        None => eng.set_formula(si as u32, cell, e, table),
+                        None => match &f.kind {
+                            // Saved with one value, it may give more now.
+                            FormulaKind::Array { .. } if c.dynamic => {
+                                eng.set_array(si as u32, cell, e, table, Range::cell(cell))
+                            }
+                            FormulaKind::Array { .. } => {
+                                eng.set_single_array(si as u32, cell, e, table)
+                            }
+                            _ => eng.set_plain(si as u32, cell, e, table),
+                        },
                     },
                     (why, expr) => {
                         exprs.insert(key, expr);
-                        if !changed && c.value.is_some() {
+                        if !changed && c.value.is_some() && !self.odd_error(sheet, c) {
                             eng.set_value(si as u32, cell, self.cached(sheet, c));
                             continue;
                         }
@@ -947,14 +1023,9 @@ impl Work<'_, '_> {
                                 f.hint,
                             );
                         }
-                        let idx = if frozen {
-                            eng.set_opaque(
-                                key.0 as u32,
-                                cell,
-                                "the workbook counts dates from 1904",
-                            )
-                        } else {
-                            eng.set_formula(key.0 as u32, cell, e, table)
+                        let idx = match frozen {
+                            Some(why) => eng.set_opaque(key.0 as u32, cell, why),
+                            None => eng.set_formula(key.0 as u32, cell, e, table),
                         };
                         at.insert(key, idx);
                     }
@@ -994,7 +1065,9 @@ impl Work<'_, '_> {
                 }
                 match &before.eng.formulas[*idx as usize].outcome {
                     Outcome::Value(v) => {
-                        if !same_value(&scalar(v.clone()), &self.cached(sheet, c)) {
+                        if self.odd_error(sheet, c)
+                            || !near_value(&scalar(v.clone()), &self.cached(sheet, c))
+                        {
                             distrust.insert(key);
                         }
                     }
@@ -1019,7 +1092,7 @@ impl Work<'_, '_> {
                 .cell(member.1, member.2)
                 .map_or(Value::Empty, |c| self.cached(sheet, c));
             let same = match before.eng.cell(member.0 as u32, member.1, member.2) {
-                Ok(v) => same_value(&scalar(v), &stored),
+                Ok(v) => near_value(&scalar(v), &stored),
                 Err(_) => unchecked.contains(owner),
             };
             if !same && !unchecked.contains(owner) {
@@ -1070,6 +1143,8 @@ struct Reach<'x> {
     hot: Vec<BTreeMap<(u32, u32), Hot>>,
     marks: HashMap<Key, Mark>,
     budget: u64,
+    /// Whether the changes say what time it is.
+    clock: bool,
 }
 
 impl Reach<'_> {
@@ -1082,6 +1157,7 @@ impl Reach<'_> {
         out: &mut Vec<(usize, Range)>,
     ) -> bool {
         let eng = self.eng;
+        let clock = self.clock;
         // Each name is followed once, however often it occurs.
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
         let mut todo: Vec<(&Expr, usize)> = vec![(expr, sheet)];
@@ -1126,6 +1202,7 @@ impl Reach<'_> {
                         let upper = name.to_ascii_uppercase();
                         match upper.as_str() {
                             "INDIRECT" | "OFFSET" | "CELL" | "INFO" | "ANCHORARRAY" => ok = false,
+                            "TODAY" | "NOW" if clock => ok = false,
                             // The range to add up takes the size of the range
                             // to look at, whatever size it is written with.
                             "SUMIF" | "AVERAGEIF" => {
@@ -1141,11 +1218,13 @@ impl Reach<'_> {
                                 }
                             }
                             "LET" | "LAMBDA" => {
-                                for a in args {
+                                // LET names every second argument but the
+                                // last, LAMBDA every one but the last.
+                                let step = if upper == "LET" { 2 } else { 1 };
+                                let last = args.len().saturating_sub(1);
+                                for a in args[..last].iter().step_by(step) {
                                     if let Expr::Name(n) = a {
-                                        if eng.name(n, sheet as u32).is_none() {
-                                            inner.insert(n.to_lowercase());
-                                        }
+                                        inner.insert(n.to_lowercase());
                                     }
                                 }
                             }
@@ -1168,6 +1247,9 @@ impl Reach<'_> {
                     }
                     return false;
                 };
+                if !def.known {
+                    return false;
+                }
                 let home = def.scope.map_or(sheet, |s| s as usize);
                 if seen.insert((Arc::as_ptr(&def.expr) as usize, home)) {
                     todo.push((&def.expr, home));
@@ -1471,8 +1553,13 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             let Some(op) = w.spec(spec, &path) else {
                 continue;
             };
-            for row in range.r1..=range.r2 {
+            let before = w.problems.len();
+            'cells: for row in range.r1..=range.r2 {
                 for col in range.c1..=range.c2 {
+                    // One mistake says enough about a range.
+                    if w.problems.len() > before {
+                        break 'cells;
+                    }
                     let mut one = op.clone();
                     if let Body::Formula(e) = &op.body {
                         // A formula is moved along a range as when it is
@@ -1485,7 +1572,7 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
                                     "moved along the range, the formula would point outside the sheet",
                                     None,
                                 );
-                                break;
+                                break 'cells;
                             }
                         }
                     }
@@ -1639,12 +1726,32 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     if has_formulas && !w.ops.is_empty() {
         let before = w.load(false, &HashSet::new());
         let (distrust, unsure) = w.compare(&before);
+        // What Heseb gave for each before the changes. A result counts as
+        // changed if Heseb gives another one now, however small the
+        // difference; next to the stored one it may differ in the last
+        // digits all the time.
+        let mut was: HashMap<Key, Value> = before
+            .at
+            .keys()
+            .filter_map(|k| Some((*k, Work::outcome(&before, *k)?)))
+            .collect();
+        for (member, owner) in &w.members {
+            if was.contains_key(owner) {
+                if let Ok(v) = before.eng.cell(member.0 as u32, member.1, member.2) {
+                    was.insert(*member, scalar(v));
+                }
+            }
+        }
+        let was = was;
+        let unchanged = |key: &Key, new: &Value, stored: &Value| {
+            same_value(was.get(key).unwrap_or(stored), new)
+        };
         drop(before);
         let after = w.load(true, &distrust);
         if !w.problems.is_empty() {
             return Err(Error::Invalid(w.problems));
         }
-        if !after.eng.circles.is_empty() {
+        if !after.eng.circles.is_empty() && !w.book.iterates {
             // Only a circle the changes made is a mistake of the changes.
             let on_circle: HashSet<u32> = after
                 .eng
@@ -1677,8 +1784,14 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             }
             let idx = after.at[key];
             let f = &after.eng.formulas[idx as usize];
-            results.insert(*key, (Work::outcome(&after, *key), f.dynamic()));
-            if f.spill.is_some() {
+            let Body::Formula(expr) = &op.body else {
+                continue;
+            };
+            let array = f.dynamic() || after.eng.needs_array(expr, key.0 as u32);
+            let result = Work::outcome(&after, *key);
+            let blocked = f.dynamic() && result == Some(Value::Err(ErrKind::Spill));
+            results.insert(*key, (result, array));
+            if f.spill.is_some() || blocked {
                 let path = Arc::clone(&op.path);
                 let place = w.place(*key);
                 w.problems.push(Problem {
@@ -1738,11 +1851,12 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             at: &after.at,
             hot: vec![BTreeMap::new(); w.sheets.len()],
             marks: HashMap::with_capacity(items.len()),
+            clock: w.now.is_some(),
             budget: w.limits.cells.saturating_mul(8).max(1_000_000),
         };
         for item in &items {
             let mark = match (&item.new, &item.stored) {
-                (Some(n), Some(s)) if same_value(n, s) => Mark::Clean,
+                (Some(n), Some(s)) if unchanged(&item.key, n, s) => Mark::Clean,
                 (Some(_), _) => Mark::Dirty,
                 // A data table tries out other inputs; what it gives can
                 // change while everything it names gives the same.
@@ -1778,7 +1892,7 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
                 .eng
                 .cell(member.0 as u32, member.1, member.2)
                 .map_or(Value::Err(ErrKind::Value), scalar);
-            if !same_value(&new, &old) {
+            if !unchanged(member, &new, &old) {
                 reach.hot[member.0].insert((member.1, member.2), Hot::Changed);
                 writes[member.0].insert(
                     (member.1, member.2),
@@ -1799,14 +1913,14 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             if keep {
                 kept += 1;
                 if let Some(t) = text {
-                    writes[si].insert((row, col), Write::Explicit(t.clone(), item.stored.clone()));
+                    writes[si].insert((row, col), Write::Own(t.clone()));
                 }
                 continue;
             }
             match (&item.new, &item.stored) {
-                (Some(n), Some(s)) if same_value(n, s) => {
+                (Some(n), Some(s)) if unchanged(&item.key, n, s) => {
                     if let Some(t) = text {
-                        writes[si].insert((row, col), Write::Explicit(t.clone(), Some(n.clone())));
+                        writes[si].insert((row, col), Write::Explicit(t.clone(), Some(s.clone())));
                     }
                 }
                 (Some(n), _) => {

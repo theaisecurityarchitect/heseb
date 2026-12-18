@@ -237,7 +237,9 @@ data has no dates of its own.
 
 `sort` puts the rows in order when the file is made: numbers, then texts,
 then true and false; empty cells come last either way, and equal rows keep
-their order. Only columns with given values can be sorted by, not calculated
+their order. Texts are ordered as in a dictionary: signs, digits, letters, and
+"Ä" beside "A". Languages that order their letters otherwise, such as Swedish,
+are not told apart. Only columns with given values can be sorted by, not calculated
 ones, and a row with a formula of its own cannot be moved.
 
 ## Charts
@@ -450,6 +452,13 @@ A table takes the same conditions, without a range:
 `SUBTOTAL`, and with it the totals row of a table, leaves out the rows a
 filter hides. Formulas are calculated first, then rows are hidden, then
 everything is calculated once more if a formula minds hidden rows.
+
+`contains`, `begins-with`, `ends-with` and their opposites look at texts; a
+number never contains anything, as in Excel. Where the result of a formula is
+not known here, for example because it asks for the time and no `now` is given,
+the row stays visible and a warning says how many there are. A row hidden by
+hand inside a filter that is at work counts as hidden by the filter, since a
+file cannot tell the two apart.
 
 ## Pivot tables
 

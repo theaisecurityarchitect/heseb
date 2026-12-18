@@ -588,9 +588,15 @@ impl Parser {
 
     fn postfix(&mut self) -> Result<Expr, ParseError> {
         let mut e = self.primary()?;
-        while *self.raw(0) == Tok::Hash {
+        if *self.raw(0) == Tok::Hash {
             self.i += 1;
             e = Expr::Unary(UnOp::Spill, Box::new(e));
+            if *self.raw(0) == Tok::Hash {
+                return Err(ParseError::new(
+                    self.pos_after_space(),
+                    "a reference has one # at most",
+                ));
+            }
         }
         Ok(e)
     }
@@ -890,7 +896,20 @@ impl Parser {
             ));
         }
         self.enter()?;
-        let name = strip_prefixes(name).to_ascii_uppercase();
+        // A prefix says that the function is newer than the file format. It
+        // is put back when the formula is written; for a function that is
+        // not known here nobody could tell which, so the name keeps it.
+        let bare = strip_prefixes(name).to_ascii_uppercase();
+        let name = if super::functions::lookup(&bare).is_some()
+            || matches!(bare.as_str(), "SINGLE" | "ANCHORARRAY")
+            || name
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("_xlpm."))
+        {
+            bare
+        } else {
+            name.to_ascii_uppercase()
+        };
         let mut args = Vec::new();
         if *self.peek() == Tok::RParen {
             self.next();

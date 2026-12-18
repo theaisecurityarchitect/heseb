@@ -23,6 +23,8 @@ pub enum Write {
     /// A formula that was shared with other cells, written out for this
     /// cell alone, with its stored result.
     Explicit(String, Option<Value>),
+    /// The same, with the stored result left as it is.
+    Own(String),
 }
 
 /// The new content of a cell.
@@ -173,6 +175,13 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
                     ));
                 }
             }
+        }
+        Write::Own(text) => {
+            let old = old?;
+            let f = old.formula.as_ref()?;
+            out.push_str(sheet.slice((old.span.0, f.span.0)));
+            out.push_str(&format!("<{p}f>{}</{p}f>", escape_text(text)));
+            out.push_str(sheet.slice((f.span.1, old.span.1)));
         }
         Write::Cached(result) | Write::Explicit(_, result) => {
             let old = old?;

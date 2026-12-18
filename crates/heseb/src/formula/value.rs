@@ -179,8 +179,60 @@ pub fn num_cmp(a: f64, b: f64) -> Ordering {
     }
 }
 
-/// Orders two texts without regard to case.
+/// The plain letters a letter with an accent is sorted with.
+fn plain_letters(c: char) -> &'static str {
+    match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'þ' => "th",
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => "",
+    }
+}
+
+/// What a text is sorted by first: signs before digits before letters,
+/// letters without their accents.
+fn sort_keys(s: &str) -> impl Iterator<Item = (u8, char)> {
+    s.chars().flat_map(char::to_lowercase).flat_map(|c| {
+        let plain = plain_letters(c);
+        let own = plain.is_empty().then_some(c);
+        plain.chars().chain(own).map(|c| {
+            let class = if c.is_alphabetic() {
+                2
+            } else {
+                u8::from(c.is_numeric())
+            };
+            (class, c)
+        })
+    })
+}
+
+/// Orders two texts without regard to case, as a dictionary does: "Ä" stands
+/// beside "A". Texts that differ in anything but case are never equal.
 pub fn text_cmp(a: &str, b: &str) -> Ordering {
+    sort_keys(a).cmp(sort_keys(b)).then_with(|| lower_cmp(a, b))
+}
+
+fn lower_cmp(a: &str, b: &str) -> Ordering {
     let mut x = a.chars().flat_map(char::to_lowercase);
     let mut y = b.chars().flat_map(char::to_lowercase);
     loop {

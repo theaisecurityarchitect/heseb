@@ -679,3 +679,46 @@ fn unknown_functions_are_said() {
     );
     assert_eq!(bk.get("A2"), Value::Err(ErrKind::Name));
 }
+
+#[test]
+fn circles_through_filled_cells() {
+    // B1 reads a cell the array formula in A1 fills, and A1 reads B1.
+    let mut bk = Book::new();
+    let e = Arc::new(parse("B1:B3*2+1").expect("a formula"));
+    let fills = Range::parse("A1:A3").expect("a range");
+    bk.eng.set_array(0, CellRef::new(0, 0), e, None, fills);
+    bk.f("B1", "A2").calc();
+    assert!(!bk.eng.circles.is_empty());
+    let mut bk = Book::new();
+    bk.f("A1", "SEQUENCE(3)*B1").f("B1", "A2").calc();
+    assert!(!bk.eng.circles.is_empty());
+    // Cells that could have been filled but are not make no circle.
+    let mut bk = Book::new();
+    bk.f("A1", "SORT(C1:C3)")
+        .f("C1", "B9+3")
+        .num("C2", 1.0)
+        .num("C3", 2.0)
+        .calc();
+    assert!(bk.eng.circles.is_empty());
+    assert_eq!(bk.get("A3"), Value::Num(3.0));
+}
+
+#[test]
+fn long_texts_and_several_ranges() {
+    assert_eq!(e("REPT(\"x\",20000)&REPT(\"y\",20000)"), ErrKind::Value);
+    assert_eq!(n("LEN(REPT(\"ä\",16000)&REPT(\"ö\",16000))"), 32_000.0);
+    // AGGREGATE over several ranges leaves hidden rows out in each.
+    let mut bk = Book::new();
+    bk.col("A1", &[1.0, 2.0, 4.0]).col("C1", &[8.0, 16.0, 32.0]);
+    bk.eng.sheets[0].hidden_rows.insert(1, false);
+    bk.f("E1", "AGGREGATE(9,5,(A1:A3,C1:C3))").calc();
+    assert_eq!(bk.get("E1"), Value::Num(45.0));
+}
+
+#[test]
+fn texts_are_ordered_as_in_a_dictionary() {
+    assert!(b("\"Ä\"<\"B\"") && b("\"Ärger\">\"Arger\"") && b("\"Ä\"<>\"A\""));
+    assert!(b("\"straße\"<\"stratum\"") && b("\"_a\"<\"1\"") && b("\"9\"<\"a\""));
+    assert!(b("\"ä\"=\"Ä\""));
+    assert!(parse("A1##").is_err() && parse("A1#").is_ok());
+}

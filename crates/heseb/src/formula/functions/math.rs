@@ -816,26 +816,32 @@ pub const FUNCS: &[FuncDef] = &[
                 }
                 Ok(())
             };
-            let Value::Ref(area) = arg else {
-                cx.each(arg, &mut |v, _| take(v))?;
-                continue;
+            let areas = match arg {
+                Value::Ref(area) => std::slice::from_ref(area),
+                Value::Refs(areas) => areas.as_slice(),
+                _ => {
+                    cx.each(arg, &mut |v, _| take(v))?;
+                    continue;
+                }
             };
-            let sheet = &cx.eng.sheets[area.sheet as usize];
-            cx.eng.visit(*area, &mut |r, c, v| {
-                match sheet.hidden_rows.get(&r) {
-                    Some(_) if skip_hidden => return Ok(()),
-                    Some(true) => {
-                        return Err(Stop::Unknown(
-                            "AGGREGATE counts rows that a filter hides".into(),
-                        ));
+            for area in areas {
+                let sheet = &cx.eng.sheets[area.sheet as usize];
+                cx.eng.visit(*area, &mut |r, c, v| {
+                    match sheet.hidden_rows.get(&r) {
+                        Some(_) if skip_hidden => return Ok(()),
+                        Some(true) => {
+                            return Err(Stop::Unknown(
+                                "AGGREGATE counts rows that a filter hides".into(),
+                            ));
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                if skip_nested && is_subtotal(cx.eng, sheet, r, c) {
-                    return Ok(());
-                }
-                take(v)
-            })?;
+                    if skip_nested && is_subtotal(cx.eng, sheet, r, c) {
+                        return Ok(());
+                    }
+                    take(v)
+                })?;
+            }
         }
         match code {
             3 => ok(counta as f64),

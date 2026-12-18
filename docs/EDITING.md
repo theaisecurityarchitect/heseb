@@ -76,8 +76,9 @@ a workbook share is left alone.
 ### `cells`: content by place
 
 The outer keys are the names of sheets, the inner keys cells such as `B3` or
-ranges such as `B3:D9`, up to 100 000 cells at a time. Every cell of a range
-gets the same content. A formula is moved along the range as when it is
+ranges such as `B3:D9`, up to 100 000 cells at a time. Every cell may be set
+once only, also where ranges or names meet. Every cell of a range gets the
+same content. A formula is moved along the range as when it is
 filled down or across: `{ "F3:F5": { "formula": "=B3*2" } }` puts `=B4*2`
 into `F4`.
 
@@ -90,7 +91,9 @@ without `$` means another cell for every cell that uses it.
 ### `now`
 
 The moment `NOW()` and `TODAY()` give. Without it, formulas that ask for the
-time are left to Excel.
+time keep their stored results if nothing else they read has changed, and are
+left to Excel otherwise. With it they are calculated; one that Heseb cannot
+calculate is left to Excel.
 
 ## Formulas after a change
 
@@ -107,7 +110,10 @@ It does so with care, since no calculator matches Excel in everything:
    calculate as the file says, gets its new result.
 3. A formula Heseb cannot calculate, or does not trust itself with, keeps
    its stored result if nothing it reads has changed, directly or through
-   other formulas. Otherwise its stored result is removed.
+   other formulas. Otherwise its stored result is removed. That holds also
+   for formulas with a name Heseb cannot follow, in workbooks that count
+   dates from 1904 or calculate with the numbers as shown, and for circles in
+   workbooks that let them run.
 4. The file tells Excel to calculate everything when it opens. Excel then
    fills in what was removed.
 
@@ -118,7 +124,8 @@ Heseb calculates them, and says in a warning how many there are. Data tables
 
 So a stored result in the written file is either one Heseb calculated or one
 that was in the file and whose inputs did not change. It is never a number
-known to be out of date. `SUBTOTAL` and `AGGREGATE` leave out the rows that
+known to be out of date; what depends on the time of day is as old as the
+file until Excel opens it. `SUBTOTAL` and `AGGREGATE` leave out the rows that
 are hidden in the file; a change does not hide or show rows, also where a
 filter would. The price: after step 3 some cells may be empty in
 programs that do not calculate, until the file has been opened and saved in

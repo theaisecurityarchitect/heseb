@@ -5,6 +5,7 @@
 //! the rows itself.
 
 use super::*;
+use crate::formula::value::text_cmp;
 use crate::model::{FilterColumn, TableFilter};
 
 /// How a cell is compared.
@@ -85,6 +86,8 @@ struct Seen {
     shown: String,
     /// The same in lower case.
     text: String,
+    /// Whether nobody here knows what the cell gives.
+    unknown: bool,
 }
 
 /// The most entries of an "only" list.
@@ -109,21 +112,25 @@ fn compare(op: FilterOp, value: &FilterValue, cell: &Seen) -> bool {
             }
         }
         FilterValue::Text(t) => {
+            use std::cmp::Ordering;
             let c = cell.text.as_str();
+            // Parts are looked for in texts, not in the digits of numbers.
+            let text = cell.number.is_none();
+            let order = || text_cmp(c, t);
             match op {
                 FilterOp::Equal => c == t,
                 FilterOp::NotEqual => c != t,
-                FilterOp::Contains => c.contains(t.as_str()),
-                FilterOp::NotContains => !c.contains(t.as_str()),
-                FilterOp::Begins => c.starts_with(t.as_str()),
-                FilterOp::NotBegins => !c.starts_with(t.as_str()),
-                FilterOp::Ends => c.ends_with(t.as_str()),
-                FilterOp::NotEnds => !c.ends_with(t.as_str()),
+                FilterOp::Contains => text && c.contains(t.as_str()),
+                FilterOp::NotContains => !(text && c.contains(t.as_str())),
+                FilterOp::Begins => text && c.starts_with(t.as_str()),
+                FilterOp::NotBegins => !(text && c.starts_with(t.as_str())),
+                FilterOp::Ends => text && c.ends_with(t.as_str()),
+                FilterOp::NotEnds => !(text && c.ends_with(t.as_str())),
                 // Texts are ordered only among texts.
-                FilterOp::Greater => cell.number.is_none() && c > t.as_str(),
-                FilterOp::GreaterEqual => cell.number.is_none() && c >= t.as_str(),
-                FilterOp::Less => cell.number.is_none() && !c.is_empty() && c < t.as_str(),
-                FilterOp::LessEqual => cell.number.is_none() && !c.is_empty() && c <= t.as_str(),
+                FilterOp::Greater => text && order() == Ordering::Greater,
+                FilterOp::GreaterEqual => text && order() != Ordering::Less,
+                FilterOp::Less => text && !c.is_empty() && order() == Ordering::Less,
+                FilterOp::LessEqual => text && !c.is_empty() && order() != Ordering::Greater,
             }
         }
     }
@@ -165,11 +172,16 @@ impl Builder<'_> {
     /// its results are written into the plan.
     fn seen(&mut self, si: usize, row: u32, col: u32) -> Seen {
         let cell = self.sheets[si].cells.get(&(row, col));
+        let mut unknown = false;
         let calculated = match cell.map(|c| &c.content) {
             None | Some(Content::Blank | Content::Formula(_)) => {
                 match self.eng.cell(si as u32, row, col) {
                     Ok(v) if !matches!(v, Value::Empty) => Some(Content::Spilled(v)),
-                    _ => None,
+                    Ok(_) => None,
+                    Err(_) => {
+                        unknown = true;
+                        None
+                    }
                 }
             }
             Some(_) => None,
@@ -196,6 +208,7 @@ impl Builder<'_> {
             number,
             shown,
             text,
+            unknown,
         }
     }
 
@@ -475,6 +488,19 @@ impl Builder<'_> {
                         | FilterOp::Less
                         | FilterOp::LessEqual
                 );
+                // Excel reads a number behind < and > as a number, also where
+                // it was given as a text.
+                let value = match &value {
+                    FilterValue::Text(t)
+                        if !text_op && !matches!(op, FilterOp::Equal | FilterOp::NotEqual) =>
+                    {
+                        match t.parse::<f64>() {
+                            Ok(n) if n.is_finite() => FilterValue::Number(n),
+                            _ => value,
+                        }
+                    }
+                    _ => value,
+                };
                 match &value {
                     FilterValue::Number(_) if text_op => {
                         self.err(&vp, format!("\"{w}\" compares with a text"), None);
@@ -550,6 +576,7 @@ impl Builder<'_> {
                 shown: String::new(),
                 number: None,
                 text: String::new(),
+                unknown: false,
             };
             if range.r2 > last
                 && !columns
@@ -685,19 +712,60 @@ impl Builder<'_> {
             return false;
         }
         let lists: Vec<HashSet<String>> = columns.iter().map(|(_, r)| list_set(r)).collect();
+        let mut undecided = 0u32;
         for row in first..=last {
             let mut shown = true;
+            let mut unknown = false;
             for ((col, rule), list) in columns.iter().zip(&lists) {
-                if !passes(rule, list, &self.seen(si, row, *col)) {
+                let cell = self.seen(si, row, *col);
+                if cell.unknown {
+                    unknown = true;
+                } else if !passes(rule, list, &cell) {
                     shown = false;
                     break;
                 }
             }
+            undecided += u32::from(shown && unknown);
             if !shown {
                 self.sheets[si].rows.entry(row).or_default().hidden = true;
                 self.eng.sheets[si].hidden_rows.insert(row, true);
             }
         }
+        if undecided > 0 {
+            self.warn(
+                path,
+                format!("the filter asks for results that are not calculated here; {undecided} rows stay visible because of that"),
+                Some("filter again in Excel, or, if the formulas ask for the time, give it as \"now\"".into()),
+            );
+        }
         true
+    }
+
+    /// Rows hidden by hand inside a filter at work. A file does not say who
+    /// hid a row: Excel takes them for hidden by the filter, and leaves them
+    /// out of subtotals.
+    pub(super) fn hidden_in_filters(&mut self, si: usize) {
+        let s = &self.sheets[si];
+        let ranges: Vec<Range> = s
+            .filter
+            .iter()
+            .filter(|f| !f.columns.is_empty())
+            .map(|f| f.range)
+            .chain(
+                s.tables
+                    .iter()
+                    .filter(|t| !t.rules.is_empty())
+                    .map(|t| Range {
+                        r2: t.range.r2 - u32::from(t.totals),
+                        ..t.range
+                    }),
+            )
+            .collect();
+        if ranges.is_empty() {
+            return;
+        }
+        for (row, by_filter) in &mut self.eng.sheets[si].hidden_rows {
+            *by_filter |= ranges.iter().any(|r| (r.r1..=r.r2).contains(row));
+        }
     }
 }

@@ -103,12 +103,27 @@ fn look(
             }
             None => {}
         },
+        // Excel repairs a file with a longer text in a formula.
+        Expr::Str(s) if hints && s.len() > 255 && s.encode_utf16().count() > 255 => {
+            out.push(finding(
+                "a text inside a formula has up to 255 characters".into(),
+                Some("join shorter texts with &, or put the text into a cell".into()),
+            ));
+        }
         Expr::Error(ErrKind::Ref) => out.push(finding(
             "the formula holds #REF!, a reference to something that is gone".into(),
             None,
         )),
         Expr::Name(n) => {
-            if is_bound(n) || eng.name(n, sheet).is_some() {
+            if is_bound(n) {
+                return;
+            }
+            if let Some(def) = eng.name(n, sheet) {
+                // A name nobody can look into: an author may use it, Excel
+                // calculates the formula.
+                if !def.known && !hints {
+                    out.push(finding(String::new(), None));
+                }
                 return;
             }
             if let Some((s, _)) = n.split_once('!') {
@@ -203,7 +218,10 @@ fn look(
                 return;
             }
             let Some(def) = functions::lookup(name) else {
-                if eng.name(name, sheet).is_some() {
+                if let Some(def) = eng.name(name, sheet) {
+                    if !def.known && !hints {
+                        out.push(finding(String::new(), None));
+                    }
                     return;
                 }
                 if !hints {

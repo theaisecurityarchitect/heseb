@@ -568,7 +568,15 @@ impl Printer<'_> {
                 {
                     out.push_str("_xlpm.");
                 }
-                out.push_str(n);
+                // `Sheet!Name` is the name of a sheet.
+                match n.rsplit_once('!') {
+                    Some((sheet, name)) => {
+                        out.push_str(&quote_sheet(sheet));
+                        out.push('!');
+                        out.push_str(name);
+                    }
+                    None => out.push_str(n),
+                }
             }
             Expr::Table(t) => self.table(t, out),
             Expr::Unary(op, a) => match op {
@@ -632,7 +640,13 @@ impl Printer<'_> {
                 if self.dialect == Dialect::File {
                     out.push_str((self.prefix)(&upper));
                 }
-                out.push_str(&upper);
+                // A prefix kept from the file is written as Excel writes it.
+                let mut bare = upper.as_str();
+                while let Some(dot) = bare.find('.').filter(|_| bare.starts_with("_XL")) {
+                    out.push_str(&bare[..=dot].to_ascii_lowercase());
+                    bare = &bare[dot + 1..];
+                }
+                out.push_str(bare);
                 out.push('(');
                 let binds = matches!(upper.as_str(), "LET" | "LAMBDA");
                 let before = scopes.len();

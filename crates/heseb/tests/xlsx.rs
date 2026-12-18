@@ -1509,3 +1509,77 @@ fn table_filters_and_sorting_that_are_turned_down() {
     let p = problems(&format!(r#"{rows}, "filter": "Net""#));
     assert!(p.contains("true, false, or an object"), "{p}");
 }
+
+#[test]
+fn filters_and_results_nobody_knows() {
+    // Without a moment nobody knows what is late: the rows stay.
+    let json = r##"{ "heseb": 1, "sheets": [{ "name": "S", "tables": [{ "name": "T", "at": "A1",
+        "columns": ["Due", { "name": "State", "formula": "=IF([@Due]<TODAY(),\"late\",\"ok\")" }],
+        "rows": [[1], [2]], "filter": { "State": { "only": ["late"] } } }] }] }"##;
+    let r = heseb::render(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let s = &parts(&r.xlsx)["xl/worksheets/sheet1.xml"];
+    assert!(!s.contains("hidden=\"1\""), "{s}");
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.message.contains("2 rows stay visible")),
+        "{:?}",
+        r.warnings
+    );
+}
+
+#[test]
+fn filters_tell_texts_from_numbers() {
+    // Parts are looked for in texts only, as Excel does.
+    assert_eq!(
+        filtered(r#"{ "Amount": { "when": "contains", "value": "0" } }"#).1,
+        [2, 3, 4, 5, 6]
+    );
+    assert_eq!(
+        filtered(r#"{ "Amount": { "when": "not-contains", "value": "n" } }"#).1,
+        [6]
+    );
+    // A number behind ">" is one, also when it is written as a text.
+    let (f, hidden) = filtered(r#"{ "Amount": { "when": ">", "value": "100" } }"#);
+    assert_eq!(hidden, [2, 5, 6]);
+    assert!(f.contains("operator=\"greaterThan\" val=\"100\""), "{f}");
+}
+
+#[test]
+fn rows_hidden_by_hand_inside_a_filter() {
+    let sheet = |filter: &str| {
+        let p = render(&format!(
+            r##"{{ "heseb": 1, "sheets": [{{ "name": "S",
+                "rows": [["n", "k"], [1, "a"], {{ "cells": [2, "a"], "hidden": true }}, [4, "b"], [8, "a"]],
+                "cells": {{ "D1": {{ "formula": "=SUBTOTAL(9,A2:A5)" }} }}{filter} }}] }}"##
+        ));
+        cell(&p["xl/worksheets/sheet1.xml"], "D1").to_owned()
+    };
+    assert!(sheet("").contains("<v>15</v>"));
+    let got = sheet(r#", "filter": { "range": "A1:B5", "columns": { "k": { "only": ["a"] } } }"#);
+    assert!(got.contains("<v>9</v>"), "{got}");
+}
+
+#[test]
+fn empty_texts_are_empty_cells() {
+    let p = render(
+        r#"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [["", { "formula": "=COUNTA(A1)" }, { "formula": "=ISBLANK(A1)" }]],
+            "tables": [{ "name": "T", "at": "A3", "columns": ["k"], "rows": [[""], ["Zebra"], ["Äpfel"], ["Birne"]], "sort": "k" }] }] }"#,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(cell(s, "B1").contains("<v>0</v>"), "{s}");
+    assert!(cell(s, "C1").contains("<v>1</v>"), "{s}");
+    let strings = &p["xl/sharedStrings.xml"];
+    let at = |t: &str| strings.find(t).unwrap_or_else(|| panic!("{t}: {strings}"));
+    assert!(at("Äpfel") < at("Birne") && at("Birne") < at("Zebra"));
+}
+
+#[test]
+fn names_of_sheets_with_spaces_are_quoted() {
+    let p = render(
+        r#"{ "heseb": 1, "sheets": [{ "name": "My Sheet", "rows": [[5]] }, { "name": "S", "rows": [[{ "formula": "='My Sheet'!Total*2" }]] }],
+            "names": { "Total": { "refers": "='My Sheet'!$A$1", "sheet": "My Sheet" } } }"#,
+    );
+    let c = cell(&p["xl/worksheets/sheet2.xml"], "A1").to_owned();
+    assert!(c.contains("<f>'My Sheet'!Total*2</f><v>10</v>"), "{c}");
+}

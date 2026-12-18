@@ -187,6 +187,9 @@ pub struct CellIx {
     pub attrs: (u32, u32),
     /// The index of its style, if it has one.
     pub style: Option<u32>,
+    /// Whether it says more about its formula, such as that the result may
+    /// fill as many cells as it needs.
+    pub dynamic: bool,
     /// How its value is stored.
     pub kind: CellKind,
     /// The bytes of the text of its `<v>`, as written.
@@ -303,6 +306,10 @@ pub struct Book<'a> {
     pub names: Vec<BookName>,
     /// Whether dates count from 1904.
     pub date1904: bool,
+    /// Whether formulas in a circle run round it until they settle.
+    pub iterates: bool,
+    /// Whether formulas calculate with the numbers as they are shown.
+    pub as_shown: bool,
     /// The part of the shared texts.
     pub strings_part: Option<String>,
     /// The part of the styles.
@@ -428,6 +435,8 @@ impl<'a> Book<'a> {
         let mut sheets: Vec<SheetEntry> = Vec::new();
         let mut names: Vec<BookName> = Vec::new();
         let mut date1904 = false;
+        let mut iterates = false;
+        let mut as_shown = false;
         let mut r = Reader::new(&text);
         while let Some((t, _)) = r.next_token().map_err(|e| bad(&workbook_part, e))? {
             let Token::Start { name, attrs, empty } = t else {
@@ -435,6 +444,10 @@ impl<'a> Book<'a> {
             };
             match local(name) {
                 "workbookPr" => date1904 = flag(attrs, "date1904").unwrap_or(false),
+                "calcPr" => {
+                    iterates = flag(attrs, "iterate").unwrap_or(false);
+                    as_shown = flag(attrs, "fullPrecision") == Some(false);
+                }
                 "sheet" if r.depth() == 2 + usize::from(!empty) => {
                     let (Some(sheet_name), Some(id)) =
                         (attr(attrs, "name"), attr_local(attrs, "id"))
@@ -499,6 +512,8 @@ impl<'a> Book<'a> {
             sheets,
             names,
             date1904,
+            iterates,
+            as_shown,
             strings_part,
             styles_part,
             chain_part,
@@ -914,6 +929,7 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                                                 attrs: attrs_at(attrs),
                                                 style: attr(attrs, "s")
                                                     .and_then(|v| v.parse().ok()),
+                                                dynamic: attr(attrs, "cm").is_some(),
                                                 kind,
                                                 value: None,
                                                 formula: None,

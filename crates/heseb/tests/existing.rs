@@ -752,3 +752,161 @@ fn formulas_that_ask_for_the_time_keep_their_results() {
     assert_eq!(done.left_to_excel, 0, "{:?}", done.warnings);
     assert!(done.unchecked > 0);
 }
+
+/// The workbook with these rows on the second sheet, more defined names and
+/// another element for how it calculates.
+fn with_settings(rows: &str, names: &str, calc: &str) -> Vec<u8> {
+    let mut parts = excel_parts(fixture::CT_BOOK, fixture::SHEET1);
+    for p in &mut parts {
+        if p.0 == "xl/workbook.xml" {
+            p.1 = String::from_utf8_lossy(&p.1)
+                .replace("</definedNames>", &format!("{names}</definedNames>"))
+                .replace(r#"<calcPr calcId="191029"/>"#, calc)
+                .into_bytes();
+        } else if p.0 == "xl/worksheets/sheet2.xml" {
+            p.1 = format!(
+                r#"<worksheet xmlns="{}"><sheetData>{rows}</sheetData></worksheet>"#,
+                fixture::MAIN
+            )
+            .into_bytes();
+        }
+    }
+    zip_of(&parts)
+}
+
+#[test]
+fn small_changes_count() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1000000000000</v></c><c r="B1"><f>A1</f><v>1000000000000</v></c><c r="C1"><f>CUBEVALUE("a",B1)</f><v>7</v></c>"#,
+        // Stored with a last digit Heseb gives otherwise.
+        r#"<c r="D1"><v>3</v></c><c r="E1"><f>D1/10</f><v>0.30000000000000004</v></c></row>"#
+    );
+    let (s, _) = data_after(&with_data(rows, ""), r#"{ "A1": 1000000000001 }"#);
+    assert!(cell(&s, "B1").contains("<v>1000000000001</v>"), "{s}");
+    assert!(!cell(&s, "C1").contains("<v>"), "{s}");
+    // What did not change keeps the digits it was stored with.
+    assert!(cell(&s, "E1").contains("<v>0.30000000000000004</v>"), "{s}");
+}
+
+#[test]
+fn new_formulas_that_work_on_arrays_are_stored_as_such() {
+    let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>4</v></c></row><row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>5</v></c></row>"#;
+    let file = with_data(rows, "");
+    let (s, _) = data_after(
+        &file,
+        r#"{ "C1": { "formula": "=SUM(A1:A2*B1:B2)" }, "C2": { "formula": "=SUM(A1:A2)" } }"#,
+    );
+    assert_eq!(
+        cell(&s, "C1"),
+        r#"<c r="C1"><f t="array" ref="C1">SUM(A1:A2*B1:B2)</f><v>14</v></c>"#
+    );
+    assert_eq!(cell(&s, "C2"), r#"<c r="C2"><f>SUM(A1:A2)</f><v>3</v></c>"#);
+    // A result that finds no room is one of several cells all the same.
+    let got = problems(
+        &file,
+        r#"{ "heseb": 1, "cells": { "Data": { "C1": { "formula": "=A1:A2" }, "C2": 5 } } }"#,
+    );
+    assert!(got.contains("fills several cells"), "{got}");
+}
+
+#[test]
+fn formulas_of_one_cell_stay_in_it() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="array" ref="B1">A1:A3</f><v>1</v></c><c r="D1"><f>SUM(B1:B3)</f><v>1</v></c></row>"#,
+        // Plain, without a stored result: Excel takes the value beside it.
+        r#"<row r="2"><c r="C2"><f>A1:A3</f></c><c r="D2"><f>SUM(A1:A3*2)</f></c><c r="E2"><f>SUMPRODUCT(A1:A3*2)</f></c></row>"#
+    );
+    let (s, _) = data_after(&with_data(rows, ""), r#"{ "A2": 5 }"#);
+    assert!(cell(&s, "D1").contains("<v>1</v>"), "{s}");
+    assert!(cell(&s, "B1").contains("<v>1</v>"), "{s}");
+    assert!(!cell(&s, "C2").contains("<v>"), "{s}");
+    assert!(!cell(&s, "D2").contains("<v>"), "{s}");
+    assert!(cell(&s, "E2").contains("<v>12</v>"), "{s}");
+}
+
+#[test]
+fn names_that_cannot_be_followed_are_unknown() {
+    let names = concat!(
+        r#"<definedName name="Prev">Data!A1</definedName>"#,
+        r#"<definedName name="Rate">Data!$A$2</definedName>"#,
+        r#"<definedName name="Rate" localSheetId="1">Data!A1</definedName>"#,
+        r#"<definedName name="Outer">Prev*2</definedName>"#,
+        r#"<definedName name="Own">MyUdf(Data!$A$1)</definedName>"#
+    );
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>LET(x,Prev,x*2)</f><v>2</v></c>"#,
+        r#"<c r="C1"><f>Rate</f><v>1</v></c><c r="D1"><f>Outer</f></c><c r="E1"><f>LET(x,A2,x*CUBEVALUE("a",x))</f><v>3</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>1</v></c></row>"#
+    );
+    let file = with_settings(rows, names, "<calcPr/>");
+    let (s, _) = data_after(
+        &file,
+        r#"{ "A1": 9, "F1": { "formula": "=Outer" }, "F2": { "formula": "=Own" } }"#,
+    );
+    for at in ["B1", "C1", "D1", "F1", "F2"] {
+        assert!(!cell(&s, at).contains("<v>"), "{at}: {s}");
+    }
+    // The name LET gives is no reason to doubt; what it reads is.
+    assert!(cell(&s, "E1").contains("<v>3</v>"), "{s}");
+    let (s, _) = data_after(&file, r#"{ "A2": 9 }"#);
+    assert!(!cell(&s, "E1").contains("<v>"), "{s}");
+}
+
+#[test]
+fn workbooks_that_calculate_in_another_way() {
+    let rows = r#"<row r="1"><c r="A1"><f>A1+B1</f><v>0</v></c><c r="B1"><v>0</v></c><c r="C1"><f>B1+1</f><v>1</v></c></row>"#;
+    let (s, _) = data_after(
+        &with_settings(rows, "", r#"<calcPr iterate="1"/>"#),
+        r#"{ "B1": 5 }"#,
+    );
+    assert!(!cell(&s, "A1").contains("<v>"), "{s}");
+    assert!(cell(&s, "C1").contains("<v>6</v>"), "{s}");
+    let (s, _) = data_after(
+        &with_settings(rows, "", r#"<calcPr fullPrecision="0"/>"#),
+        r#"{ "B1": 5 }"#,
+    );
+    assert!(!cell(&s, "C1").contains("<v>"), "{s}");
+}
+
+#[test]
+fn a_given_moment_changes_what_asks_for_it() {
+    let rows = r#"<row r="1"><c r="A1"><f>CUBEVALUE("a",TODAY())</f><v>4</v></c></row>"#;
+    let file = with_data(rows, "");
+    let after = |json: &str| {
+        text(
+            &unzip(&change(&file, json).xlsx),
+            "xl/worksheets/sheet2.xml",
+        )
+    };
+    let s = after(r#"{ "heseb": 1, "cells": { "Data": { "Z9": 1 } } }"#);
+    assert!(cell(&s, "A1").contains("<v>4</v>"), "{s}");
+    let s = after(r#"{ "heseb": 1, "now": "2030-01-01", "cells": { "Data": { "Z9": 1 } } }"#);
+    assert!(!cell(&s, "A1").contains("<v>"), "{s}");
+}
+
+#[test]
+fn what_is_unknown_is_written_back_as_it_was() {
+    // A newer function and a newer error, in formulas that cells share.
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" ref="B1:B2" si="4">CUBEVALUE("a",A1)</f><v>2</v></c><c r="C1"><f t="shared" ref="C1:C2" si="5">_xlfn.NEWFUNC(A1)</f><v>2</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>1</v></c><c r="B2" t="e"><f t="shared" si="4"/><v>#NEWS!</v></c><c r="C2"><f t="shared" si="5"/><v>3</v></c><c r="D2"><f>IFERROR(B2,1)</f><v>1</v></c></row>"#
+    );
+    let (s, _) = data_after(&with_data(rows, ""), r#"{ "B1:C1": 5 }"#);
+    assert_eq!(
+        cell(&s, "B2"),
+        r#"<c r="B2" t="e"><f>CUBEVALUE("a",A2)</f><v>#NEWS!</v></c>"#
+    );
+    // What a function nobody knows reads cannot be told; its name stays.
+    assert_eq!(cell(&s, "C2"), r#"<c r="C2"><f>_xlfn.NEWFUNC(A2)</f></c>"#);
+    assert!(cell(&s, "D2").contains("<v>1</v>"), "{s}");
+}
+
+#[test]
+fn a_cell_is_set_once() {
+    let got = problems(
+        &excel_book(),
+        r#"{ "heseb": 1, "cells": { "Data": { "B3": 5, "B3:B9": null } } }"#,
+    );
+    assert!(got.contains("B3 is set twice"), "{got}");
+    assert_eq!(got.lines().count(), 1, "{got}");
+}
