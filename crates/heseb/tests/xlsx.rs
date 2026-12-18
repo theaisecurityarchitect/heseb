@@ -1583,3 +1583,90 @@ fn names_of_sheets_with_spaces_are_quoted() {
     let c = cell(&p["xl/worksheets/sheet2.xml"], "A1").to_owned();
     assert!(c.contains("<f>'My Sheet'!Total*2</f><v>10</v>"), "{c}");
 }
+
+#[test]
+fn shapes_and_lines() {
+    let p = render(
+        r##"{ "heseb": 1, "sheets": [{ "name": "Empty", "rows": [["x"]] }, { "name": "S", "rows": [["a", 1], ["b", 2]],
+            "columns": { "C": 20 },
+            "charts": [{ "type": "column", "data": "A1:B2", "at": "J1" }],
+            "text_boxes": [{ "text": "Box", "at": "B2" }],
+            "shapes": [
+              { "shape": "arrow-right", "text": "Go <on>", "at": "B2", "fill": "#336699", "color": "#ffffff", "alt": "A way" },
+              { "shape": "line", "at": "E6", "to": "B2", "start": "circle", "end": "triangle", "dash": "dashed", "line": "#cc0000", "line_width": 2 },
+              { "shape": "line", "at": "A9", "width": 300 },
+              { "shape": "pill", "at": "A1" },
+              { "shape": "flowChartDecision", "at": "D1", "fill": "#eeeeee", "dash": "dotted" }
+            ] }] }"##,
+    );
+    let d = &p["xl/drawings/drawing1.xml"];
+    let anchors: Vec<&str> = d.split("<xdr:twoCellAnchor").skip(1).collect();
+    assert_eq!(anchors.len(), 7, "{d}");
+    let with = |mark: &str| {
+        let found: Vec<&&str> = anchors.iter().filter(|a| a.contains(mark)).collect();
+        assert_eq!(found.len(), 1, "{mark}: {d}");
+        *found[0]
+    };
+    assert!(with("<a:t>Box</a:t>").contains("txBox=\"1\"") && d.matches("txBox").count() == 1);
+    let a = with("prst=\"rightArrow\"");
+    assert!(
+        a.contains("Go &lt;on&gt;") && a.contains("descr=\"A way\""),
+        "{a}"
+    );
+    assert!(
+        a.contains("<a:srgbClr val=\"336699\"/>") && a.contains("anchor=\"ctr\""),
+        "{a}"
+    );
+    // A line up and to the left: the corners in order, and turned over.
+    let l = with("flipH=\"1\" flipV=\"1\"");
+    assert!(l.contains("prst=\"line\"") && !l.contains("txBody"), "{l}");
+    assert!(
+        l.contains("<xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row>")
+            && l.contains(
+                "<xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row>"
+            ),
+        "{l}"
+    );
+    // B and D have 64 pixels, C has 145; four rows of 20.
+    assert!(l.contains("<a:ext cx=\"2600325\" cy=\"762000\"/>"), "{l}");
+    assert!(
+        l.contains("<a:prstDash val=\"dash\"/><a:headEnd type=\"oval\"/><a:tailEnd type=\"triangle\"/></a:ln>"),
+        "{l}"
+    );
+    let level = with("<a:ext cx=\"2857500\" cy=\"0\"/>");
+    assert_eq!(
+        level
+            .matches("<xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff>")
+            .count(),
+        2,
+        "{level}"
+    );
+    assert!(l.contains("<a:off x=\"609600\" y=\"190500\"/>"), "{l}");
+    assert!(with("val 50000").contains("<a:noFill/>"));
+    assert!(with("flowChartDecision").contains("sysDot"));
+}
+
+#[test]
+fn shapes_that_are_turned_down() {
+    for (shape, message) in [
+        (r#"{ "shape": "elipse" }"#, "ellipse"),
+        (r#"{ "shape": "line", "text": "x" }"#, "no text"),
+        (r#"{ "shape": "rect", "end": "arrow" }"#, "only a line"),
+        (
+            r#"{ "shape": "line", "at": "B2", "to": "B2" }"#,
+            "starts in",
+        ),
+        (r#"{ "shape": "line", "to": "B2", "width": 3 }"#, "not both"),
+        (r#"{ "shape": "line", "width": 0 }"#, "at least one"),
+        (r#"{ "shape": "line", "to": "ZZZZ1" }"#, "not a cell"),
+        (r#"{ "shape": "rect", "width": 1e9 }"#, "pixels"),
+        (r#"{ "dash": "dased" }"#, "dashed"),
+    ] {
+        let json =
+            format!(r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "shapes": [{shape}] }}] }}"#);
+        match heseb::render(&json, &Limits::default()) {
+            Ok(_) => panic!("accepted: {shape}"),
+            Err(e) => assert!(e.to_string().contains(message), "{shape}: {e}"),
+        }
+    }
+}

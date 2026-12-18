@@ -612,7 +612,7 @@ fn pictures_and_text_boxes_are_bounded() {
     };
     let boxes = [r#"{ "text": "x" }"#; 4].join(",");
     let p = problems(&sheet(&format!(r#""text_boxes": [{boxes}]"#)), &few);
-    assert!(p.contains("up to 3 pictures and text boxes"), "{p}");
+    assert!(p.contains("up to 3 pictures, text boxes and shapes"), "{p}");
 
     let png = sample_pictures().remove(0);
     let small = Limits {

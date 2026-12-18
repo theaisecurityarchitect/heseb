@@ -36,7 +36,7 @@ mod drawings;
 mod extras;
 mod filter;
 mod pivot;
-pub use drawings::{PlanImage, PlanTextBox};
+pub use drawings::{Dash, PlanImage, PlanShape, PlanTextBox};
 pub use extras::{
     Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
     PlanSparkline, PlanValidation, ValidationRule,
@@ -417,6 +417,8 @@ pub struct PlanSheet {
     pub images: Vec<PlanImage>,
     /// The text boxes.
     pub text_boxes: Vec<PlanTextBox>,
+    /// The shapes and lines.
+    pub shapes: Vec<PlanShape>,
     /// The pivot tables.
     pub pivots: Vec<PlanPivot>,
     /// What stays in place while the rest scrolls.

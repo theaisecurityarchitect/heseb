@@ -1,12 +1,13 @@
 //! What the writer does not know, added to the file it wrote.
 
 use crate::addr::{CellRef, quote_sheet};
+use crate::book::relationships;
 use crate::build::{
-    ChartRange, Content, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanSeries, PlanSheet,
-    PlanTable, PlanTheme,
+    ChartRange, Content, Dash, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanSeries,
+    PlanShape, PlanSheet, PlanTable, PlanTheme,
 };
 use crate::formula::Value;
-use crate::model::{ChartKind, Labels};
+use crate::model::{ChartKind, Labels, LineEnd};
 use crate::package::{Package, PackageLimits};
 use crate::xml::{escape_attr, escape_text};
 
@@ -348,6 +349,183 @@ fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The pixels from one column to another, and from one row to another.
+fn between_cells(s: &PlanSheet, a: CellRef, b: CellRef) -> (f64, f64) {
+    let mut width = f64::from(b.col - a.col) * 64.0;
+    for col in s.columns.range(a.col..b.col).map(|c| c.1) {
+        let own = match col.width {
+            _ if col.hidden => 0.0,
+            Some(w) => column_pixels(w),
+            None => 64.0,
+        };
+        width += own - 64.0;
+    }
+    let mut height = f64::from(b.row - a.row) * 20.0;
+    for row in s.rows.range(a.row..b.row).map(|r| r.1) {
+        let own = match row.height {
+            _ if row.hidden => 0.0,
+            Some(h) => h / 0.75,
+            None => 20.0,
+        };
+        height += own - 20.0;
+    }
+    (width, height)
+}
+
+/// A text box as the writer wrote it, made the shape it stands for.
+fn shape(s: &PlanSheet, p: &PlanShape, anchor: &str) -> Option<String> {
+    let mut xml = anchor.to_owned();
+    let mut swap = |from: &str, to: &str| -> Option<()> {
+        let at = xml.find(from)?;
+        xml.replace_range(at..at + from.len(), to);
+        Some(())
+    };
+    let is_line = p.preset == "line";
+    swap("<xdr:cNvSpPr txBox=\"1\"/>", "<xdr:cNvSpPr/>")?;
+    swap(
+        " name=\"TextBox ",
+        if is_line {
+            " name=\"Line "
+        } else {
+            " name=\"Shape "
+        },
+    )?;
+    swap(
+        "<a:prstGeom prst=\"rect\"><a:avLst/>",
+        &if p.pill {
+            "<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val 50000\"/></a:avLst>"
+                .to_owned()
+        } else {
+            format!("<a:prstGeom prst=\"{}\"><a:avLst/>", p.preset)
+        },
+    )?;
+    let mut flips = String::new();
+    if p.flip_h {
+        flips.push_str(" flipH=\"1\"");
+    }
+    if p.flip_v {
+        flips.push_str(" flipV=\"1\"");
+    }
+    swap("<a:xfrm>", &format!("<a:xfrm{flips}>"))?;
+    let mut tail = String::new();
+    match p.dash {
+        Dash::Solid => {}
+        Dash::Dotted => tail.push_str("<a:prstDash val=\"sysDot\"/>"),
+        Dash::Dashed => tail.push_str("<a:prstDash val=\"dash\"/>"),
+        Dash::DashDotted => tail.push_str("<a:prstDash val=\"dashDot\"/>"),
+        Dash::LongDashed => tail.push_str("<a:prstDash val=\"lgDash\"/>"),
+    }
+    for (element, end) in [("headEnd", p.start), ("tailEnd", p.end)] {
+        let kind = match end {
+            LineEnd::None => continue,
+            LineEnd::Arrow => "arrow",
+            LineEnd::Triangle => "triangle",
+            LineEnd::Circle => "oval",
+            LineEnd::Diamond => "diamond",
+        };
+        tail.push_str(&format!("<a:{element} type=\"{kind}\"/>"));
+    }
+    swap("</a:ln>", &format!("{tail}</a:ln>"))?;
+    if let Some(to) = p.to {
+        let (w, h) = between_cells(s, p.body.at, to);
+        let a = xml.find("<xdr:to>")?;
+        let b = a + xml[a..].find("</xdr:to>")?;
+        xml.replace_range(
+            a..b,
+            &format!(
+                "<xdr:to><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff>",
+                to.col, to.row
+            ),
+        );
+        let a = xml.find("<a:ext ")?;
+        let b = a + xml[a..].find("/>")? + 2;
+        xml.replace_range(
+            a..b,
+            &format!(
+                "<a:ext cx=\"{}\" cy=\"{}\"/>",
+                (w * 9525.0).round() as u64,
+                (h * 9525.0).round() as u64
+            ),
+        );
+        // It starts in the corner of its cell, not beside another shape.
+        for off in ["<xdr:colOff>", "<xdr:rowOff>"] {
+            let a = xml.find(off)? + off.len();
+            let b = a + xml[a..].find('<')?;
+            xml.replace_range(a..b, "0");
+        }
+        let a = xml.find("<a:off ")?;
+        let b = a + xml[a..].find("/>")? + 2;
+        let (x, y) = between_cells(s, CellRef::new(0, 0), p.body.at);
+        xml.replace_range(
+            a..b,
+            &format!(
+                "<a:off x=\"{}\" y=\"{}\"/>",
+                (x * 9525.0).round() as u64,
+                (y * 9525.0).round() as u64
+            ),
+        );
+    } else if is_line {
+        // Level or upright: it ends in the row or column it starts in.
+        for (none, names, size) in [
+            (p.body.width == 0, ["col", "colOff"], " cx=\""),
+            (p.body.height == 0, ["row", "rowOff"], " cy=\""),
+        ] {
+            if !none {
+                continue;
+            }
+            for name in names {
+                let (open, close) = (format!("<xdr:{name}>"), format!("</xdr:{name}>"));
+                let a = xml.find(&open)? + open.len();
+                let b = a + xml[a..].find(&close)?;
+                let from = xml[a..b].to_owned();
+                let a = xml.rfind(&open)? + open.len();
+                let b = a + xml[a..].find(&close)?;
+                xml.replace_range(a..b, &from);
+            }
+            let a = xml.find(size)? + size.len();
+            let b = a + xml[a..].find('"')?;
+            xml.replace_range(a..b, "0");
+        }
+    }
+    if is_line {
+        let a = xml.find("<xdr:txBody>")?;
+        let b = xml.find("</xdr:txBody>")? + "</xdr:txBody>".len();
+        xml.replace_range(a..b, "");
+    }
+    Some(xml)
+}
+
+/// The drawing of a sheet, with its shapes.
+fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
+    const OPEN: &str = "<xdr:twoCellAnchor";
+    const CLOSE: &str = "</xdr:twoCellAnchor>";
+    let lost = || "a shape was written in an unknown form".to_owned();
+    let mut waiting = super::boxes(s).into_iter();
+    let mut out = String::with_capacity(xml.len() + 1024);
+    let mut rest = xml;
+    while let Some(a) = rest.find(OPEN) {
+        let b = a + rest[a..].find(CLOSE).ok_or_else(lost)? + CLOSE.len();
+        out.push_str(&rest[..a]);
+        let anchor = &rest[a..b];
+        // Charts and pictures stand in the same list.
+        let shaped = if anchor.contains("<xdr:sp ") {
+            waiting.next().ok_or_else(lost)?.2
+        } else {
+            None
+        };
+        match shaped {
+            Some(p) => out.push_str(&shape(s, p, anchor).ok_or_else(lost)?),
+            None => out.push_str(anchor),
+        }
+        rest = &rest[b..];
+    }
+    if waiting.next().is_some() {
+        return Err(lost());
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 /// Adds to the written file what the writer left out.
 pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let splits = plan.sheets.iter().any(|s| s.split != Default::default());
@@ -361,7 +539,8 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .iter()
         .flat_map(|s| &s.charts)
         .any(chart_needs_more);
-    if !plan.theme.is_set() && !splits && !tables && !charts {
+    let shapes = plan.sheets.iter().any(|s| !s.shapes.is_empty());
+    if !plan.theme.is_set() && !splits && !tables && !charts && !shapes {
         return Ok(bytes);
     }
     // The file is our own; it may be as large as it came out.
@@ -390,6 +569,19 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
             let xml = table(t, &pkg.read_text(&part)?)?;
             pkg.write(&part, xml.into_bytes());
         }
+    }
+    for (i, s) in plan.sheets.iter().enumerate() {
+        if s.shapes.is_empty() {
+            continue;
+        }
+        let sheet = format!("xl/worksheets/sheet{}.xml", i + 1);
+        let part = relationships(&mut pkg, &sheet)?
+            .into_iter()
+            .find(|(_, kind, _)| kind.ends_with("/drawing"))
+            .map(|(_, _, target)| target)
+            .ok_or("the shapes of a sheet were not written")?;
+        let xml = drawing(s, &pkg.read_text(&part)?)?;
+        pkg.write(&part, xml.into_bytes());
     }
     if charts {
         let mut n = 0;

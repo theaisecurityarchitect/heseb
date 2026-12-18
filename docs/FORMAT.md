@@ -350,7 +350,32 @@ A text box floats above the cells.
 | `align` | `left`, `center` or `right`, and `top`, `middle` or `bottom`. |
 | `alt` | A description for people who cannot see the box. |
 
-Other shapes are not available yet.
+## Shapes and lines
+
+```json
+"shapes": [
+  { "shape": "rounded", "text": "Goal reached", "at": "H6", "width": 160, "height": 48,
+    "fill": "accent1", "color": "white", "bold": true },
+  { "shape": "line", "at": "F3", "to": "H6", "end": "triangle", "line_width": 1.5 }
+]
+```
+
+`shape` is one of `rect`, `rounded`, `ellipse`, `triangle`, `diamond`,
+`arrow_right`, `arrow_left`, `arrow_up`, `arrow_down`, `chevron`, `pentagon`,
+`star`, `hexagon`, `cloud`, `callout`, `heart`, `plus`, `pill` and `line`, or
+one of the DrawingML names Heseb knows, such as `flowChartDecision`,
+`flowChartTerminator`, `leftBrace` or `cube`.
+
+A shape takes the properties of a text box. Its text is optional and stands in
+the middle. Without a `fill` one can see through it, and it has a thin line;
+with a fill it has none unless `line`, `line_width` or `dash` ask for one.
+`dash` is `solid`, `dotted`, `dashed`, `dash-dotted` or `long-dashed`.
+
+A `line` runs from the top left corner of the cell `at` to that of the cell
+`to`, in any direction, and moves with these cells. Instead of `to` it can have
+a `width` and a `height` in pixels; without a height it is level. `start` and
+`end` are `none`, `arrow`, `triangle`, `circle` or `diamond`. Shapes cannot be
+turned yet.
 
 ## Rules for input
 

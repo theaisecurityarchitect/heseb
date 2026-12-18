@@ -16,7 +16,7 @@ use crate::model::{ErrorStyle, SparkKind, When};
 use crate::addr::{CellRef, Range};
 use crate::build::{
     ChartRange, Content, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanLink, PlanSeries,
-    PlanSheet, PlanTable, PlanTextBox, PlanTheme, SeriesName, label_places,
+    PlanShape, PlanSheet, PlanTable, PlanTextBox, PlanTheme, SeriesName, label_places,
 };
 use crate::color::Color;
 use crate::formula::Value;
@@ -1129,9 +1129,7 @@ impl Writer<'_> {
             let d = taken.next(im.at);
             ws.insert_image_with_offset(im.at.row, im.at.col as u16, &image, d, d)?;
         }
-        let mut taken = Places::default();
-        for t in &s.text_boxes {
-            let d = taken.next(t.at);
+        for (t, d, _) in boxes(s) {
             let shape = text_box(&plan.theme, t);
             ws.insert_shape_with_offset(t.at.row, t.at.col as u16, &shape, d, d)?;
         }
@@ -1268,11 +1266,28 @@ fn custom_filter(
     }
 }
 
+/// The text boxes and shapes of a sheet in the order the writer puts them,
+/// with how far each is moved inside its cell.
+fn boxes(s: &PlanSheet) -> Vec<(&PlanTextBox, u32, Option<&PlanShape>)> {
+    let mut taken = Places::default();
+    let mut out: Vec<_> = s
+        .text_boxes
+        .iter()
+        .map(|t| (t, None))
+        .chain(s.shapes.iter().map(|p| (&p.body, Some(p))))
+        .map(|(t, p)| (t, taken.next(t.at), p))
+        .collect();
+    out.sort_by_key(|(t, d, _)| (t.at.row, t.at.col, *d));
+    out
+}
+
 fn text_box(theme: &PlanTheme, t: &PlanTextBox) -> xl::Shape {
     let mut shape = xl::Shape::textbox()
         .set_text(&t.text)
-        .set_width(t.width)
-        .set_height(t.height);
+        // The writer takes nothing for its default. A level or upright line
+        // is put right afterwards.
+        .set_width(t.width.max(1))
+        .set_height(t.height.max(1));
     let mut font = xl::ShapeFont::new();
     if let Some(name) = &t.font {
         font = font.set_name(match name.as_str() {

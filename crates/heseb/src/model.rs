@@ -1185,6 +1185,63 @@ object! {
     required(text)
 }
 
+keyword! {
+    /// What the end of a line looks like.
+    pub enum LineEnd {
+        None = "none",
+        Arrow = "arrow",
+        Triangle = "triangle",
+        Circle = "circle",
+        Diamond = "diamond",
+    }
+}
+
+object! {
+    /// A shape that floats above the cells, with or without text inside, or a line.
+    pub struct Shape {
+        /// The shape: "rect", "rounded", "ellipse", "triangle", "diamond", "arrow_right", "arrow_left", "arrow_up", "arrow_down", "chevron", "pentagon", "star", "hexagon", "cloud", "callout", "heart", "plus", "pill", "line", or a name of DrawingML such as "flowChartDecision".
+        pub shape: String = "rect".to_owned(),
+        /// The text inside. Lines are parted by "\n".
+        pub text: String,
+        /// The cell its top left corner stands in, or in which a line starts. By default A1.
+        pub at: Option<String>,
+        /// Only for a line: the cell at whose top left corner it ends.
+        pub to: Option<String>,
+        /// The width in pixels, by default 240.
+        pub width: Option<f64>,
+        /// The height in pixels, by default 96, for a line 0.
+        pub height: Option<f64>,
+        /// The font family.
+        pub font: Option<String>,
+        /// The font size in points.
+        pub size: Option<f64>,
+        /// Whether the text is bold.
+        pub bold: bool,
+        /// Whether the text is italic.
+        pub italic: bool,
+        /// Whether the text is underlined.
+        pub underline: bool,
+        /// The colour of the text.
+        pub color: Option<Color>,
+        /// The colour inside. By default one can see through.
+        pub fill: Option<Paint>,
+        /// The colour of the line around, or of the line itself, or false for none. By default a shape without a fill has a thin line.
+        pub line: Option<Paint>,
+        /// The width of the line in points, from 0.25 to 100.
+        pub line_width: Option<f64>,
+        /// How the line is broken: "solid", "dotted", "dashed", "dash-dotted", "long-dashed".
+        pub dash: Option<String>,
+        /// Only for a line: what its start looks like.
+        pub start: LineEnd,
+        /// Only for a line: what its end looks like.
+        pub end: LineEnd,
+        /// Where the text stands in the shape. By default in its middle.
+        pub align: Option<crate::style::Align>,
+        /// A description for people who cannot see the shape.
+        pub alt: Option<String>,
+    }
+}
+
 /// Whether and how a sheet is hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Hidden {
@@ -1240,6 +1297,8 @@ object! {
         pub images: Vec<Image>,
         /// Boxes with text that float above the cells.
         pub text_boxes: Vec<TextBox>,
+        /// Shapes and lines that float above the cells.
+        pub shapes: Vec<Shape>,
         /// Pivot tables.
         pub pivots: Vec<Pivot>,
         /// Rules for what people may type into cells.

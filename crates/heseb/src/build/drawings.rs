@@ -1,8 +1,9 @@
 //! Pictures and text boxes: what floats above the cells.
 
 use super::*;
+use crate::color::ThemeColor;
 use crate::files::{self, FileBytes, ImageFormat};
-use crate::model::{Image, Paint, TextBox};
+use crate::model::{Image, LineEnd, Paint, Shape, TextBox};
 use crate::style::{HAlign, VAlign};
 
 /// A checked picture.
@@ -23,6 +24,137 @@ pub struct PlanImage {
     /// Where a click leads.
     pub link: Option<PlanLink>,
 }
+
+/// How a line is broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(missing_docs)]
+pub enum Dash {
+    #[default]
+    Solid,
+    Dotted,
+    Dashed,
+    DashDotted,
+    LongDashed,
+}
+
+/// A checked shape or line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanShape {
+    /// The name of the shape in DrawingML.
+    pub preset: &'static str,
+    /// Whether its ends are as round as can be.
+    pub pill: bool,
+    /// Its place, size, look and text. For a line, the corner is the first
+    /// of the two cells across and down.
+    pub body: PlanTextBox,
+    /// For a line to a cell, the last of the two cells across and down.
+    pub to: Option<CellRef>,
+    /// Whether a line runs from right to left.
+    pub flip_h: bool,
+    /// Whether a line runs upwards.
+    pub flip_v: bool,
+    /// How its line is broken.
+    pub dash: Dash,
+    /// What the start of a line looks like.
+    pub start: LineEnd,
+    /// What its end looks like.
+    pub end: LineEnd,
+}
+
+/// The shapes with a word of their own.
+const SHAPES: [(&str, &str); 19] = [
+    ("rect", "rect"),
+    ("rounded", "roundRect"),
+    ("ellipse", "ellipse"),
+    ("triangle", "triangle"),
+    ("diamond", "diamond"),
+    ("arrow_right", "rightArrow"),
+    ("arrow_left", "leftArrow"),
+    ("arrow_up", "upArrow"),
+    ("arrow_down", "downArrow"),
+    ("chevron", "chevron"),
+    ("pentagon", "homePlate"),
+    ("star", "star5"),
+    ("hexagon", "hexagon"),
+    ("cloud", "cloud"),
+    ("callout", "wedgeRoundRectCallout"),
+    ("heart", "heart"),
+    ("plus", "plus"),
+    ("pill", "roundRect"),
+    ("line", "line"),
+];
+
+/// Other shapes, by their names in DrawingML.
+const PRESETS: &[&str] = &[
+    "bentArrow",
+    "bevel",
+    "blockArc",
+    "bracePair",
+    "bracketPair",
+    "can",
+    "circularArrow",
+    "cloudCallout",
+    "cube",
+    "donut",
+    "flowChartAlternateProcess",
+    "flowChartCollate",
+    "flowChartConnector",
+    "flowChartDecision",
+    "flowChartDelay",
+    "flowChartDisplay",
+    "flowChartDocument",
+    "flowChartExtract",
+    "flowChartInputOutput",
+    "flowChartInternalStorage",
+    "flowChartMagneticDisk",
+    "flowChartMagneticDrum",
+    "flowChartMagneticTape",
+    "flowChartManualInput",
+    "flowChartManualOperation",
+    "flowChartMerge",
+    "flowChartMultidocument",
+    "flowChartOffpageConnector",
+    "flowChartOnlineStorage",
+    "flowChartOr",
+    "flowChartPredefinedProcess",
+    "flowChartPreparation",
+    "flowChartProcess",
+    "flowChartPunchedCard",
+    "flowChartPunchedTape",
+    "flowChartSort",
+    "flowChartSummingJunction",
+    "flowChartTerminator",
+    "foldedCorner",
+    "frame",
+    "leftBrace",
+    "leftBracket",
+    "leftRightArrow",
+    "lightningBolt",
+    "moon",
+    "noSmoking",
+    "notchedRightArrow",
+    "octagon",
+    "parallelogram",
+    "quadArrow",
+    "ribbon",
+    "ribbon2",
+    "rightBrace",
+    "rightBracket",
+    "rtTriangle",
+    "smileyFace",
+    "star12",
+    "star4",
+    "star6",
+    "star8",
+    "stripedRightArrow",
+    "sun",
+    "trapezoid",
+    "upDownArrow",
+    "uturnArrow",
+    "wave",
+    "wedgeEllipseCallout",
+    "wedgeRectCallout",
+];
 
 /// A checked text box.
 #[derive(Debug, Clone, PartialEq)]
@@ -268,6 +400,154 @@ impl Builder<'_> {
         })
     }
 
+    fn shape(&mut self, s: &Shape, path: &str) -> Option<PlanShape> {
+        let word = s.shape.trim();
+        let plain = word.to_ascii_lowercase().replace('-', "_");
+        let known = SHAPES.iter().find(|(w, _)| *w == plain).map(|(_, p)| *p);
+        let Some(preset) = known.or_else(|| PRESETS.iter().find(|p| **p == word).copied()) else {
+            let words: Vec<&str> = SHAPES
+                .iter()
+                .map(|(w, _)| *w)
+                .chain(PRESETS.iter().copied())
+                .collect();
+            let hint = suggest(word, &words).or_else(|| {
+                let own: Vec<&str> = SHAPES.iter().map(|(w, _)| *w).collect();
+                Some(format!("one of {}", own.join(", ")))
+            });
+            self.err(
+                &format!("{path}/shape"),
+                format!("\"{word}\" is not a shape"),
+                hint,
+            );
+            return None;
+        };
+        let is_line = preset == "line";
+        if is_line && (!s.text.is_empty() || s.fill.is_some()) {
+            self.err(
+                path,
+                "a line has no text and no fill",
+                Some("put the text into a text box beside it".into()),
+            );
+            return None;
+        }
+        if !is_line && (s.to.is_some() || s.start != LineEnd::None || s.end != LineEnd::None) {
+            self.err(
+                path,
+                "only a line has \"to\", \"start\" and \"end\"",
+                Some("for a broad arrow use a shape such as \"arrow_right\"".into()),
+            );
+            return None;
+        }
+        if s.to.is_some() && (s.width.is_some() || s.height.is_some()) {
+            self.err(
+                path,
+                "a line ends at \"to\", or it has \"width\" and \"height\", not both",
+                None,
+            );
+            return None;
+        }
+        let dash = match &s.dash {
+            None => Dash::Solid,
+            Some(d) => match d.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+                "solid" => Dash::Solid,
+                "dotted" => Dash::Dotted,
+                "dashed" => Dash::Dashed,
+                "dash-dotted" => Dash::DashDotted,
+                "long-dashed" => Dash::LongDashed,
+                other => {
+                    let hint = suggest(
+                        other,
+                        &["solid", "dotted", "dashed", "dash-dotted", "long-dashed"],
+                    );
+                    self.err(
+                        &format!("{path}/dash"),
+                        format!("\"{d}\" is not a way to break a line"),
+                        hint,
+                    );
+                    return None;
+                }
+            },
+        };
+        let (width, height) = (
+            s.width.unwrap_or(240.0),
+            s.height.unwrap_or(if is_line { 0.0 } else { 96.0 }),
+        );
+        if is_line {
+            let good = |x: f64| (0.0..=MAX_SIDE).contains(&x);
+            if !good(width) || !good(height) || width + height < 1.0 {
+                self.err(
+                    path,
+                    format!(
+                        "a line runs up to {MAX_SIDE} pixels across and down, and at least one"
+                    ),
+                    None,
+                );
+                return None;
+            }
+        }
+        // Without a fill a shape has a thin line, so that one can see it.
+        let seen = s.fill.is_some_and(|f| f != Paint::None);
+        let line = s.line.or(Some(
+            if seen && s.line_width.is_none() && s.dash.is_none() {
+                Paint::None
+            } else {
+                Paint::Color(Color::Theme(ThemeColor::Text, 0))
+            },
+        ));
+        let mut body = self.text_box(
+            &TextBox {
+                text: s.text.clone(),
+                at: s.at.clone(),
+                width: if is_line { width.max(8.0) } else { width },
+                height: if is_line { height.max(8.0) } else { height },
+                font: s.font.clone(),
+                size: s.size,
+                bold: s.bold,
+                italic: s.italic,
+                underline: s.underline,
+                color: s.color,
+                fill: s.fill.or(Some(Paint::None)),
+                line,
+                line_width: s.line_width,
+                align: s.align,
+                alt: s.alt.clone(),
+            },
+            path,
+        )?;
+        if is_line {
+            (body.width, body.height) = (width.round() as u32, height.round() as u32);
+        }
+        body.align = body.align.or(Some(HAlign::Center));
+        body.valign = body.valign.or(Some(VAlign::Middle));
+        let (mut to, mut flip_h, mut flip_v) = (None, false, false);
+        if s.to.is_some() {
+            let end = self.origin(s.to.as_deref(), &format!("{path}/to"))?;
+            let from = body.at;
+            if end == from {
+                self.err(
+                    &format!("{path}/to"),
+                    "the line ends in the cell it starts in",
+                    None,
+                );
+                return None;
+            }
+            (flip_h, flip_v) = (end.col < from.col, end.row < from.row);
+            body.at = CellRef::new(from.row.min(end.row), from.col.min(end.col));
+            to = Some(CellRef::new(from.row.max(end.row), from.col.max(end.col)));
+        }
+        Some(PlanShape {
+            preset,
+            pill: plain == "pill",
+            body,
+            to,
+            flip_h,
+            flip_v,
+            dash,
+            start: s.start,
+            end: s.end,
+        })
+    }
+
     pub(super) fn sheet_drawings(&mut self, si: usize) {
         let wb = self.wb;
         let sheet = &wb.sheets[si];
@@ -289,6 +569,15 @@ impl Builder<'_> {
                 self.sheets[si].text_boxes.push(p);
             }
         }
+        for (i, s) in sheet.shapes.iter().enumerate() {
+            let path = format!("/sheets/{si}/shapes/{i}");
+            if !self.count_drawing(&path) {
+                return;
+            }
+            if let Some(p) = self.shape(s, &path) {
+                self.sheets[si].shapes.push(p);
+            }
+        }
     }
 
     fn count_drawing(&mut self, path: &str) -> bool {
@@ -297,7 +586,7 @@ impl Builder<'_> {
             self.err(
                 path,
                 format!(
-                    "a workbook has up to {} pictures and text boxes",
+                    "a workbook has up to {} pictures, text boxes and shapes",
                     self.limits.drawings
                 ),
                 None,

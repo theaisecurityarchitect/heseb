@@ -50,7 +50,8 @@ An item is ticked when it works, is tested and is documented.
 - [x] Charts in the colours of a theme of one's own
 - [ ] Charts seen drawn in Excel (so far their XML is checked, not their picture)
 - [x] Pictures (PNG, JPEG, GIF, BMP) and text boxes
-- [ ] Other shapes: lines, arrows, rectangles, ovals
+- [x] Other shapes: lines, arrows, rectangles, ovals and more, with text
+- [ ] Shapes turned by an angle
 
 ## 6. Printing and protection
 - [x] Page setup, print areas, repeated titles, headers and footers, page breaks
