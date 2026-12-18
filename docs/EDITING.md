@@ -41,7 +41,7 @@ A program reads this before it writes its changes.
 ```
 
 `heseb` is the version of the format and must be 1. Everything else is
-optional. A key Heseb does not know is an error, with a suggestion.
+optional, also `tables`. A key Heseb does not know is an error, with a suggestion.
 
 ### Content
 
@@ -88,6 +88,40 @@ into `F4`.
 The name must stand for one cell, written with `$` as Excel does. A name
 without `$` means another cell for every cell that uses it.
 
+### `tables`: rows added to a table
+
+```json
+{ "heseb": 1, "tables": { "Sales": { "add": [
+  ["Desk", 320],
+  { "Item": "Chair", "Price": 140 }
+] } } }
+```
+
+A row is an array in the order of the columns, or an object by column name.
+Columns left out, or `null`, stay empty. A calculated column fills itself: its
+cells are left out or `null`.
+
+- The rows go below the last row of data. Rows at the end of the table that
+  hold nothing but formulas are filled first, so a template may have a table
+  with one empty row.
+- New cells look as those of the last row of data. Where that row has a
+  formula, the new rows carry it on. In a column of dates, a text such as
+  `"2026-01-31"` becomes a date.
+- The totals row moves down.
+- What names all the data rows of the table by place follows the table, such
+  as `B2:B9` or the totals cell `B10`: formulas, defined names, the printed
+  area, conditional formats, rules for input, links, charts, sparklines and
+  the sources of pivot tables. A reference to some of the rows stays as it
+  is. So does, with a warning, one that takes in cells beside the table as
+  well, such as `A2:H9` for a table in `A1:E9`.
+- Inside the rows of data only references with `$` before the last row
+  follow. `SUM(B$2:B9)` in row 9 is a sum up to its own row and stays one.
+
+The cells below the table have to be empty, as many rows as it grows.
+Nothing else moves: Heseb does not push the rest of the sheet down. A
+chart or picture that lies there stays, and a warning says that it covers
+the new rows. A filter that hides rows is not applied to the new ones.
+
 ### `now`
 
 The moment `NOW()` and `TODAY()` give. Without it, formulas that ask for the
@@ -130,7 +164,7 @@ are hidden in the file; a change does not hide or show rows, also where a
 filter would. The price: after step 3 some cells may be empty in
 programs that do not calculate, until the file has been opened and saved in
 Excel. Heseb names those cells in a warning, and the report of `edit --json`
-counts them: `changed`, `recalculated`, `unchecked`,
+counts them: `changed`, `rows_added`, `recalculated`, `unchecked`,
 `kept`, `left_to_excel`.
 
 New formulas are checked as in a new workbook: unknown functions, missing
@@ -143,6 +177,9 @@ sheets and names, and formulas that need their own result are errors.
 - A cell of a data table (what-if analysis).
 - A new text for the header of a column of a table.
 - A new formula whose result fills several cells.
+- Rows for a table that has no room below it: cells with content, merged
+  cells, another table, or cells a formula fills. The same holds if a cell of
+  its totals row has a note.
 - Files with a sheet whose rows or cells are out of order, files in which
   one part is two things, and files that are not well-formed. Heseb does not repair files.
 - Files protected with a password to open them.
@@ -151,8 +188,8 @@ sheets and names, and formulas that need their own result are errors.
 
 - Placeholders such as `{{customer}}` are not filled yet. They will follow
   the words for data and templates that all sister projects share.
-- Rows cannot be added to or removed from tables, and sheets cannot be
-  added, removed or renamed.
+- Rows cannot be removed from tables or put in between, and what stands
+  below a table is not moved. Sheets cannot be added, removed or renamed.
 - Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the
   file and reads the cells again. The same holds for pivot tables.

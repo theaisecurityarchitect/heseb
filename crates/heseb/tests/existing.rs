@@ -910,3 +910,324 @@ fn a_cell_is_set_once() {
     assert!(got.contains("B3 is set twice"), "{got}");
     assert_eq!(got.lines().count(), 1, "{got}");
 }
+
+const ORDERS: &str = r##"<row r="1"><c r="A1" t="inlineStr"><is><t>Orders</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Item</t></is></c><c r="B2" t="inlineStr"><is><t>Net</t></is></c><c r="C2" t="inlineStr"><is><t>Gross</t></is></c><c r="D2" t="inlineStr"><is><t>Sum</t></is></c></row><row r="3"><c r="A3" s="1" t="inlineStr"><is><t>Desk</t></is></c><c r="B3"><v>10</v></c><c r="C3"><f t="shared" ref="C3:C4" si="0">B3*2</f><v>20</v></c><c r="D3"><f>SUM(B$3:B3)</f><v>10</v></c><c r="F3"><f>SUM(B3:B4)</f><v>30</v></c></row><row r="4"><c r="A4" s="1" t="inlineStr"><is><t>Chair</t></is></c><c r="B4"><v>20</v></c><c r="C4"><f t="shared" si="0"/><v>40</v></c><c r="D4"><f>SUM(B$3:B4)</f><v>30</v></c><c r="F4"><f>B5*2</f><v>60</v></c><c r="G4"><f>B4</f><v>20</v></c></row><row r="5"><c r="A5" t="inlineStr"><is><t>All</t></is></c><c r="B5" s="1"><f>SUBTOTAL(109,Orders[Net])</f><v>30</v></c><c r="C5"><f>SUM(C3:C4)</f><v>60</v></c><c r="F5"><f>ROWS(Orders[Net])</f><v>2</v></c></row><row r="9"><c r="A9" t="inlineStr"><is><t>below</t></is></c></row>"##;
+
+const ORDERS_TABLE: &str = r##"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Orders" displayName="Orders" ref="A2:D5" totalsRowCount="1"><autoFilter ref="A2:D4"/><sortState ref="A3:D4"><sortCondition ref="B3:B4"/></sortState><tableColumns count="4"><tableColumn id="1" name="Item" totalsRowLabel="All"/><tableColumn id="2" name="Net" totalsRowFunction="sum"/><tableColumn id="3" name="Gross" totalsRowFunction="custom"><calculatedColumnFormula>B3*2</calculatedColumnFormula><totalsRowFormula>SUM(C3:C4)</totalsRowFormula></tableColumn><tableColumn id="4" name="Sum"/></tableColumns></table>"##;
+
+const ORDERS_RULES: &str = r##"<conditionalFormatting sqref="B3:B4"><cfRule type="expression" priority="1"><formula>B3&gt;AVERAGE($B$3:$B$4)</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="A3:G4"><cfRule type="expression" priority="2"><formula>$B3&gt;5</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="B5:C5"><cfRule type="expression" priority="3"><formula>B5&gt;5</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="G9"><formula1>$A$3:$A$4</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="A5" location="A1"/></hyperlinks>"##;
+
+/// The workbook with a table on the second sheet.
+fn with_table(rows: &str, table: &str, rules: &str) -> Vec<u8> {
+    with_table_and(rows, table, rules, &[])
+}
+
+fn with_table_and(rows: &str, table: &str, rules: &str, more: &[(&str, &str)]) -> Vec<u8> {
+    let mut parts = excel_parts(fixture::CT_BOOK, fixture::SHEET1);
+    for p in &mut parts {
+        let text = String::from_utf8_lossy(&p.1).into_owned();
+        match p.0.as_str() {
+            "[Content_Types].xml" => {
+                p.1 = text
+                    .replace("</Types>", r#"<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>"#)
+                    .into_bytes();
+            }
+            "xl/worksheets/sheet2.xml" => {
+                p.1 = format!(
+                    r#"<worksheet xmlns="{}" xmlns:r="{}"><dimension ref="A1:G9"/><sheetData>{rows}</sheetData>{rules}<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
+                    fixture::MAIN, fixture::REL
+                )
+                .into_bytes();
+            }
+            "xl/workbook.xml" => {
+                p.1 = text
+                    .replace("</definedNames>", "<definedName name=\"Nets\">Data!$B$3:$B$4</definedName><definedName name=\"Total\">Data!$B$5</definedName><definedName name=\"_xlnm.Print_Area\" localSheetId=\"1\">Data!$A$1:$G$5</definedName></definedNames>")
+                    .into_bytes();
+            }
+            _ => {}
+        }
+    }
+    parts.push((
+        "xl/worksheets/_rels/sheet2.xml.rels".into(),
+        format!(
+            r#"<Relationships xmlns="{}"><Relationship Id="rId1" Type="{}/table" Target="../tables/table1.xml"/><Relationship Id="rId2" Type="{}/comments" Target="../comments1.xml"/></Relationships>"#,
+            fixture::PKG_REL, fixture::REL, fixture::REL
+        )
+        .into_bytes(),
+    ));
+    parts.push(("xl/tables/table1.xml".into(), table.as_bytes().to_vec()));
+    for (name, content) in more {
+        parts.push(((*name).into(), content.as_bytes().to_vec()));
+    }
+    zip_of(&parts)
+}
+
+#[test]
+fn rows_are_added_to_a_table() {
+    let chart = r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:f>Data!$B$3:$B$4</c:f><c:f>Data!$B$2</c:f><c:f>Invoice!$B$3:$B$4</c:f></c:chart>"#;
+    let file = with_table_and(
+        ORDERS,
+        ORDERS_TABLE,
+        ORDERS_RULES,
+        &[("xl/charts/chart1.xml", chart)],
+    );
+    let done = change(
+        &file,
+        r#"{ "heseb": 1, "tables": { "orders": { "add": [["Lamp", 5], { "Net": 7, "Item": "Shelf" }] } } }"#,
+    );
+    assert_eq!(
+        (done.rows_added, done.left_to_excel),
+        (2, 0),
+        "{:?}",
+        done.warnings
+    );
+    let parts = unzip(&done.xlsx);
+    let sheet = text(&parts, "xl/worksheets/sheet2.xml");
+    let is = |at: &str, xml: &str| assert_eq!(cell(&sheet, at), xml);
+    // The new rows, with the looks and the formulas of the row above.
+    is(
+        "A5",
+        r#"<c r="A5" s="1" t="inlineStr"><is><t xml:space="preserve">Lamp</t></is></c>"#,
+    );
+    is("B6", r#"<c r="B6"><v>7</v></c>"#);
+    is("C5", r#"<c r="C5"><f>B5*2</f><v>10</v></c>"#);
+    is("C6", r#"<c r="C6"><f>B6*2</f><v>14</v></c>"#);
+    is("D6", r#"<c r="D6"><f>SUM(B$3:B6)</f><v>42</v></c>"#);
+    // The formulas of the old rows are as they were.
+    is("D4", r#"<c r="D4"><f>SUM(B$3:B4)</f><v>30</v></c>"#);
+    is("C4", r#"<c r="C4"><f t="shared" si="0"/><v>40</v></c>"#);
+    // The totals row has moved.
+    is("A7", r#"<c r="A7" t="inlineStr"><is><t>All</t></is></c>"#);
+    is(
+        "B7",
+        r#"<c r="B7" s="1"><f>SUBTOTAL(109,Orders[Net])</f><v>42</v></c>"#,
+    );
+    is("C7", r#"<c r="C7"><f>SUM(C3:C6)</f><v>84</v></c>"#);
+    // Formulas beside the table follow it.
+    is("F3", r#"<c r="F3"><f>SUM(B3:B6)</f><v>42</v></c>"#);
+    is("F4", r#"<c r="F4"><f>B7*2</f><v>84</v></c>"#);
+    is("G4", r#"<c r="G4"><f>B4</f><v>20</v></c>"#);
+    is("F5", r#"<c r="F5"><f>ROWS(Orders[Net])</f><v>4</v></c>"#);
+    assert!(
+        sheet.contains(r#"<conditionalFormatting sqref="B3:B6">"#),
+        "{sheet}"
+    );
+    assert!(
+        sheet.contains("<formula>B3&gt;AVERAGE($B$3:$B$6)</formula>"),
+        "{sheet}"
+    );
+    assert!(sheet.contains(r#"sqref="A3:G4 A5:D6""#), "{sheet}");
+    assert!(sheet.contains(r#"sqref="B7:C7""#), "{sheet}");
+    assert!(sheet.contains("<formula>B7&gt;5</formula>"), "{sheet}");
+    assert!(sheet.contains("<formula1>$A$3:$A$6</formula1>"), "{sheet}");
+    assert!(
+        sheet.contains(r#"<hyperlink location="A1" ref="A7"/>"#),
+        "{sheet}"
+    );
+    let table = text(&parts, "xl/tables/table1.xml");
+    for part in [
+        r#"ref="A2:D7""#,
+        r#"<autoFilter ref="A2:D6"/>"#,
+        r#"<sortState ref="A3:D6"><sortCondition ref="B3:B6"/>"#,
+        "<calculatedColumnFormula>B3*2<",
+        "<totalsRowFormula>SUM(C3:C6)<",
+    ] {
+        assert!(table.contains(part), "{part}: {table}");
+    }
+    let book = text(&parts, "xl/workbook.xml");
+    assert!(book.contains(">Data!$B$3:$B$6<"), "{book}");
+    assert!(book.contains(">Data!$B$7<"), "{book}");
+    assert!(book.contains(">Data!$A$1:$G$7<"), "{book}");
+    let chart = text(&parts, "xl/charts/chart1.xml");
+    assert!(
+        chart.contains("<c:f>Data!$B$3:$B$6</c:f><c:f>Data!$B$2</c:f><c:f>Invoice!$B$3:$B$4</c:f>"),
+        "{chart}"
+    );
+    // The file that was written can be changed again.
+    let again = change(
+        &done.xlsx,
+        r#"{ "heseb": 1, "tables": { "Orders": { "add": [["Sofa", 8]] } }, "cells": { "Data": { "B3": 0 } } }"#,
+    );
+    let sheet = text(&unzip(&again.xlsx), "xl/worksheets/sheet2.xml");
+    assert_eq!(
+        cell(&sheet, "B8"),
+        r#"<c r="B8" s="1"><f>SUBTOTAL(109,Orders[Net])</f><v>40</v></c>"#
+    );
+}
+
+#[test]
+fn empty_rows_of_a_table_are_filled_first() {
+    let rows = ORDERS
+        .replace("<t>Chair</t>", "<t></t>")
+        .replace(r#"<c r="B4"><v>20</v></c>"#, r#"<c r="B4" s="1"/>"#)
+        // The results of the file with the empty row.
+        .replace(
+            r#"<f t="shared" si="0"/><v>40<"#,
+            r#"<f t="shared" si="0"/><v>0<"#,
+        )
+        .replace("<f>SUM(B$3:B4)</f><v>30<", "<f>SUM(B$3:B4)</f><v>10<")
+        .replace("<f>SUM(B3:B4)</f><v>30<", "<f>SUM(B3:B4)</f><v>10<")
+        .replace("<f>B5*2</f><v>60<", "<f>B5*2</f><v>20<")
+        .replace("<f>B4</f><v>20<", "<f>B4</f><v>0<")
+        .replace("Orders[Net])</f><v>30<", "Orders[Net])</f><v>10<")
+        .replace("<f>SUM(C3:C4)</f><v>60<", "<f>SUM(C3:C4)</f><v>20<");
+    let file = with_table(&rows, ORDERS_TABLE, "");
+    let done = change(
+        &file,
+        r#"{ "heseb": 1, "tables": { "Orders": { "add": [["Lamp", 5]] } } }"#,
+    );
+    let parts = unzip(&done.xlsx);
+    let sheet = text(&parts, "xl/worksheets/sheet2.xml");
+    assert_eq!(cell(&sheet, "B4"), r#"<c r="B4" s="1"><v>5</v></c>"#);
+    assert!(cell(&sheet, "C4").contains("<v>10</v>"), "{sheet}");
+    assert!(cell(&sheet, "B5").contains("<v>15</v>"), "{sheet}");
+    assert!(text(&parts, "xl/tables/table1.xml").contains(r#"ref="A2:D5""#));
+    let done = change(
+        &file,
+        r#"{ "heseb": 1, "tables": { "Orders": { "add": [["Lamp", 5], ["Sofa", 6]] } } }"#,
+    );
+    let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    assert_eq!(
+        cell(&sheet, "B5"),
+        r#"<c r="B5"><v>6</v></c>"#.replace("\"B5\"", "\"B5\" s=\"1\"")
+    );
+    assert!(cell(&sheet, "B6").contains("<v>21</v>"), "{sheet}");
+}
+
+#[test]
+fn dates_in_new_rows_of_a_table() {
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Day</t></is></c></row><row r="2"><c r="A2" s="1"><v>46000</v></c></row>"#;
+    let table = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Days" displayName="Days" ref="A1:A2"><tableColumns count="1"><tableColumn id="1" name="Day"/></tableColumns></table>"#;
+    let file = with_table(rows, table, "");
+    let add = r#"{ "heseb": 1, "tables": { "Days": { "add": [[{ "date": "2026-01-31" }], ["2026-02-01"]] } } }"#;
+    let first = change(&file, add);
+    let sheet = text(&unzip(&first.xlsx), "xl/worksheets/sheet2.xml");
+    assert_eq!(cell(&sheet, "A3"), r#"<c r="A3" s="2"><v>46053</v></c>"#);
+    assert!(cell(&sheet, "A4").contains("2026-02-01"), "{sheet}");
+    // Now the column ends with a date, and a text that is one becomes one.
+    let one = change(&file, &add.replace(r#", ["2026-02-01"]"#, ""));
+    let two = change(
+        &one.xlsx,
+        r#"{ "heseb": 1, "tables": { "Days": { "add": [["2026-02-01"], ["soon"]] } } }"#,
+    );
+    let sheet = text(&unzip(&two.xlsx), "xl/worksheets/sheet2.xml");
+    assert_eq!(cell(&sheet, "A4"), r#"<c r="A4" s="2"><v>46054</v></c>"#);
+    assert!(
+        two.warnings
+            .iter()
+            .any(|w| w.message.contains("not a date")),
+        "{:?}",
+        two.warnings
+    );
+}
+
+#[test]
+fn rows_that_cannot_be_added() {
+    let file = with_table(ORDERS, ORDERS_TABLE, "");
+    let says = |file: &[u8], tables: &str, more: &str, what: &str| {
+        let got = problems(
+            file,
+            &format!(r#"{{ "heseb": 1, "tables": {tables}{more} }}"#),
+        );
+        assert!(got.contains(what), "{what}: {got}");
+    };
+    let one = r#"{ "Orders": { "add": [["a", 1]] } }"#;
+    says(
+        &file,
+        r#"{ "Order": { "add": [[1]] } }"#,
+        "",
+        "no table \"Order\"",
+    );
+    says(
+        &file,
+        r#"{ "Orders": { "add": [[1]] }, "orders": { "add": [[1]] } }"#,
+        "",
+        "named twice",
+    );
+    says(
+        &file,
+        r#"{ "Orders": { "add": [{ "Nett": 1 }] } }"#,
+        "",
+        "no column \"Nett\"",
+    );
+    says(
+        &file,
+        r#"{ "Orders": { "add": [[1, 2, 3]] } }"#,
+        "",
+        "calculated by its formula",
+    );
+    says(
+        &file,
+        r#"{ "Orders": { "add": [[1, 2, null, null, 5]] } }"#,
+        "",
+        "has 5 cells",
+    );
+    says(&file, r#"{ "Orders": { "add": [7] } }"#, "", "a row");
+    says(
+        &file,
+        one,
+        r#", "cells": { "Data": { "B6": 1 } }"#,
+        "B6 is taken by the rows",
+    );
+    let five = r#"{ "Orders": { "add": [[1], [1], [1], [1], [1]] } }"#;
+    says(&file, five, "", "A9, below the table");
+    let merged = with_table(
+        ORDERS,
+        ORDERS_TABLE,
+        r#"<mergeCells count="1"><mergeCell ref="D6:E7"/></mergeCells>"#,
+    );
+    says(&merged, one, "", "merged cells D6:E7");
+    let array = with_table(
+        &ORDERS.replace(
+            r#"<row r="9">"#,
+            r#"<row r="6"><c r="E6"><f t="array" ref="D6:E7">1+1</f><v>2</v></c></row><row r="9">"#,
+        ),
+        ORDERS_TABLE,
+        "",
+    );
+    says(&array, one, "", "that one formula fills");
+    let note = with_table_and(
+        ORDERS,
+        ORDERS_TABLE,
+        "",
+        &[(
+            "xl/comments1.xml",
+            r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><commentList><comment ref="B5" authorId="0"/></commentList></comments>"#,
+        )],
+    );
+    says(&note, one, "", "has a note");
+    let odd = with_table(&ORDERS.replace("SUM(B$3:B4)", "SUM((("), ORDERS_TABLE, "");
+    says(
+        &odd,
+        one,
+        "",
+        "cannot carry on the formula of the column \"Sum\"",
+    );
+}
+
+#[test]
+fn formulas_of_a_column_heseb_does_not_know_are_carried_on() {
+    let rows = ORDERS.replace("SUM(B$3:B4)", "CUBEVALUE(\"a\",B4)");
+    let done = change(
+        &with_table(&rows, ORDERS_TABLE, ""),
+        r#"{ "heseb": 1, "tables": { "Orders": { "add": [["a", 1]] } } }"#,
+    );
+    let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    assert_eq!(
+        cell(&sheet, "D5"),
+        r#"<c r="D5"><f>CUBEVALUE("a",B5)</f></c>"#
+    );
+    assert_eq!(
+        cell(&sheet, "D4"),
+        r#"<c r="D4"><f>CUBEVALUE("a",B4)</f><v>30</v></c>"#
+    );
+    assert_eq!(done.left_to_excel, 1);
+    // The same for one it does not calculate as the file says.
+    let rows = ORDERS.replace("<f>SUM(B$3:B4)</f><v>30</v>", "<f>SUM(B$3:B4)</f><v>31</v>");
+    let done = change(
+        &with_table(&rows, ORDERS_TABLE, ""),
+        r#"{ "heseb": 1, "tables": { "Orders": { "add": [["a", 1]] } } }"#,
+    );
+    let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    assert_eq!(cell(&sheet, "D5"), r#"<c r="D5"><f>SUM(B$3:B5)</f></c>"#);
+}

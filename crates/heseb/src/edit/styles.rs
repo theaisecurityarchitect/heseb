@@ -128,6 +128,27 @@ fn read(book: &mut Book<'_>) -> Result<Option<Read>, String> {
     }))
 }
 
+impl Read {
+    /// Whether the look with an index shows numbers as dates or times.
+    fn dates(&self, look: u32) -> bool {
+        let Some(span) = self.xfs.get(look as usize) else {
+            return false;
+        };
+        // The start tag of the look, and the format it names.
+        let mut r = Reader::new(&self.text[span.0..span.1]);
+        let Ok(Some((Token::Start { attrs, .. }, _))) = r.next_token() else {
+            return false;
+        };
+        let id = attr(attrs, "numFmtId")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        match self.codes.get(&id) {
+            Some(code) => is_date_format(code),
+            None => built_in_is_date(id),
+        }
+    }
+}
+
 impl StyleBook {
     pub(crate) fn new() -> Self {
         Self {
@@ -136,6 +157,21 @@ impl StyleBook {
             added: Vec::new(),
             plain: false,
         }
+    }
+
+    /// Whether a look shows numbers as dates or times.
+    pub(crate) fn shows_dates(
+        &mut self,
+        book: &mut Book<'_>,
+        look: Option<u32>,
+    ) -> Result<bool, String> {
+        if self.read.is_none() {
+            self.read = Some(read(book)?);
+        }
+        let Some(Some(styles)) = self.read.as_ref() else {
+            return Ok(false);
+        };
+        Ok(styles.dates(look.unwrap_or(0)))
     }
 
     /// The look for a cell that gets a date: `None` if the look it has
@@ -160,21 +196,8 @@ impl StyleBook {
             .xfs
             .get(old.unwrap_or(0) as usize)
             .map(|s| &styles.text[s.0..s.1]);
-        if let Some(base) = base {
-            // The start tag of the look, and the format it names.
-            let mut r = Reader::new(base);
-            if let Ok(Some((Token::Start { attrs, .. }, _))) = r.next_token() {
-                let id = attr(attrs, "numFmtId")
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                let shows_dates = match styles.codes.get(&id) {
-                    Some(code) => is_date_format(code),
-                    None => built_in_is_date(id),
-                };
-                if shows_dates {
-                    return Ok(None);
-                }
-            }
+        if styles.dates(old.unwrap_or(0)) {
+            return Ok(None);
         }
         let id = built_in(kind).to_string();
         let set = [("numFmtId", id.as_str()), ("applyNumberFormat", "1")];

@@ -62,6 +62,7 @@ An item is ticked when it works, is tested and is documented.
 
 ## 7. Templates and existing files
 - [ ] Placeholders in a given XLSX or XLTX filled, and its rows repeated, with data
-- [ ] Rows added to the tables of an existing XLSX
+- [x] Rows added to the tables of an existing XLSX, where there is room below them
+- [ ] What stands below a table moved down when it grows
 - [x] Change an existing XLSX by JSON instructions and leave everything else in it untouched
 - [x] Workbooks to start from, under `examples`: budget, invoice list, project plan, financial model, dashboard, report

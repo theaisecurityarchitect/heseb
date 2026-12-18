@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::addr::{CellRef, Range};
-use crate::book::{CellIx, RowIx, SheetData, SheetIndex};
+use crate::book::{CellIx, FormulaKind, RowIx, SheetData, SheetIndex};
 use crate::formula::Value;
 use crate::xml::{Attrs, Reader, Token, XmlError, escape_attr, escape_text, local, unescape};
 
@@ -25,6 +25,10 @@ pub enum Write {
     Explicit(String, Option<Value>),
     /// The same, with the stored result left as it is.
     Own(String),
+    /// The whole cell, as a file writes it.
+    Raw(String),
+    /// No cell.
+    Gone,
 }
 
 /// The new content of a cell.
@@ -126,6 +130,8 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
     let p = sheet.prefix.as_str();
     let mut out = String::with_capacity(96);
     match w {
+        Write::Raw(xml) => out.push_str(xml),
+        Write::Gone => return None,
         Write::Set { content, style } => {
             let style = style.or_else(|| old.and_then(|c| c.style));
             if matches!(content, Content::Blank) && style.is_none() {
@@ -208,6 +214,44 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
         }
     }
     Some(out)
+}
+
+/// A cell of the file written again at a place in the same column, with
+/// its look and its stored result, and with another formula if one is given.
+pub(super) fn cell_again(
+    sheet: &SheetIndex,
+    c: &CellIx,
+    at: CellRef,
+    formula: Option<&str>,
+) -> String {
+    let p = sheet.prefix.as_str();
+    let mut out = format!("<{p}c r=\"{at}\"");
+    copy_attrs(&mut out, sheet.slice(c.attrs), &["r"]);
+    let Some(f) = &c.formula else {
+        out.push_str(sheet.slice((c.attrs.1, c.span.1)));
+        return out;
+    };
+    out.push_str(sheet.slice((c.attrs.1, f.span.0)));
+    match &f.kind {
+        // Its cells are those of a range, or the cell itself.
+        FormulaKind::Array { range } => {
+            let range = match range {
+                Some(r) if r.area() > 1 => format!("{}:{}", r.first(), r.last()),
+                _ => at.to_string(),
+            };
+            let text = formula.unwrap_or(&f.text);
+            out.push_str(&format!(
+                "<{p}f t=\"array\" ref=\"{range}\">{}</{p}f>",
+                escape_text(text)
+            ));
+        }
+        _ => match formula {
+            Some(text) => out.push_str(&format!("<{p}f>{}</{p}f>", escape_text(text))),
+            None => out.push_str(sheet.slice(f.span)),
+        },
+    }
+    out.push_str(sheet.slice((f.span.1, c.span.1)));
+    out
 }
 
 fn row_xml(
@@ -411,6 +455,120 @@ pub fn remove_elements(
         }
     }
     if !changed {
+        return Ok(None);
+    }
+    out.push_str(&xml[copied..]);
+    Ok(Some(out))
+}
+
+/// An element handed to a change.
+pub(super) struct Element<'a> {
+    /// How deep it stands; the outermost has 0.
+    pub depth: usize,
+    /// Its name without prefix.
+    pub name: &'a str,
+    /// The name of the element around it, without prefix.
+    pub parent: &'a str,
+    /// Its attributes, as written.
+    pub attrs: &'a str,
+    /// Its text, as written, if it holds nothing else.
+    pub text: Option<&'a str>,
+}
+
+/// What becomes of an element.
+#[derive(Default)]
+pub(super) struct Change {
+    /// Attributes with new values.
+    pub attrs: Vec<(&'static str, String)>,
+    /// A new text.
+    pub text: Option<String>,
+    /// Whether what it holds is not looked at.
+    pub skip: bool,
+}
+
+impl Change {
+    pub(super) fn attr(name: &'static str, value: String) -> Self {
+        Self {
+            attrs: vec![(name, value)],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn text(text: Option<String>) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn skip() -> Self {
+        Self {
+            skip: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// A part with some elements changed. `None` if none was.
+pub(super) fn map_elements(
+    xml: &str,
+    f: &mut dyn FnMut(&Element<'_>) -> Change,
+) -> Result<Option<String>, XmlError> {
+    let mut r = Reader::new(xml);
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut open: Vec<&str> = Vec::new();
+    while let Some((t, span)) = r.next_token()? {
+        let (name, attrs, empty) = match t {
+            Token::Start { name, attrs, empty } => (name, attrs, empty),
+            Token::End { .. } => {
+                open.pop();
+                continue;
+            }
+            _ => continue,
+        };
+        let text = if empty {
+            None
+        } else {
+            let rest = &xml[span.end..];
+            rest.find('<')
+                .filter(|i| rest[*i..].starts_with("</"))
+                .map(|i| &rest[..i])
+        };
+        let change = f(&Element {
+            depth: open.len(),
+            name: local(name),
+            parent: open.last().copied().unwrap_or_default(),
+            attrs,
+            text,
+        });
+        if !change.attrs.is_empty() {
+            out.push_str(&xml[copied..span.start]);
+            out.push('<');
+            out.push_str(name);
+            let names: Vec<&str> = change.attrs.iter().map(|(k, _)| *k).collect();
+            copy_attrs(&mut out, attrs, &names);
+            for (k, v) in &change.attrs {
+                out.push_str(&format!(" {k}=\"{}\"", escape_attr(v)));
+            }
+            out.push_str(if empty { "/>" } else { ">" });
+            copied = span.end;
+        }
+        if let (Some(new), Some(old)) = (&change.text, text) {
+            out.push_str(&xml[copied..span.end]);
+            out.push_str(&escape_text(new));
+            copied = span.end + old.len();
+        }
+        if empty {
+            continue;
+        }
+        if change.skip {
+            r.skip_element()?;
+        } else {
+            open.push(local(name));
+        }
+    }
+    if copied == 0 {
         return Ok(None);
     }
     out.push_str(&xml[copied..]);

@@ -236,6 +236,7 @@ fn run() -> Result<ExitCode, String> {
                         let report = serde_json::json!({
                             "ok": true,
                             "changed": done.changed,
+                            "rows_added": done.rows_added,
                             "recalculated": done.recalculated,
                             "unchecked": done.unchecked,
                             "kept": done.kept,

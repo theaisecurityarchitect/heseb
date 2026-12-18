@@ -32,6 +32,7 @@ use crate::formula::{Value, parse};
 use crate::object;
 use crate::{Error, Limits, Problem, date};
 
+mod grow;
 pub mod patch;
 mod styles;
 
@@ -98,6 +99,45 @@ impl Decode for EditCellSpec {
     }
 }
 
+/// A row added to a table: its cells in the order of the columns, or by the
+/// names of the columns.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditRow {
+    /// Cells in the order of the columns.
+    List(Vec<EditCellSpec>),
+    /// Cells by the name of the column.
+    Map(BTreeMap<String, EditCellSpec>),
+}
+
+impl Decode for EditRow {
+    fn decode(v: &Json, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Json::Array(_) => Vec::<EditCellSpec>::decode(v, cx).map(Self::List),
+            Json::Object(_) => BTreeMap::<String, EditCellSpec>::decode(v, cx).map(Self::Map),
+            _ => {
+                cx.expected("a row: an array of cells, or an object by column name", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Json {
+        let c = EditCellSpec::schema(defs);
+        json!({
+            "description": "A row of a table: cells in the order of the columns, or an object by column name. Columns left out stay empty or take the formula of the column.",
+            "anyOf": [{ "type": "array", "items": c }, { "type": "object", "additionalProperties": c }]
+        })
+    }
+}
+
+object! {
+    /// What to change in a table.
+    pub struct EditTable {
+        /// Rows to add below the last row of data: [["Desk", 320], { "Item": "Chair", "Price": 140 }].
+        pub add: Vec<EditRow>,
+    }
+}
+
 object! {
     /// What to change in an existing workbook.
     pub struct Edit {
@@ -107,6 +147,8 @@ object! {
         pub cells: BTreeMap<String, BTreeMap<String, EditCellSpec>>,
         /// New content for the cells defined names stand for: { "TaxRate": 0.19 }.
         pub names: BTreeMap<String, EditCellSpec>,
+        /// Rows to add to tables, by the name of the table: { "Sales": { "add": [["Desk", 320]] } }.
+        pub tables: BTreeMap<String, EditTable>,
         /// The moment NOW() and TODAY() give, such as "2026-01-31T14:30:00". Without it formulas that ask for the time are left to Excel.
         pub now: Option<String>,
     }
@@ -134,6 +176,8 @@ pub struct Edited {
     pub warnings: Vec<Problem>,
     /// The cells that got new content.
     pub changed: usize,
+    /// The rows added to tables.
+    pub rows_added: usize,
     /// The formulas whose stored results were worked out again.
     pub recalculated: usize,
     /// The formulas Heseb calculated though the file had no result to
@@ -189,6 +233,19 @@ struct SetOp {
     body: Body,
     date: Option<DateKind>,
     path: Arc<str>,
+    /// For a cell of a row added to a table: the look it takes.
+    look: Option<Option<u32>>,
+    /// The cell a formula was carried on from.
+    from: Option<Source>,
+}
+
+/// Where the formula of a new row of a table comes from.
+#[derive(Debug, Clone, Copy)]
+struct Source {
+    /// The cell, if the formula stands in one.
+    cell: Option<Key>,
+    /// Whether it is calculated as an array formula.
+    array: bool,
 }
 
 type Key = (usize, u32, u32);
@@ -427,6 +484,8 @@ impl Work<'_, '_> {
                 body: Body::Blank,
                 date: None,
                 path: path_arc,
+                look: None,
+                from: None,
             }),
             EditCellSpec::Value(v) => {
                 let body = plain(self, v)?;
@@ -434,6 +493,8 @@ impl Work<'_, '_> {
                     body,
                     date: None,
                     path: path_arc,
+                    look: None,
+                    from: None,
                 })
             }
             EditCellSpec::Full(c) => {
@@ -571,6 +632,8 @@ impl Work<'_, '_> {
                     body,
                     date,
                     path: path_arc,
+                    look: None,
+                    from: None,
                 })
             }
         }
@@ -998,12 +1061,12 @@ impl Work<'_, '_> {
             }
         }
         if changed {
-            let ops: Vec<(Key, Body, Arc<str>)> = self
+            let ops: Vec<(Key, Body, Arc<str>, Option<Source>)> = self
                 .ops
                 .iter()
-                .map(|(k, op)| (*k, op.body.clone(), Arc::clone(&op.path)))
+                .map(|(k, op)| (*k, op.body.clone(), Arc::clone(&op.path), op.from))
                 .collect();
-            for (key, body, path) in ops {
+            for (key, body, path, from) in ops {
                 if self.problems.len() >= 100 {
                     break;
                 }
@@ -1013,6 +1076,29 @@ impl Work<'_, '_> {
                     Body::Value(v) => eng.set_value(key.0 as u32, cell, v),
                     Body::Formula(e) => {
                         let table = eng.table_at(key.0 as u32, cell);
+                        if let Some(from) = from {
+                            // It stands in the file already, and is treated
+                            // as it is there.
+                            let si = key.0 as u32;
+                            let why = if frozen.is_some() {
+                                frozen
+                            } else if from.cell.is_some_and(|k| distrust.contains(&k)) {
+                                Some("Heseb does not calculate it as the file says")
+                            } else if !sound(&e, &eng, si, cell, table) {
+                                Some("Heseb cannot calculate the formula")
+                            } else if !from.array && eng.takes_one_of_many(&e, si) {
+                                Some("Excel takes one of several values by its place")
+                            } else {
+                                None
+                            };
+                            let idx = match why {
+                                Some(why) => eng.set_opaque(si, cell, why),
+                                None if from.array => eng.set_single_array(si, cell, e, table),
+                                None => eng.set_plain(si, cell, e, table),
+                            };
+                            at.insert(key, idx);
+                            continue;
+                        }
                         let findings = check(&e, &eng, key.0 as u32, cell, table);
                         for f in findings {
                             let shown: String =
@@ -1102,6 +1188,45 @@ impl Work<'_, '_> {
         (distrust, unchecked)
     }
 
+    fn has_formulas(&self) -> bool {
+        self.sheets
+            .iter()
+            .flatten()
+            .any(|s| s.cells.iter().any(|c| c.formula.is_some()))
+    }
+
+    /// Calculates the file as it stands and compares. The cells are named
+    /// by where they stand after the tables have grown.
+    fn earlier(&mut self, growths: &[grow::Growth]) -> Earlier {
+        let before = self.load(false, &HashSet::new());
+        let (distrust, unsure) = self.compare(&before);
+        let mut was: HashMap<Key, Value> = before
+            .at
+            .keys()
+            .filter_map(|k| Some((*k, Work::outcome(&before, *k)?)))
+            .collect();
+        for (member, owner) in &self.members {
+            if was.contains_key(owner) {
+                if let Ok(v) = before.eng.cell(member.0 as u32, member.1, member.2) {
+                    was.insert(*member, scalar(v));
+                }
+            }
+        }
+        if growths.is_empty() {
+            return Earlier {
+                distrust,
+                unsure,
+                was,
+            };
+        }
+        let to = |k: Key| grow::moved(growths, k);
+        Earlier {
+            distrust: distrust.into_iter().map(to).collect(),
+            unsure: unsure.into_iter().map(to).collect(),
+            was: was.into_iter().map(|(k, v)| (to(k), v)).collect(),
+        }
+    }
+
     /// The value the calculator has for a formula, if it has one.
     fn outcome(loaded: &Loaded, key: Key) -> Option<Value> {
         let idx = *loaded.at.get(&key)?;
@@ -1110,6 +1235,18 @@ impl Work<'_, '_> {
             _ => None,
         }
     }
+}
+
+/// What the calculator and the file say of each formula before any change.
+struct Earlier {
+    /// The formulas Heseb does not calculate as the file says.
+    distrust: HashSet<Key>,
+    /// Those that cannot be compared.
+    unsure: HashSet<Key>,
+    /// What Heseb gave for each. A result counts as changed if Heseb gives
+    /// another one now, however small the difference; next to the stored
+    /// one it may differ in the last digits all the time.
+    was: HashMap<Key, Value>,
 }
 
 /// What is known of a formula that was in the file.
@@ -1415,6 +1552,25 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     }
     w.index_arrays().map_err(Error::Input)?;
 
+    // ----- tables that grow -----
+    //
+    // The tables are made longer first, with their new rows empty. The file
+    // is compared with its stored results before that, as it was.
+    let mut growths = w.growths(&edit.tables);
+    if w.problems.is_empty() {
+        w.room(&growths).map_err(Error::Input)?;
+    }
+    let mut earlier: Option<Earlier> = None;
+    if w.problems.is_empty() && growths.iter().any(|g| g.by > 0) {
+        if w.has_formulas() {
+            earlier = Some(w.earlier(&growths));
+        }
+        w.grow(&growths).map_err(Error::Input)?;
+    } else if !w.problems.is_empty() {
+        growths.clear();
+    }
+    let growths = growths;
+
     // ----- names -----
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, n) in w.book.names.iter().enumerate() {
@@ -1560,6 +1716,16 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
                     if w.problems.len() > before {
                         break 'cells;
                     }
+                    if let Some(g) = growths.iter().find(|g| g.claims(si, row, col)) {
+                        let table = w.book.tables[g.table].name.clone();
+                        let at = CellRef::new(row, col);
+                        w.err(
+                            &path,
+                            format!("{at} is taken by the rows added to the table \"{table}\""),
+                            Some("give the content of new rows under \"tables\"".into()),
+                        );
+                        break 'cells;
+                    }
                     let mut one = op.clone();
                     if let Body::Formula(e) = &op.body {
                         // A formula is moved along a range as when it is
@@ -1580,6 +1746,13 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
                 }
             }
         }
+    }
+    let mut style_book = styles::StyleBook::new();
+    let mut rows_added = 0usize;
+    for g in &growths {
+        let rows = &edit.tables[&g.key].add;
+        rows_added += rows.len();
+        w.fill(g, rows, &mut style_book).map_err(Error::Input)?;
     }
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
@@ -1711,12 +1884,8 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     //
     // First as the file stands, to see which formulas Heseb calculates as
     // the file says. Then with the changes.
-    let has_formulas = w
-        .sheets
-        .iter()
-        .flatten()
-        .any(|s| s.cells.iter().any(|c| c.formula.is_some()))
-        || w.ops.values().any(|op| matches!(op.body, Body::Formula(_)));
+    let has_formulas =
+        w.has_formulas() || w.ops.values().any(|op| matches!(op.body, Body::Formula(_)));
     let mut writes: Vec<BTreeMap<(u32, u32), Write>> = vec![BTreeMap::new(); w.sheets.len()];
     let mut recalculated = 0usize;
     let mut unchecked = 0usize;
@@ -1724,29 +1893,14 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     let mut left: Vec<Key> = Vec::new();
     let mut results: HashMap<Key, (Option<Value>, bool)> = HashMap::new();
     if has_formulas && !w.ops.is_empty() {
-        let before = w.load(false, &HashSet::new());
-        let (distrust, unsure) = w.compare(&before);
-        // What Heseb gave for each before the changes. A result counts as
-        // changed if Heseb gives another one now, however small the
-        // difference; next to the stored one it may differ in the last
-        // digits all the time.
-        let mut was: HashMap<Key, Value> = before
-            .at
-            .keys()
-            .filter_map(|k| Some((*k, Work::outcome(&before, *k)?)))
-            .collect();
-        for (member, owner) in &w.members {
-            if was.contains_key(owner) {
-                if let Ok(v) = before.eng.cell(member.0 as u32, member.1, member.2) {
-                    was.insert(*member, scalar(v));
-                }
-            }
-        }
-        let was = was;
+        let Earlier {
+            distrust,
+            unsure,
+            was,
+        } = earlier.unwrap_or_else(|| w.earlier(&[]));
         let unchanged = |key: &Key, new: &Value, stored: &Value| {
             same_value(was.get(key).unwrap_or(stored), new)
         };
-        drop(before);
         let after = w.load(true, &distrust);
         if !w.problems.is_empty() {
             return Err(Error::Invalid(w.problems));
@@ -1762,7 +1916,9 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             let mine: Vec<(Key, Arc<str>)> = w
                 .ops
                 .iter()
-                .filter(|(k, _)| after.at.get(*k).is_some_and(|i| on_circle.contains(i)))
+                .filter(|(k, op)| {
+                    op.from.is_none() && after.at.get(*k).is_some_and(|i| on_circle.contains(i))
+                })
                 .map(|(k, op)| (*k, Arc::clone(&op.path)))
                 .collect();
             for (key, path) in mine {
@@ -1787,8 +1943,12 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             let Body::Formula(expr) = &op.body else {
                 continue;
             };
-            let array = f.dynamic() || after.eng.needs_array(expr, key.0 as u32);
             let result = Work::outcome(&after, *key);
+            if let Some(from) = op.from {
+                results.insert(*key, (result, from.array));
+                continue;
+            }
+            let array = f.dynamic() || after.eng.needs_array(expr, key.0 as u32);
             let blocked = f.dynamic() && result == Some(Value::Err(ErrKind::Spill));
             results.insert(*key, (result, array));
             if f.spill.is_some() || blocked {
@@ -1958,7 +2118,6 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     }
 
     // ----- the new content itself -----
-    let mut style_book = styles::StyleBook::new();
     let changed = w.ops.len();
     let ops = std::mem::take(&mut w.ops);
     let mut columns: Vec<Option<Vec<Option<u32>>>> = vec![None; w.sheets.len()];
@@ -1966,6 +2125,7 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
         // A cell that is new takes the look of its row or its column, as
         // it does when somebody types into it.
         let (exists, old_style) = match w.sheets[key.0].as_ref() {
+            _ if op.look.is_some() => (true, op.look.flatten()),
             Some(sheet) => match sheet.cell(key.1, key.2) {
                 Some(c) => (true, c.style),
                 None => {
@@ -2010,7 +2170,7 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
         let style = match (&content, exists) {
             (Content::Blank, false) => None,
             (_, false) => style.or(old_style),
-            _ => style,
+            _ => style.or(op.look.flatten()),
         };
         writes[key.0].insert((key.1, key.2), Write::Set { content, style });
     }
@@ -2086,6 +2246,7 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
         xlsx,
         warnings: w.warnings,
         changed,
+        rows_added,
         recalculated,
         unchecked,
         kept,

@@ -99,6 +99,8 @@ pub struct BookTable {
     pub totals: bool,
     /// The names of its columns.
     pub columns: Vec<String>,
+    /// The formulas of the columns that are calculated, as stored.
+    pub calculated: Vec<Option<String>>,
     /// The cells of its filter, if the filter hides rows.
     pub filter: Option<Range>,
     /// The part that holds it.
@@ -618,7 +620,7 @@ impl<'a> Book<'a> {
                 let mut table: Option<BookTable> = None;
                 let mut filter = None;
                 while let Some((t, _)) = r.next_token().map_err(|e| bad(&target, e))? {
-                    let Token::Start { name, attrs, .. } = t else {
+                    let Token::Start { name, attrs, empty } = t else {
                         continue;
                     };
                     match local(name) {
@@ -640,6 +642,7 @@ impl<'a> Book<'a> {
                                 header: rows("headerRowCount", 1) > 0,
                                 totals: rows("totalsRowCount", 0) > 0,
                                 columns: Vec::new(),
+                                calculated: Vec::new(),
                                 filter: None,
                                 part: target.clone(),
                             });
@@ -657,7 +660,14 @@ impl<'a> Book<'a> {
                                 if t.columns.len() < MAX_COLS as usize {
                                     // Line breaks in headers are stored as _x000a_.
                                     t.columns.push(unescape_x(&n));
+                                    t.calculated.push(None);
                                 }
+                            }
+                        }
+                        "calculatedColumnFormula" if !empty => {
+                            let text = r.text().map_err(|e| bad(&target, e))?;
+                            if let Some(f) = table.as_mut().and_then(|t| t.calculated.last_mut()) {
+                                *f = Some(text);
                             }
                         }
                         _ => {}
@@ -686,6 +696,13 @@ impl<'a> Book<'a> {
         let sheet = index_sheet(text, left).map_err(|e| bad(&part, e))?;
         self.cells_read += sheet.cells.len() as u64;
         Ok(sheet)
+    }
+
+    /// Reads a sheet again whose part was changed. `cells` is how many
+    /// cells it had when it was read before.
+    pub(crate) fn sheet_again(&mut self, index: usize, cells: usize) -> Result<SheetIndex, String> {
+        self.cells_read = self.cells_read.saturating_sub(cells as u64);
+        self.sheet(index)
     }
 }
 
