@@ -29,6 +29,7 @@ use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
 use crate::formula::{Value, parse};
+use crate::model::DataSet;
 use crate::object;
 use crate::{Error, Limits, Problem, date};
 
@@ -135,6 +136,10 @@ object! {
     pub struct EditTable {
         /// Rows to add below the last row of data: [["Desk", 320], { "Item": "Chair", "Price": 140 }].
         pub add: Vec<EditRow>,
+        /// The name of data to take the rows from, instead of "add". Its columns go to those of the same name.
+        pub from: Option<String>,
+        /// Where the data names its columns otherwise: the column of the table, and that of the data: { "Item": "article" }.
+        pub fields: BTreeMap<String, String>,
     }
 }
 
@@ -149,6 +154,8 @@ object! {
         pub names: BTreeMap<String, EditCellSpec>,
         /// Rows to add to tables, by the name of the table: { "Sales": { "add": [["Desk", 320]] } }.
         pub tables: BTreeMap<String, EditTable>,
+        /// Data by name, for tables that take their new rows "from" it.
+        pub data: BTreeMap<String, DataSet>,
         /// The moment NOW() and TODAY() give, such as "2026-01-31T14:30:00". Without it formulas that ask for the time are left to Excel.
         pub now: Option<String>,
     }
@@ -1467,23 +1474,26 @@ impl Reach<'_> {
 }
 
 /// Reads the instructions.
-fn read_edit(json: &str, limits: &Limits) -> Result<Edit, Error> {
-    if json.len() > limits.input_bytes {
+fn read_edit(json: &str, data: Option<&str>, limits: &Limits) -> Result<Edit, Error> {
+    let bytes = json.len().saturating_add(data.map_or(0, str::len));
+    if bytes > limits.input_bytes {
         return Err(Error::Invalid(vec![Problem {
             path: String::new(),
             message: format!(
-                "the instructions have {} bytes; the limit is {}",
-                json.len(),
+                "the instructions have {bytes} bytes; the limit is {}",
                 limits.input_bytes
             ),
             hint: None,
         }]));
     }
-    let value: Json = serde_json::from_str(json).map_err(|e| Error::Syntax {
+    let mut value: Json = serde_json::from_str(json).map_err(|e| Error::Syntax {
         message: e.to_string(),
         line: e.line(),
         column: e.column(),
     })?;
+    if let Some(data) = data {
+        crate::lay_data_over(&mut value, data)?;
+    }
     let mut cx = Cx::new(64);
     let edit = Edit::decode(&value, &mut cx);
     let problems = cx.finish();
@@ -1516,7 +1526,19 @@ fn read_limits(limits: &Limits) -> ReadLimits {
 
 /// Changes an existing workbook as the instructions say.
 pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
-    let edit = read_edit(json, limits)?;
+    edit_with_data(xlsx, json, None, limits)
+}
+
+/// Like [`edit`]; `data` is an object in JSON with more data by name. It is
+/// laid over the data of the instructions: where both have a name, this one
+/// counts.
+pub fn edit_with_data(
+    xlsx: &[u8],
+    json: &str,
+    data: Option<&str>,
+    limits: &Limits,
+) -> Result<Edited, Error> {
+    let mut edit = read_edit(json, data, limits)?;
     let book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
     let mut w = Work {
         sheets: Vec::new(),
@@ -1563,6 +1585,8 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     //
     // The tables are made longer first, with their new rows empty. The file
     // is compared with its stored results before that, as it was.
+    w.rows_from_data(&mut edit);
+    let edit = edit;
     let mut growths = w.growths(&edit.tables);
     if w.problems.is_empty() {
         w.room(&growths).map_err(Error::Input)?;
@@ -1757,9 +1781,11 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     let mut style_book = styles::StyleBook::new();
     let mut rows_added = 0usize;
     for g in &growths {
-        let rows = &edit.tables[&g.key].add;
+        let change = &edit.tables[&g.key];
+        let rows = &change.add;
         rows_added += rows.len();
-        w.fill(g, rows, &mut style_book).map_err(Error::Input)?;
+        w.fill(g, rows, change.from.as_deref(), &mut style_book)
+            .map_err(Error::Input)?;
     }
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));

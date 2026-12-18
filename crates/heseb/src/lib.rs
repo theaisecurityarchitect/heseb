@@ -105,8 +105,44 @@ pub fn warnings_json(warnings: &[Problem]) -> serde_json::Value {
     problems_json(warnings)
 }
 
+/// Lays data handed over as JSON over the data of a description.
+fn lay_data_over(value: &mut serde_json::Value, data: &str) -> Result<(), Error> {
+    use serde_json::Value;
+    let bad = |message: String| {
+        Error::Invalid(vec![Problem {
+            path: "/data".into(),
+            message,
+            hint: Some("hand over an object with a list of rows by name, such as { \"items\": [{ \"Item\": \"Desk\", \"Net\": 320 }] }".into()),
+        }])
+    };
+    let more: Value = serde_json::from_str(data)
+        .map_err(|e| bad(format!("the data handed over is not valid JSON: {e}")))?;
+    let Value::Object(more) = more else {
+        let found = decode::describe(&more);
+        return Err(bad(format!(
+            "the data handed over is {found}, not an object"
+        )));
+    };
+    if let Value::Object(map) = value {
+        match map.entry("data").or_insert(Value::Null) {
+            Value::Object(own) => own.extend(more),
+            own @ Value::Null => *own = Value::Object(more),
+            // Anything else is reported when it is read.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Reads a workbook description and checks its shape.
 pub fn parse(json: &str, limits: &Limits) -> Result<Workbook, Error> {
+    parse_with_data(json, None, limits)
+}
+
+/// Like [`parse`]; `data` is an object in JSON with more data by name. It is
+/// laid over the data of the workbook: where both have a name, this one
+/// counts.
+pub fn parse_with_data(json: &str, data: Option<&str>, limits: &Limits) -> Result<Workbook, Error> {
     use decode::{Cx, Decode};
     let invalid = |path: &str, message: String, hint: Option<String>| {
         Error::Invalid(vec![Problem {
@@ -115,18 +151,18 @@ pub fn parse(json: &str, limits: &Limits) -> Result<Workbook, Error> {
             hint,
         }])
     };
-    if json.len() > limits.input_bytes {
+    let bytes = json.len().saturating_add(data.map_or(0, str::len));
+    if bytes > limits.input_bytes {
         return Err(invalid(
             "",
             format!(
-                "the input has {} bytes; the limit is {}",
-                json.len(),
+                "the input has {bytes} bytes; the limit is {}",
                 limits.input_bytes
             ),
             None,
         ));
     }
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::Syntax {
+    let mut value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::Syntax {
         message: {
             // serde_json appends the position; it is reported separately.
             let s = e.to_string();
@@ -181,8 +217,12 @@ pub fn parse(json: &str, limits: &Limits) -> Result<Workbook, Error> {
             }
         },
     }
+    if let Some(data) = data {
+        lay_data_over(&mut value, data)?;
+    }
     let mut cx = Cx::new(MAX_DEPTH);
     let wb = Workbook::decode(&value, &mut cx);
+    drop(value);
     let problems = cx.finish();
     match wb {
         Some(wb) if problems.is_empty() => Ok(wb),

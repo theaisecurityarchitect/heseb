@@ -20,6 +20,7 @@ with in Excel.
 heseb render budget.json -o budget.xlsx   # write the workbook
 heseb check budget.json                   # only check and calculate it
 heseb schema                              # the JSON Schema of the format
+heseb render budget.json --data march.json -o march.xlsx  # with rows from elsewhere
 heseb render report.json -o report.xlsx --file logo.png   # with a picture
 ```
 

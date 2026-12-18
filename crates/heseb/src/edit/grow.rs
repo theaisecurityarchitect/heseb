@@ -13,8 +13,8 @@ use std::sync::Arc;
 use super::patch::{self, Change, Write, cell_again};
 use super::styles::{Shows, StyleBook};
 use super::{
-    Body, EditCellSpec, EditRow, EditTable, Key, MAX_NODES, MAX_WORK, SetOp, Source, Work, esc,
-    fixed, shared_formulas, shift,
+    Body, Edit, EditCellSpec, EditRow, EditTable, Key, MAX_NODES, MAX_WORK, SetOp, Source, Work,
+    esc, fixed, shared_formulas, shift,
 };
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
 use crate::book::{CellIx, FormulaKind, SheetIndex, relationships};
@@ -695,6 +695,117 @@ impl<'g> Moves<'g> {
 }
 
 impl Work<'_, '_> {
+    /// Puts the rows of data in the place of rows that are written out.
+    pub(super) fn rows_from_data(&mut self, edit: &mut Edit) {
+        for (name, change) in &mut edit.tables {
+            let path = format!("/tables/{}", esc(name));
+            let Some(from) = &change.from else {
+                if !change.fields.is_empty() {
+                    let hint = Some("name the data with \"from\"".into());
+                    self.err(&path, "\"fields\" belongs to rows from data", hint);
+                }
+                continue;
+            };
+            if !change.add.is_empty() {
+                let message =
+                    "a table takes its new rows from \"add\" or from \"from\", not from both";
+                self.err(&path, message, None);
+                continue;
+            }
+            let Some(data) = edit.data.get(from) else {
+                let names: Vec<&str> = edit.data.keys().map(String::as_str).collect();
+                let hint = suggest(from, &names)
+                    .or_else(|| Some("put the data under \"data\" at the top".into()));
+                let message = format!("there is no data named \"{from}\"");
+                self.err(&format!("{path}/from"), message, hint);
+                continue;
+            };
+            // A table that is not there is reported later.
+            let wanted = name.trim().to_lowercase();
+            let mut all = self.book.tables.iter();
+            let Some(table) = all.find(|t| t.name.to_lowercase() == wanted) else {
+                continue;
+            };
+            let width = table.columns.len() as u64;
+            if width.saturating_mul(data.rows.len() as u64) > self.limits.cells {
+                let message = format!("the new rows have more than {} cells", self.limits.cells);
+                self.err(&path, message, None);
+                continue;
+            }
+            let find = |want: &str| {
+                let mut all = data.columns.iter();
+                let exact = all.position(|c| c == want);
+                exact.or_else(|| {
+                    let want = want.to_lowercase();
+                    let mut all = data.columns.iter();
+                    all.position(|c| c.to_lowercase() == want)
+                })
+            };
+            let mut problems: Vec<(String, String, Option<String>)> = Vec::new();
+            let columns: Vec<&str> = table.columns.iter().map(String::as_str).collect();
+            let known: HashSet<&str> = columns.iter().copied().collect();
+            for (column, field) in &change.fields {
+                let path = format!("{path}/fields/{}", esc(column));
+                if !known.contains(column.as_str()) {
+                    let message = format!("the table \"{name}\" has no column \"{column}\"");
+                    problems.push((path, message, suggest(column, &columns)));
+                } else if find(field).is_none() {
+                    let names: Vec<&str> = data.columns.iter().map(String::as_str).collect();
+                    let message = format!("the data has no column \"{field}\"");
+                    problems.push((path, message, suggest(field, &names)));
+                }
+            }
+            let mut places: Vec<Option<usize>> = Vec::new();
+            let mut without: Vec<&str> = Vec::new();
+            for (column, calculated) in columns.iter().zip(&table.calculated) {
+                let place = find(change.fields.get(*column).map_or(*column, String::as_str))
+                    .filter(|_| calculated.is_none());
+                if place.is_none() && calculated.is_none() {
+                    without.push(column);
+                }
+                places.push(place);
+            }
+            if problems.is_empty() && places.iter().all(Option::is_none) {
+                let names: Vec<&str> = data.columns.iter().map(String::as_str).take(30).collect();
+                problems.push((
+                    format!("{path}/from"),
+                    format!(
+                        "no column of the data \"{from}\" is named like one of the table \"{name}\""
+                    ),
+                    Some(format!(
+                        "the data has the columns {}; say with \"fields\" which goes where",
+                        names.join(", ")
+                    )),
+                ));
+            }
+            let none = (!without.is_empty() && problems.is_empty()).then(|| {
+                let some: Vec<&str> = without.iter().take(10).copied().collect();
+                format!(
+                    "the data \"{from}\" has nothing for {} column(s) of the table \"{name}\": {}; they stay empty or go on with the formula above",
+                    without.len(),
+                    some.join(", ")
+                )
+            });
+            change.add = data
+                .rows
+                .iter()
+                .map(|row| {
+                    let cell = |place: &Option<usize>| match place.and_then(|p| row.get(p)) {
+                        None | Some(serde_json::Value::Null) => EditCellSpec::Empty,
+                        Some(v) => EditCellSpec::Value(v.clone()),
+                    };
+                    EditRow::List(places.iter().map(cell).collect())
+                })
+                .collect();
+            if let Some(message) = none {
+                self.warn(&path, message, None);
+            }
+            for (path, message, hint) in problems {
+                self.err(&path, message, hint);
+            }
+        }
+    }
+
     /// The tables the instructions add rows to.
     pub(super) fn growths(&mut self, tables: &BTreeMap<String, EditTable>) -> Vec<Growth> {
         let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -1156,6 +1267,7 @@ impl Work<'_, '_> {
         &mut self,
         g: &Growth,
         rows: &[EditRow],
+        from: Option<&str>,
         styles: &mut StyleBook,
     ) -> Result<(), String> {
         let columns = self.book.tables[g.table].columns.clone();
@@ -1264,7 +1376,10 @@ impl Work<'_, '_> {
             if self.problems.len() >= 100 {
                 return Ok(());
             }
-            let path = format!("{}/add/{ri}", g.path);
+            let path = match from {
+                Some(data) => format!("/data/{}/{ri}", esc(data)),
+                None => format!("{}/add/{ri}", g.path),
+            };
             let mut given: Vec<Option<(&EditCellSpec, String)>> = vec![None; columns.len()];
             match row {
                 EditRow::List(list) => {
@@ -1278,7 +1393,11 @@ impl Work<'_, '_> {
                         continue;
                     }
                     for (i, c) in list.iter().enumerate() {
-                        given[i] = Some((c, format!("{path}/{i}")));
+                        let path = match from {
+                            Some(_) => format!("{path}/{}", esc(&columns[i])),
+                            None => format!("{path}/{i}"),
+                        };
+                        given[i] = Some((c, path));
                     }
                 }
                 EditRow::Map(map) => {

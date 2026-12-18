@@ -101,6 +101,19 @@ A row is an array in the order of the columns, or an object by column name.
 Columns left out, or `null`, stay empty. A calculated column fills itself: its
 cells are left out or `null`.
 
+Rows can also come from data, under `data` or from outside with `--data`
+(`edit_with_data` in the library):
+
+```json
+{ "heseb": 1,
+  "data": { "orders": [{ "article": "Desk", "Price": 320 }] },
+  "tables": { "Sales": { "from": "orders", "fields": { "Item": "article" } } } }
+```
+
+The columns of the data go to those of the table with the same name; `fields`
+says where the names differ. A warning names the columns that get nothing.
+Columns the table does not have are left out without a word.
+
 - The rows go below the last row of data. Rows at the end of the table that
   hold nothing but formulas are filled first, so a template may have a table
   with one empty row.

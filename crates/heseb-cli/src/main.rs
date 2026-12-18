@@ -7,9 +7,9 @@ const USAGE: &str = "\
 heseb - write Excel workbooks from JSON
 
 Usage:
-  heseb render <input.json> -o <output.xlsx> [--file [name=]<file>]... [--json]
-  heseb check  <input.json> [--file [name=]<file>]... [--json]
-  heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [--json]
+  heseb render <input.json> -o <output.xlsx> [--data <data.json>] [--file [name=]<file>]... [--json]
+  heseb check  <input.json> [--data <data.json>] [--file [name=]<file>]... [--json]
+  heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [--data <data.json>] [--json]
   heseb inspect <workbook.xlsx>
   heseb schema [edit]
 
@@ -18,6 +18,8 @@ render, edit and inspect also take --password-file <file>.
 <input.json> may be - to read standard input; -o - writes to standard output.
 check reads the workbook, checks every formula and calculates it, and
 writes nothing.
+--data lays the data of a JSON file over that of the input, for tables that
+take their rows \"from\" it.
 --file hands over a picture the workbook may name, under its file name or
 under the name in front of \"=\". Heseb reads no other files and never uses
 the network.
@@ -103,6 +105,7 @@ struct Args {
     second: Option<String>,
     output: Option<String>,
     json: bool,
+    data: Option<String>,
     files: Vec<String>,
     password_file: Option<String>,
 }
@@ -116,6 +119,7 @@ fn parse_args() -> Result<Args, String> {
         second: None,
         output: None,
         json: false,
+        data: None,
         files: Vec::new(),
         password_file: None,
     };
@@ -123,6 +127,7 @@ fn parse_args() -> Result<Args, String> {
         match a.as_str() {
             "-o" | "--output" => out.output = Some(args.next().ok_or("-o needs a file name")?),
             "--json" => out.json = true,
+            "--data" => out.data = Some(args.next().ok_or("--data needs a file name")?),
             "--file" => out
                 .files
                 .push(args.next().ok_or("--file needs a file name")?),
@@ -231,6 +236,9 @@ fn run() -> Result<ExitCode, String> {
     {
         return Err(format!("{} takes no password", args.command));
     }
+    if args.data.is_some() && !matches!(args.command.as_str(), "render" | "check" | "edit") {
+        return Err(format!("{} takes no data", args.command));
+    }
     let password = read_password(args.password_file.as_ref())?;
     let password = password.as_ref();
     match args.command.as_str() {
@@ -253,15 +261,25 @@ fn run() -> Result<ExitCode, String> {
                 (Some(_), false) => return Err("check writes no file; leave out -o".into()),
                 (None, false) => None,
             };
+            if input == "-" && args.data.as_deref() == Some("-") {
+                return Err("only one of the two inputs can be standard input".into());
+            }
             let json = read_input(&input)?;
+            let data = args.data.as_deref().map(read_input).transpose()?;
             let files = load_files(&args.files)?;
-            let result = heseb::plan_with_files(&json, &files, &limits).and_then(|plan| {
-                if render {
-                    heseb::render_plan(&plan).map(|r| (plan, Some(r.xlsx)))
-                } else {
-                    Ok((plan, None))
-                }
-            });
+            let result = heseb::parse_with_data(&json, data.as_deref(), &limits)
+                .and_then(|wb| {
+                    // The text is not needed beside what was read from it.
+                    drop((json, data));
+                    heseb::plan_workbook_with_files(&wb, &files, &limits)
+                })
+                .and_then(|plan| {
+                    if render {
+                        heseb::render_plan(&plan).map(|r| (plan, Some(r.xlsx)))
+                    } else {
+                        Ok((plan, None))
+                    }
+                });
             match result {
                 Ok((plan, bytes)) => {
                     if let (Some(bytes), Some(output)) = (bytes, output) {
@@ -286,12 +304,14 @@ fn run() -> Result<ExitCode, String> {
             let workbook = args.input.ok_or("no workbook given")?;
             let changes = args.second.ok_or("no changes given")?;
             let output = args.output.ok_or("edit needs -o <output.xlsx>")?;
-            if workbook == "-" && changes == "-" {
-                return Err("only one of the two inputs can be standard input".into());
+            let inputs = [Some(&workbook), Some(&changes), args.data.as_ref()];
+            if inputs.iter().flatten().filter(|i| **i == "-").count() > 1 {
+                return Err("only one of the inputs can be standard input".into());
             }
             let xlsx = read_workbook(&workbook, password)?;
             let json = read_input(&changes)?;
-            match heseb::edit::edit(&xlsx, &json, &limits) {
+            let data = args.data.as_deref().map(read_input).transpose()?;
+            match heseb::edit::edit_with_data(&xlsx, &json, data.as_deref(), &limits) {
                 Ok(done) => {
                     write_workbook(&output, &done.xlsx, password)?;
                     if args.json {

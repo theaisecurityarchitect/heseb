@@ -1553,3 +1553,55 @@ fn the_printed_area_takes_in_tables_side_by_side() {
     let wb = text(&parts, "xl/workbook.xml");
     assert!(wb.contains("S!$A$1:$E$6<"), "{wb}");
 }
+
+#[test]
+fn new_rows_come_from_data() {
+    let file = with_table(SHARES, SHARES_TABLE, "");
+    let edit = |json: &str, data: Option<&str>| {
+        heseb::edit::edit_with_data(&file, json, data, &Limits::default())
+    };
+    let json = r#"{ "heseb": 1, "data": { "new": [{ "x": 9 }] },
+        "tables": { "shares": { "from": "new", "fields": { "Part": "amount" } } } }"#;
+    let data = r#"{ "new": { "columns": ["amount", "NAME", "other"], "rows": [[4, 4, "x"], [8, null, "y"]] } }"#;
+    let done = edit(json, Some(data)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(done.rows_added, 2);
+    let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    assert_eq!(cell(&sheet, "A5"), "<c r=\"A5\"><v>4</v></c>");
+    assert_eq!(cell(&sheet, "C6"), "<c r=\"C6\"><f>B6/B7</f><v>0.5</v></c>");
+    assert!(warned(
+        &done,
+        "nothing for 1 column(s) of the table \"shares\": Share"
+    ));
+
+    let error = |json: &str, data: Option<&str>| match edit(json, data) {
+        Ok(_) => panic!("expected problems for {json}"),
+        Err(e) => e.to_string(),
+    };
+    for (change, want) in [
+        (r#"{ "from": "nwe" }"#, "there is no data named \"nwe\""),
+        (r#"{ "from": "new" }"#, "no column of the data"),
+        (r#"{ "from": "new", "add": [[1]] }"#, "not from both"),
+        (
+            r#"{ "fields": { "Part": "x" } }"#,
+            "belongs to rows from data",
+        ),
+        (
+            r#"{ "from": "new", "fields": { "Prat": "x" } }"#,
+            "has no column \"Prat\"",
+        ),
+        (
+            r#"{ "from": "new", "fields": { "Part": "y" } }"#,
+            "the data has no column \"y\"",
+        ),
+    ] {
+        let json = format!(
+            r#"{{ "heseb": 1, "data": {{ "new": [{{ "x": 9 }}] }}, "tables": {{ "Shares": {change} }} }}"#
+        );
+        let e = error(&json, None);
+        assert!(e.contains(want), "{e}");
+    }
+    let e = error(json, Some("[1]"));
+    assert!(e.contains("/data: the data handed over is"), "{e}");
+    let e = error(json, Some("{"));
+    assert!(e.contains("not valid JSON"), "{e}");
+}

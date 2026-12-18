@@ -256,6 +256,21 @@ In a column with a date format, a text such as `"2026-01-31"` becomes a
 date. That is the one place where a text does not stay text, because JSON
 data has no dates of its own.
 
+Rows need not be written out. `from` takes them from `data`, which holds
+lists of objects, or columns and rows:
+
+```json
+{ "heseb": 1,
+  "data": { "orders": [{ "article": "Desk", "net": 320 }, { "article": "Chair", "net": 140 }] },
+  "sheets": [{ "name": "Orders", "tables": [{ "from": "orders",
+    "columns": [{ "name": "Item", "field": "article" }, { "name": "Net", "field": "net", "total": "sum" }] }] }] }
+```
+
+Data can also come from outside: `heseb render book.json --data data.json -o
+book.xlsx`, or `parse_with_data` in the library. The file holds an object like
+`data`, and is laid over the `data` of the workbook: the same workbook serves
+every month with the numbers of that month.
+
 `sort` puts the rows in order when the file is made: numbers, then texts,
 then true and false; empty cells come last either way, and equal rows keep
 their order. Texts are ordered as in a dictionary: signs, digits, letters, and

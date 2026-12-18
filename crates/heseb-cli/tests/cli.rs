@@ -324,3 +324,49 @@ fn workbooks_with_a_password() {
     let (code, _, said) = run(&[&"render", &book, &"-o", &two, &p, &empty]);
     assert!(code == Some(2) && said.contains("1 to 255"), "{said}");
 }
+
+#[test]
+fn data_is_handed_over() {
+    let dir = scratch("data");
+    let at = |name: &str| dir.join(name);
+    std::fs::write(
+        at("book.json"),
+        r#"{ "heseb": 1, "data": { "items": [{ "Item": "old", "Net": 0 }] }, "sheets": [{ "name": "S",
+            "tables": [{ "name": "Items", "from": "items", "columns": ["Item", { "name": "Net", "total": "sum" }] }] }] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        at("data.json"),
+        r#"{ "items": [{ "Item": "Desk", "Net": 320 }, { "Item": "Chair", "Net": 140 }] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        at("more.json"),
+        r#"{ "heseb": 1, "tables": { "Items": { "from": "items" } } }"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = heseb().current_dir(&dir).args(args).output().unwrap();
+        (out.status.code(), text(&out.stderr), text(&out.stdout))
+    };
+    let (code, err, _) = run(&["render", "book.json", "--data", "data.json", "-o", "a.xlsx"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let (code, err, _) = run(&[
+        "edit",
+        "a.xlsx",
+        "more.json",
+        "--data",
+        "data.json",
+        "-o",
+        "b.xlsx",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("\"rows_added\":2"), "{err}");
+    let (_, _, seen) = run(&["inspect", "b.xlsx"]);
+    assert!(seen.contains("A1:B6"), "{seen}");
+    let (code, err, _) = run(&["inspect", "b.xlsx", "--data", "data.json"]);
+    assert_eq!(code, Some(2), "{err}");
+    let (code, err, _) = run(&["check", "-", "--data", "-"]);
+    assert_eq!(code, Some(2), "{err}");
+}
