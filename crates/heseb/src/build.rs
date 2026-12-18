@@ -101,6 +101,8 @@ impl Default for Limits {
 
 /// The longest text a cell holds, counted as Excel does.
 pub const MAX_CELL_TEXT: usize = 32_767;
+/// The most rows or columns before a split of the window.
+pub const MAX_SPLIT: u32 = 1000;
 /// The longest address of a link.
 pub const MAX_LINK: usize = 2079;
 /// The widest column fitted to its content, in characters.
@@ -210,6 +212,30 @@ pub struct PlanRow {
     pub collapsed: bool,
     /// The look of its empty cells.
     pub style: u32,
+}
+
+/// The colours and fonts of the workbook as a whole.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlanTheme {
+    /// The name.
+    pub name: Option<String>,
+    /// The colours that differ from Excel's, by the name of their element
+    /// in the file, such as `dk1` or `accent1`, as red, green and blue.
+    pub colors: Vec<(&'static str, [u8; 3])>,
+    /// The font of titles.
+    pub heading: Option<String>,
+    /// The font of everything else.
+    pub body: Option<String>,
+}
+
+impl PlanTheme {
+    /// Whether anything differs from Excel's own.
+    pub fn is_set(&self) -> bool {
+        self.name.is_some()
+            || !self.colors.is_empty()
+            || self.heading.is_some()
+            || self.body.is_some()
+    }
 }
 
 /// A column of a table.
@@ -370,6 +396,8 @@ pub struct PlanSheet {
     pub pivots: Vec<PlanPivot>,
     /// What stays in place while the rest scrolls.
     pub freeze: Freeze,
+    /// Where the window is split.
+    pub split: Freeze,
     /// The zoom in per cent.
     pub zoom: Option<u16>,
     /// Whether grid lines show on screen.
@@ -425,6 +453,8 @@ pub struct Plan {
     pub fmt: FormatContext,
     /// The look of cells without one: the style named "default".
     pub base: StyleProps,
+    /// The colours and fonts of the workbook as a whole.
+    pub theme: PlanTheme,
     /// The sheets.
     pub sheets: Vec<PlanSheet>,
     /// The looks of cells. Number formats are format codes. The first is
@@ -606,6 +636,66 @@ impl Builder<'_> {
 
     // ----- styles -----
 
+    /// The theme, checked.
+    fn theme(&mut self) -> PlanTheme {
+        let t = &self.wb.theme;
+        let c = &t.colors;
+        let mut out = PlanTheme::default();
+        // In the order of the file.
+        for (key, element, value) in [
+            ("text", "dk1", c.text),
+            ("background", "lt1", c.background),
+            ("text2", "dk2", c.text2),
+            ("background2", "lt2", c.background2),
+            ("accent1", "accent1", c.accent1),
+            ("accent2", "accent2", c.accent2),
+            ("accent3", "accent3", c.accent3),
+            ("accent4", "accent4", c.accent4),
+            ("accent5", "accent5", c.accent5),
+            ("accent6", "accent6", c.accent6),
+            ("link", "hlink", c.link),
+        ] {
+            match value {
+                Some(Color::Rgb(r, g, b)) => out.colors.push((element, [r, g, b])),
+                Some(Color::Theme(..)) => self.err(
+                    &format!("/theme/colors/{key}"),
+                    "a colour of the theme cannot be another colour of the theme",
+                    Some("write a colour such as \"#1a2b3c\"".into()),
+                ),
+                None => {}
+            }
+        }
+        for (path, what, value, max) in [
+            ("/theme/name", "the name of a theme", &t.name, 100),
+            (
+                "/theme/fonts/heading",
+                "the name of a font",
+                &t.fonts.heading,
+                31,
+            ),
+            ("/theme/fonts/body", "the name of a font", &t.fonts.body, 31),
+        ] {
+            if let Some(v) = value {
+                let n = utf16_len(v);
+                if v.trim().is_empty()
+                    || n > max
+                    || !v.chars().all(|c| allowed_char(c) && !c.is_control())
+                    || matches!(v.to_ascii_lowercase().as_str(), "heading" | "body") && max == 31
+                {
+                    self.err(
+                        path,
+                        format!("\"{v}\" is not {what}: it has 1 to {max} characters on one line"),
+                        None,
+                    );
+                }
+            }
+        }
+        out.name = t.name.clone();
+        out.heading = t.fonts.heading.clone();
+        out.body = t.fonts.body.clone();
+        out
+    }
+
     /// The index of a look. Names of number formats become format codes.
     fn intern(&mut self, mut props: StyleProps, path: &str) -> u32 {
         if let Some(f) = &props.format {
@@ -635,6 +725,8 @@ impl Builder<'_> {
                     None,
                 );
                 props.font = None;
+            } else if font.eq_ignore_ascii_case("heading") || font.eq_ignore_ascii_case("body") {
+                props.font = Some(font.to_ascii_lowercase());
             }
         }
         let key = format!("{props:?}");
@@ -1315,6 +1407,7 @@ impl Builder<'_> {
             );
             return None;
         }
+        let theme = self.theme();
         let mut seen: HashSet<String> = HashSet::new();
         for (i, s) in wb.sheets.iter().enumerate() {
             let path = format!("/sheets/{i}/name");
@@ -1336,6 +1429,7 @@ impl Builder<'_> {
                 hidden: s.hidden,
                 right_to_left: s.right_to_left,
                 freeze: s.freeze.unwrap_or_default(),
+                split: s.split.unwrap_or_default(),
                 zoom: s.zoom,
                 ..PlanSheet::default()
             });
@@ -1345,6 +1439,29 @@ impl Builder<'_> {
                         &format!("/sheets/{i}/zoom"),
                         "the zoom is from 10 to 400 per cent",
                         None,
+                    );
+                }
+            }
+            if let Some(f) = s.split {
+                let p = format!("/sheets/{i}/split");
+                if f.rows == 0 && f.columns == 0 {
+                    self.err(
+                        &p,
+                        "the split is at the top left corner, where there is nothing to split",
+                        Some("name the first cell after the split, such as \"A20\"".into()),
+                    );
+                } else if f.rows > MAX_SPLIT || f.columns > MAX_SPLIT {
+                    self.err(
+                        &p,
+                        format!("a window is split after up to {MAX_SPLIT} rows or columns"),
+                        None,
+                    );
+                }
+                if s.freeze.is_some() {
+                    self.err(
+                        &p,
+                        "a sheet has either \"freeze\" or \"split\"",
+                        Some("\"freeze\" keeps rows and columns in place, \"split\" lets both parts scroll".into()),
                     );
                 }
             }
@@ -1381,7 +1498,10 @@ impl Builder<'_> {
         }
         self.link_style = self.intern(
             StyleProps {
-                color: Some(Color(0x05, 0x63, 0xC1)),
+                color: Some(match wb.theme.colors.link {
+                    Some(c @ Color::Rgb(..)) => c,
+                    _ => Color::Rgb(0x05, 0x63, 0xC1),
+                }),
                 underline: Some(UnderlineSpec(crate::style::Underline::Single)),
                 ..StyleProps::default()
             },
@@ -1487,6 +1607,7 @@ impl Builder<'_> {
             info: wb.info.clone(),
             created,
             fmt: self.fmt,
+            theme,
             base,
             sheets: self.sheets,
             styles: self.styles,

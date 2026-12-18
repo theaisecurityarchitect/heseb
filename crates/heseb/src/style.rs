@@ -485,7 +485,7 @@ impl Decode for Fill {
         match v {
             Value::Null | Value::Bool(false) => Some(Self::None),
             Value::String(s) if s == "none" => Some(Self::None),
-            Value::Object(map) => {
+            Value::Object(map) if !map.contains_key("base") => {
                 let mut pattern = Pattern::Solid;
                 let mut color = None;
                 let mut background = None;
@@ -585,7 +585,7 @@ object! {
     /// How a cell looks. Every property is optional; what is left out comes
     /// from the style underneath: the column, the row, a named style.
     pub struct StyleProps {
-        /// The font family, such as "Calibri" or "Arial".
+        /// The font family, such as "Calibri" or "Arial", or "heading" or "body" for a font of the theme.
         pub font: Option<String>,
         /// The font size in points.
         pub size: Option<Points>,

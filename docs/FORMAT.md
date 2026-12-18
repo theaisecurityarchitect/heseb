@@ -35,6 +35,7 @@ where it can, how to put it right:
 | `lang`, `region` | Language and region, such as `"de"` and `"CH"`. They decide how the named formats `date` and `currency` come out. |
 | `currency` | A code such as `"EUR"`, or a sign of your own. |
 | `now` | The moment `TODAY()` and `NOW()` give, such as `"2026-01-31"`. Without it, formulas that ask for the time are left for Excel to calculate. |
+| `theme` | The colours and fonts of the workbook as a whole; see below. |
 | `styles` | Styles by name; see below. |
 | `names` | Defined names: `"TaxRate": "=0.19"`, `"Input": "Settings!B1"`, or `{ "refers", "sheet", "comment" }`. |
 | `data` | Data by name, for tables that take their rows `from` it. |
@@ -42,6 +43,24 @@ where it can, how to put it right:
 
 Without `info.date` the file says it was made on 2000-01-01, so that the
 same input always gives the same bytes.
+
+## The theme
+
+```json
+"theme": {
+  "name": "House",
+  "colors": { "accent1": "#0b6e4f", "accent2": "#d98e04", "text2": "#12303b" },
+  "fonts": { "heading": "Georgia", "body": "Verdana" }
+}
+```
+
+`colors` are `text`, `background`, `text2`, `background2`, `accent1` to
+`accent6` and `link`; those left out stay as in Excel. Charts without colours
+of their own, the looks of tables, and every cell that names a colour of the
+theme follow it, also when somebody chooses another theme in Excel. Cells
+without a font take the `body` font; `"font": "heading"` takes the other.
+Fonts are named, not shipped: the computer that shows the workbook has to
+have them.
 
 ## Sheets
 
@@ -55,6 +74,7 @@ same input always gives the same bytes.
 | `merge` | Ranges to merge, such as `"A1:D1"`. |
 | `tables`, `charts` | See below. |
 | `freeze` | The first cell that scrolls: `"A2"` keeps the first row in place. |
+| `split` | The first cell after a split of the window, such as `"A20"` or `{ "rows": 19 }`: both parts scroll on their own. Not together with `freeze`. |
 | `zoom`, `gridlines`, `show_zeros`, `tab_color`, `hidden`, `right_to_left` | How the sheet is shown. `hidden` is `true`, `false` or `"very"`. |
 | `style` and style properties | The look of every cell of the sheet. |
 
@@ -132,6 +152,16 @@ applies to every cell.
 Looks lie on top of each other in this order, later ones winning: the
 `default` style, the sheet, the column, the row, the table column, the named
 styles of the cell, the properties of the cell.
+
+### Colours
+
+A colour is `"#1a2b3c"`, `"#abc"`, `"rgb(20, 40, 60)"`, a name such as
+`"navy"`, or a colour of the theme: `text`, `background`, `text2`,
+`background2`, `accent1` to `accent6`. An object gives a shade of a colour:
+`{ "base": "accent1", "lighter": 0.8 }` or `{ "base": "#1f3864", "darker":
+0.25 }`. Colours of the theme have the shades of Excel's palette: `text2` and
+the accents are `lighter` by 0.8, 0.6 and 0.4 or `darker` by 0.25 and 0.5;
+for other shades the message names those there are.
 
 ### Number formats
 

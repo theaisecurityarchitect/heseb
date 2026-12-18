@@ -424,7 +424,7 @@ impl Decode for Freeze {
                         "columns" => out.columns = cx.key(k, |cx| u32::decode(fv, cx)).unwrap_or(0),
                         _ => cx.key(k, |cx| {
                             cx.error(
-                                format!("unknown property \"{k}\" in freeze"),
+                                format!("unknown property \"{k}\" here"),
                                 suggest(k, &["rows", "columns"]),
                             );
                         }),
@@ -1184,6 +1184,8 @@ object! {
         pub protect: Option<ProtectSpec>,
         /// What stays in place while the rest scrolls, such as "A2".
         pub freeze: Option<Freeze>,
+        /// Where the window is split into parts that scroll on their own: the first cell after the split, such as "A20", or { rows, columns }.
+        pub split: Option<Freeze>,
         /// The zoom in per cent, from 10 to 400.
         pub zoom: Option<u16>,
         /// Whether the grid lines are shown on screen.
@@ -1381,6 +1383,56 @@ impl Decode for DataSet {
 }
 
 object! {
+    /// The colours of a theme. Those left out stay as they are in Excel.
+    pub struct ThemeColors {
+        /// Text.
+        pub text: Option<Color>,
+        /// The background.
+        pub background: Option<Color>,
+        /// A second text colour, also used for dark areas.
+        pub text2: Option<Color>,
+        /// A second background.
+        pub background2: Option<Color>,
+        /// The main accent colour: the first series of a chart, the usual look of tables.
+        pub accent1: Option<Color>,
+        /// The second accent colour.
+        pub accent2: Option<Color>,
+        /// The third accent colour.
+        pub accent3: Option<Color>,
+        /// The fourth accent colour.
+        pub accent4: Option<Color>,
+        /// The fifth accent colour.
+        pub accent5: Option<Color>,
+        /// The sixth accent colour.
+        pub accent6: Option<Color>,
+        /// Links.
+        pub link: Option<Color>,
+    }
+}
+
+object! {
+    /// The fonts of a theme. Fonts are named, not shipped: the computer that shows the workbook has to have them.
+    pub struct ThemeFonts {
+        /// The font of titles. Cells use it with "font": "heading".
+        pub heading: Option<String>,
+        /// The font of everything else, also of cells without a font.
+        pub body: Option<String>,
+    }
+}
+
+object! {
+    /// The colours and fonts of the workbook as a whole. Charts, tables and everything that names a colour of the theme follow them, also when they are changed in Excel.
+    pub struct Theme {
+        /// The name shown in Excel.
+        pub name: Option<String>,
+        /// The colours.
+        pub colors: ThemeColors,
+        /// The fonts.
+        pub fonts: ThemeFonts,
+    }
+}
+
+object! {
     /// A workbook.
     pub struct Workbook {
         /// The version of the format. Must be 1.
@@ -1395,6 +1447,8 @@ object! {
         pub currency: Option<String>,
         /// The moment TODAY() and NOW() give, as "2026-01-31" or "2026-01-31T14:30". Without it, formulas that ask for the time are left for Excel to calculate.
         pub now: Option<String>,
+        /// The colours and fonts of the workbook as a whole.
+        pub theme: Theme,
         /// Styles by name. A style is an object of properties and may extend others with "extends". The style named "default" applies to every cell.
         pub styles: BTreeMap<String, Value>,
         /// Defined names: a name for a cell, a range, a number or a formula.

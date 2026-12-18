@@ -1,0 +1,105 @@
+{
+  "heseb": 1,
+  "info": { "title": "Five-year financial model", "author": "Heseb example" },
+  "lang": "en", "region": "US", "currency": "USD",
+  "styles": {
+    "default": { "font": "Aptos", "size": 11 },
+    "title": { "size": 18, "bold": true, "color": "#1F3864" },
+    "muted": { "color": "#666666", "italic": true },
+    "head": { "bold": true, "color": "white", "fill": "#1F3864", "align": "center" },
+    "input": { "color": "#0000FF", "fill": "#FFF2CC", "border": "thin" },
+    "money": { "format": "#,##0;[Red]-#,##0" },
+    "sum": { "extends": "money", "bold": true, "border": { "top": "thin" } },
+    "result": { "extends": "money", "bold": true, "fill": "#DDEBF7", "border": { "top": "thin", "bottom": "double" } },
+    "kpi-label": { "color": "#666666" },
+    "kpi": { "bold": true, "border": { "bottom": "thin" } }
+  },
+  "names": {
+    "StartRevenue": "Assumptions!B4",
+    "Growth": "Assumptions!B5",
+    "GrossMargin": "Assumptions!B6",
+    "OpexShare": "Assumptions!B7",
+    "FixedCosts": "Assumptions!B8",
+    "TaxRate": "Assumptions!B9",
+    "DiscountRate": "Assumptions!B10",
+    "Investment": "Assumptions!B11"
+  },
+  "active": "Model",
+  "sheets": [
+    {
+      "name": "Assumptions",
+      "columns": { "A": { "width": 34 }, "B": { "width": 14 }, "C": { "width": 46 } },
+      "rows": [
+        [{ "value": "Assumptions", "style": "title" }],
+        [{ "value": "Change the yellow cells; the model follows.", "style": "muted" }],
+        { "style": "head", "cells": ["Input", "Value", "Meaning"] },
+        ["Revenue in the first year", { "value": 480000, "style": "input", "format": "#,##0" }, "Sales of year 1"],
+        ["Growth per year", { "value": 0.18, "style": "input", "format": "percent" }, "Revenue grows by this share every year"],
+        ["Gross margin", { "value": 0.62, "style": "input", "format": "percent" }, "Share of revenue left after cost of goods"],
+        ["Variable operating costs", { "value": 0.21, "style": "input", "format": "percent" }, "Sales and service, as a share of revenue"],
+        ["Fixed costs per year", { "value": 150000, "style": "input", "format": "#,##0" }, "Rent, salaries of the core team, tools"],
+        ["Tax rate", { "value": 0.28, "style": "input", "format": "percent" }, "On profit; no tax on a loss"],
+        ["Discount rate", { "value": 0.09, "style": "input", "format": "percent" }, "What the money could earn elsewhere"],
+        ["Investment at the start", { "value": 250000, "style": "input", "format": "#,##0" }, "Paid before year 1"]
+      ],
+      "validations": [
+        { "range": ["B5:B7", "B9:B10"], "allow": "decimal", "min": 0, "max": 1,
+          "error": { "title": "Share", "text": "A share between 0% and 100%, please." } }
+      ]
+    },
+    {
+      "name": "Model",
+      "freeze": "B4",
+      "columns": { "A": { "width": 26 }, "B:G": { "width": 13, "style": "money" } },
+      "rows": [
+        [{ "value": "Five-year financial model", "style": "title" }],
+        [{ "value": "All amounts in US dollars. Year 0 is the start.", "style": "muted" }],
+        { "style": "head", "cells": ["", "Year 0", "Year 1", "Year 2", "Year 3", "Year 4", "Year 5"] },
+        ["Revenue"],
+        ["Cost of goods"],
+        { "style": "sum", "cells": ["Gross profit"] },
+        ["Variable operating costs"],
+        ["Fixed costs"],
+        { "style": "sum", "cells": ["Operating profit"] },
+        ["Tax"],
+        { "style": "result", "cells": ["Net income"] },
+        [],
+        ["Cash flow"],
+        ["Cash flow, added up"],
+        [],
+        [{ "value": "Net present value", "style": "kpi-label" }, { "formula": "=B13+NPV(DiscountRate,C13:G13)", "style": "kpi" }],
+        [{ "value": "Internal rate of return", "style": "kpi-label" }, { "formula": "=IRR(B13:G13)", "style": "kpi", "format": "percent1" }],
+        [{ "value": "Paid back in year", "style": "kpi-label" }, { "formula": "=IFERROR(MATCH(TRUE,INDEX(B14:G14>=0,0),0)-1,\"not in 5 years\")", "style": "kpi", "format": "0" }],
+        [{ "value": "Net margin in year 5", "style": "kpi-label" }, { "formula": "=G11/G4", "style": "kpi", "format": "percent1" }]
+      ],
+      "cells": {
+        "C4": { "formula": "=StartRevenue" },
+        "D4:G4": { "formula": "=C4*(1+Growth)" },
+        "C5:G5": { "formula": "=-C4*(1-GrossMargin)" },
+        "C6:G6": { "formula": "=C4+C5" },
+        "C7:G7": { "formula": "=-C4*OpexShare" },
+        "C8:G8": { "formula": "=-FixedCosts" },
+        "C9:G9": { "formula": "=SUM(C6:C8)" },
+        "C10:G10": { "formula": "=-MAX(0,C9)*TaxRate" },
+        "C11:G11": { "formula": "=C9+C10" },
+        "B13": { "formula": "=-Investment" },
+        "C13:G13": { "formula": "=C11" },
+        "B14": { "formula": "=B13" },
+        "C14:G14": { "formula": "=B14+C13" }
+      },
+      "conditional": [
+        { "range": "B14:G14", "when": "<", "value": 0, "color": "#9C0006" }
+      ],
+      "charts": [
+        {
+          "type": "column", "at": "A21", "width": 720, "height": 320,
+          "title": "Revenue and net income",
+          "series": [
+            { "name": "Revenue", "categories": "Model!C3:G3", "values": "Model!C4:G4" },
+            { "name": "Net income", "categories": "Model!C3:G3", "values": "Model!C11:G11", "type": "line" }
+          ]
+        }
+      ]
+    }
+  ]
+}

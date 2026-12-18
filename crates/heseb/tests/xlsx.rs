@@ -191,7 +191,14 @@ fn examples_render_without_warnings() {
     let mut files = heseb::Files::new();
     let logo = format!("{}/../../examples/logo.png", env!("CARGO_MANIFEST_DIR"));
     assert!(files.insert("logo.png", std::fs::read(logo).expect("the logo")));
-    for name in ["budget", "invoices", "dashboard", "report"] {
+    for name in [
+        "budget",
+        "invoices",
+        "dashboard",
+        "report",
+        "project-plan",
+        "financial-model",
+    ] {
         let r = heseb::render_with_files(&example(name), &files, &Limits::default())
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(r.warnings.is_empty(), "{name}: {:?}", r.warnings);
@@ -210,6 +217,22 @@ fn examples_render_without_warnings() {
     assert!(cell(s, "B4").contains("<v>33376.25</v>"));
     assert!(cell(s, "E4").contains("<v>17374</v>"));
     assert!(cell(s, "I15").contains("t=\"str\"") && cell(s, "I15").contains("überfällig"));
+    // The plan knows which task is late on its day, the model what the
+    // investment is worth.
+    let p = render(&example("project-plan"));
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(cell(s, "G10").contains("<v>late</v>"), "{}", cell(s, "G10"));
+    assert!(
+        cell(s, "G11").contains("<v>running</v>"),
+        "{}",
+        cell(s, "G11")
+    );
+    let p = render(&example("financial-model"));
+    let s = &p["xl/worksheets/sheet2.xml"];
+    assert!(cell(s, "B16").contains("<v>96470.3"), "{}", cell(s, "B16"));
+    assert!(cell(s, "B18").contains("<v>4</v>"), "{}", cell(s, "B18"));
+    let p = render(&example("invoices"));
+    let s = &p["xl/worksheets/sheet1.xml"];
     // Sums of cents carry the last binary digit, as they do in Excel.
     assert!(cell(s, "F18").contains("<v>39717.74"), "{}", cell(s, "F18"));
 }
@@ -1012,4 +1035,107 @@ fn pivot_tables_that_are_turned_down() {
         "{:?}",
         r.warnings
     );
+}
+
+const THEMED: &str = r##"{
+  "heseb": 1,
+  "theme": { "name": "House & Co",
+    "colors": { "accent1": "#0b6e4f", "text2": "#12303b", "link": "#aa0066" },
+    "fonts": { "heading": "Georgia", "body": "Verdana" } },
+  "sheets": [
+    { "name": "S", "split": "B4", "columns": { "A": { "width": 20 } }, "row_heights": { "1": 30 },
+      "rows": [
+        [{ "value": "Title", "font": "heading", "color": "text2", "size": 16 }, { "value": "x", "fill": { "base": "accent1", "lighter": 0.8 } }],
+        ["plain", { "value": "own", "font": "Arial" }, { "value": "web", "link": "https://example.com" }],
+        ["a", 1], ["b", 2]
+      ],
+      "charts": [{ "type": "column", "at": "D2", "series": [{ "name": "n", "values": "B3:B4", "color": "accent1" }] }] },
+    { "name": "T", "split": { "columns": 2 }, "rows": [[1, 2, 3]] }
+  ]
+}"##;
+
+#[test]
+fn themes_and_split_windows() {
+    let p = render(THEMED);
+    let theme = &p["xl/theme/theme1.xml"];
+    for want in [
+        " name=\"House &amp; Co\"",
+        "<a:accent1><a:srgbClr val=\"0B6E4F\"/></a:accent1>",
+        "<a:dk2><a:srgbClr val=\"12303B\"/></a:dk2>",
+        // What was not named stays as it is in Excel.
+        "<a:accent2><a:srgbClr val=\"C0504D\"/></a:accent2>",
+        "<a:hlink><a:srgbClr val=\"AA0066\"/></a:hlink>",
+        "<a:majorFont><a:latin typeface=\"Georgia\"/>",
+        "<a:minorFont><a:latin typeface=\"Verdana\"/>",
+    ] {
+        assert!(theme.contains(want), "{want}");
+    }
+    let styles = &p["xl/styles.xml"];
+    for want in [
+        "<name val=\"Verdana\"/><family val=\"2\"/><scheme val=\"minor\"/>",
+        "<color theme=\"3\"/><name val=\"Georgia\"/><family val=\"2\"/><scheme val=\"major\"/>",
+        "<fgColor theme=\"4\" tint=\"0.79998168889431442\"/>",
+        "<name val=\"Arial\"/>",
+        "FFAA0066",
+    ] {
+        assert!(styles.contains(want), "{want}\n{styles}");
+    }
+    assert!(!styles.contains("Calibri"), "{styles}");
+    assert!(p["xl/charts/chart1.xml"].contains("<a:schemeClr val=\"accent1\"/>"));
+
+    // 20 characters are 145 pixels; the heights are 30 + 15 + 15 points.
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(
+        s.contains(
+            "<pane xSplit=\"2565\" ySplit=\"1500\" topLeftCell=\"B4\" activePane=\"bottomRight\"/>"
+        ),
+        "{}",
+        &s[..900]
+    );
+    let t = &p["xl/worksheets/sheet2.xml"];
+    assert!(
+        t.contains("<pane xSplit=\"2310\" topLeftCell=\"C1\" activePane=\"topRight\"/>"),
+        "{}",
+        &t[..900]
+    );
+    let a = heseb::render(THEMED, &Limits::default()).expect("a workbook");
+    let b = heseb::render(THEMED, &Limits::default()).expect("a workbook");
+    assert!(a.xlsx == b.xlsx, "the same input gives the same bytes");
+}
+
+#[test]
+fn themes_that_are_turned_down() {
+    let no = |top: &str, sheet: &str, want: &str| {
+        let json = format!(
+            r#"{{ "heseb": 1, {top} "sheets": [{{ "name": "S", {sheet} "rows": [[1]] }}] }}"#
+        );
+        let got = match heseb::render(&json, &Limits::default()) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected a problem: {json}"),
+        };
+        assert!(got.contains(want), "{json}\nexpected: {want}\ngot: {got}");
+    };
+    no(
+        r#""theme": { "colors": { "accent1": "accent2" } },"#,
+        "",
+        "another colour of the theme",
+    );
+    no(
+        r#""theme": { "colors": { "acent1": "red" } },"#,
+        "",
+        "accent1",
+    );
+    no(
+        r#""theme": { "fonts": { "body": "a\nb" } },"#,
+        "",
+        "is not the name of a font",
+    );
+    no(
+        r#""theme": { "fonts": { "body": "heading" } },"#,
+        "",
+        "is not the name of a font",
+    );
+    no("", r#""split": "A1","#, "nothing to split");
+    no("", r#""split": "A5000","#, "up to 1000");
+    no("", r#""split": "A5", "freeze": "A2","#, "either");
 }

@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+mod post;
+
 use rust_xlsxwriter as xl;
 
 use crate::build::{Compare, CondRule, ValidationRule};
@@ -14,12 +16,13 @@ use crate::model::{ErrorStyle, SparkKind, When};
 use crate::addr::Range;
 use crate::build::{
     ChartRange, Content, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanLink, PlanSeries,
-    PlanSheet, PlanTable, PlanTextBox, SeriesName,
+    PlanSheet, PlanTable, PlanTextBox, PlanTheme, SeriesName,
 };
 use crate::color::Color;
 use crate::formula::Value;
 use crate::model::{
-    Axis, ChartKind, Hidden, Labels, LegendPosition, Paint, Run, Stacking, TotalFn, TrendKind,
+    Axis, ChartKind, Freeze, Hidden, Labels, LegendPosition, Paint, Run, Stacking, TotalFn,
+    TrendKind,
 };
 use crate::style::{
     Border, BorderStyle, Fill, HAlign, Pattern, Rotation, Script, StyleProps, Underline, VAlign,
@@ -32,7 +35,12 @@ const FIXED_CREATED: f64 = 36526.0;
 type R<T> = Result<T, xl::XlsxError>;
 
 fn color(c: Color) -> xl::Color {
-    xl::Color::RGB((u32::from(c.0) << 16) | (u32::from(c.1) << 8) | u32::from(c.2))
+    match c {
+        Color::Rgb(r, g, b) => {
+            xl::Color::RGB((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+        }
+        Color::Theme(t, shade) => xl::Color::Theme(t.column(), shade),
+    }
 }
 
 fn border(s: BorderStyle) -> xl::FormatBorder {
@@ -82,6 +90,7 @@ fn pattern(p: Pattern) -> xl::FormatPattern {
 /// The font of a look or of a run of rich text.
 #[allow(clippy::too_many_arguments)]
 fn font(
+    theme: &PlanTheme,
     mut f: xl::Format,
     name: Option<&str>,
     size: Option<f64>,
@@ -92,8 +101,18 @@ fn font(
     script: Option<Script>,
     col: Option<Color>,
 ) -> xl::Format {
-    if let Some(n) = name {
-        f = f.set_font_name(n);
+    match name {
+        Some("heading") => {
+            f = f
+                .set_font_name(theme.heading.as_deref().unwrap_or("Cambria"))
+                .set_font_scheme(xl::FontScheme::Headings);
+        }
+        Some("body") | None => {
+            if let Some(body) = &theme.body {
+                f = f.set_font_name(body).set_font_scheme(xl::FontScheme::Body);
+            }
+        }
+        Some(n) => f = f.set_font_name(n),
     }
     if let Some(s) = size {
         f = f.set_font_size(s);
@@ -128,8 +147,9 @@ fn font(
 }
 
 /// A look as the writer wants it.
-fn format(p: &StyleProps) -> xl::Format {
+fn format(theme: &PlanTheme, p: &StyleProps) -> xl::Format {
     let mut f = font(
+        theme,
         xl::Format::new(),
         p.font.as_deref(),
         p.size.map(|s| s.0),
@@ -248,8 +268,9 @@ fn format(p: &StyleProps) -> xl::Format {
     f
 }
 
-fn run_format(r: &Run, base: &StyleProps) -> xl::Format {
+fn run_format(theme: &PlanTheme, r: &Run, base: &StyleProps) -> xl::Format {
     font(
+        theme,
         xl::Format::new(),
         r.font.as_deref().or(base.font.as_deref()),
         r.size.or(base.size).map(|s| s.0),
@@ -290,7 +311,7 @@ impl Formats<'_> {
         let plan = self.plan;
         self.made
             .entry(id)
-            .or_insert_with(|| format(&plan.styles[id as usize]))
+            .or_insert_with(|| format(&plan.theme, &plan.styles[id as usize]))
     }
 }
 
@@ -788,8 +809,14 @@ impl Writer<'_> {
         if let Some(z) = s.zoom {
             ws.set_zoom(z);
         }
-        if s.freeze.rows > 0 || s.freeze.columns > 0 {
-            ws.set_freeze_panes(s.freeze.rows, s.freeze.columns as u16)?;
+        // A split is written as a freeze here and changed afterwards.
+        let pane = if s.split == Freeze::default() {
+            s.freeze
+        } else {
+            s.split
+        };
+        if pane.rows > 0 || pane.columns > 0 {
+            ws.set_freeze_panes(pane.rows, pane.columns as u16)?;
         }
 
         // Columns.
@@ -963,12 +990,14 @@ impl Writer<'_> {
                 Content::Rich(runs) => {
                     let base = &plan.styles[cell.style as usize];
                     if runs.len() == 1 {
-                        let own = run_format(&runs[0], base);
+                        let own = run_format(&plan.theme, &runs[0], base);
                         let merged = own.merge(self.formats.get(cell.style));
                         ws.write_string_with_format(r, c16, &runs[0].text, &merged)?;
                     } else {
-                        let made: Vec<xl::Format> =
-                            runs.iter().map(|run| run_format(run, base)).collect();
+                        let made: Vec<xl::Format> = runs
+                            .iter()
+                            .map(|run| run_format(&plan.theme, run, base))
+                            .collect();
                         let parts: Vec<(&xl::Format, &str)> = made
                             .iter()
                             .zip(runs)
@@ -1055,7 +1084,7 @@ impl Writer<'_> {
             ws.insert_image(im.at.row, im.at.col as u16, &image)?;
         }
         for t in &s.text_boxes {
-            ws.insert_shape(t.at.row, t.at.col as u16, &text_box(t))?;
+            ws.insert_shape(t.at.row, t.at.col as u16, &text_box(&plan.theme, t))?;
         }
         for p in &s.pivots {
             let src = p.source.range;
@@ -1188,14 +1217,18 @@ fn custom_filter(
     }
 }
 
-fn text_box(t: &PlanTextBox) -> xl::Shape {
+fn text_box(theme: &PlanTheme, t: &PlanTextBox) -> xl::Shape {
     let mut shape = xl::Shape::textbox()
         .set_text(&t.text)
         .set_width(t.width)
         .set_height(t.height);
     let mut font = xl::ShapeFont::new();
     if let Some(name) = &t.font {
-        font = font.set_name(name);
+        font = font.set_name(match name.as_str() {
+            "heading" => theme.heading.as_deref().unwrap_or("Cambria"),
+            "body" => theme.body.as_deref().unwrap_or("Calibri"),
+            n => n,
+        });
     }
     if let Some(size) = t.size {
         font = font.set_size(size);
@@ -1261,7 +1294,8 @@ fn text_box(t: &PlanTextBox) -> xl::Shape {
 
 /// Writes the plan as the bytes of an XLSX file.
 pub fn write(plan: &Plan) -> Result<Vec<u8>, String> {
-    write_inner(plan).map_err(|e| e.to_string())
+    let bytes = write_inner(plan).map_err(|e| e.to_string())?;
+    post::finish(plan, bytes)
 }
 
 fn write_inner(plan: &Plan) -> R<Vec<u8>> {
@@ -1313,6 +1347,10 @@ fn write_inner(plan: &Plan) -> R<Vec<u8>> {
     }
     wb.set_properties(&props);
 
+    if plan.theme.body.is_some() {
+        let usual = format(&plan.theme, &StyleProps::default());
+        wb.set_default_format(&usual, 20, 64)?;
+    }
     let mut w = Writer {
         plan,
         formats: Formats {
@@ -1321,9 +1359,7 @@ fn write_inner(plan: &Plan) -> R<Vec<u8>> {
         },
     };
     for si in 0..plan.sheets.len() {
-        let mut ws = xl::Worksheet::new();
-        w.sheet(si, &mut ws)?;
-        wb.push_worksheet(ws);
+        w.sheet(si, wb.add_worksheet())?;
     }
     for n in &plan.names {
         let name = match n.scope {

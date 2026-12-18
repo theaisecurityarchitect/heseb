@@ -1,0 +1,69 @@
+{
+  "heseb": 1,
+  "info": { "title": "Project plan", "author": "Heseb example" },
+  "lang": "en", "region": "GB",
+  "now": "2027-02-03",
+  "styles": {
+    "default": { "font": "Aptos", "size": 11 },
+    "title": { "size": 18, "bold": true, "color": "#1F3864" },
+    "muted": { "color": "#666666", "italic": true },
+    "kpi-label": { "color": "#666666", "align": "right" },
+    "kpi": { "bold": true, "border": { "bottom": "thin" } },
+    "week": { "bold": true, "color": "white", "fill": "#1F3864", "align": "center", "format": "dd.mm." }
+  },
+  "names": { "Today": "=TODAY()" },
+  "sheets": [
+    {
+      "name": "Plan",
+      "freeze": "B7",
+      "gridlines": false,
+      "columns": { "A": { "width": 30 }, "B": { "width": 12 }, "C": { "width": 12 }, "D": { "width": 7 }, "E": { "width": 12 }, "F": { "width": 9 }, "G": { "width": 10 }, "H": { "width": 2 }, "I:T": { "width": 7 } },
+      "rows": [
+        [{ "value": "Website relaunch", "style": "title" }],
+        [{ "value": "Working days only; the bars show calendar weeks from Monday.", "style": "muted" }],
+        [],
+        [{ "value": "As of", "style": "kpi-label" }, { "formula": "=Today", "style": "kpi", "format": "date" }, null,
+         { "value": "Done", "style": "kpi-label", "colspan": 2 }, null, { "formula": "=SUMPRODUCT(Tasks[Days],Tasks[Done])/SUM(Tasks[Days])", "style": "kpi", "format": "percent" },
+         { "formula": "=COUNTIF(Tasks[Status],\"late\")&\" late\"", "style": "kpi" }],
+        []
+      ],
+      "cells": {
+        "I6": { "date": "2027-01-04", "style": "week" },
+        "J6:T6": { "formula": "=I6+7", "style": "week" }
+      },
+      "tables": [
+        {
+          "name": "Tasks", "at": "A6", "style": "light1", "filter": false,
+          "columns": [
+            { "name": "Task" },
+            { "name": "Owner" },
+            { "name": "Start", "format": "date" },
+            { "name": "Days", "align": "center" },
+            { "name": "End", "formula": "=WORKDAY([@Start],[@Days]-1)", "format": "date" },
+            { "name": "Done", "format": "percent" },
+            { "name": "Status", "formula": "=IF([@Done]>=1,\"done\",IF([@End]<Today,\"late\",IF([@Start]>Today,\"planned\",\"running\")))" }
+          ],
+          "rows": [
+            ["Kick-off and goals", "Amira", "2027-01-04", 3, null, 1],
+            ["Content inventory", "Jonas", "2027-01-07", 6, null, 1],
+            ["Information architecture", "Amira", "2027-01-15", 5, null, 1],
+            ["Design concept", "Lena", "2027-01-18", 10, null, 0.8],
+            ["Templates and components", "Tarek", "2027-01-28", 12, null, 0.35],
+            ["Content migration", "Jonas", "2027-02-08", 10, null, 0],
+            ["Accessibility review", "Lena", "2027-02-22", 4, null, 0],
+            ["Testing and fixes", "Tarek", "2027-02-26", 8, null, 0],
+            ["Launch", "Amira", "2027-03-10", 2, null, 0]
+          ]
+        }
+      ],
+      "conditional": [
+        { "range": "I7:T15", "formula": "=AND(I$6<=$E7,I$6+6>=$C7,$F7>=1)", "fill": "#A9D18E" },
+        { "range": "I7:T15", "formula": "=AND(I$6<=$E7,I$6+6>=$C7,$G7=\"late\")", "fill": "#F4B183" },
+        { "range": "I7:T15", "formula": "=AND(I$6<=$E7,I$6+6>=$C7)", "fill": "#8FAADC" },
+        { "range": "F7:F15", "bar": "#63BE7B" },
+        { "range": "G7:G15", "when": "=", "value": "late", "color": "#9C0006", "bold": true },
+        { "range": "G7:G15", "when": "=", "value": "done", "color": "#548235" }
+      ]
+    }
+  ]
+}

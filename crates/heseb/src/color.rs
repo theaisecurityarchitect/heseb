@@ -2,11 +2,87 @@
 
 use serde_json::{Value, json};
 
-use crate::decode::{Cx, Decode, Defs, closest};
+use crate::decode::{Cx, Decode, Defs, closest, suggest};
 
-/// An opaque colour as red, green and blue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub struct Color(pub u8, pub u8, pub u8);
+/// An opaque colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Color {
+    /// Red, green and blue.
+    Rgb(u8, u8, u8),
+    /// A colour of the theme, in one of the shades Excel offers: 0 is the
+    /// colour itself, 1 to 5 are the steps of the palette.
+    Theme(ThemeColor, u8),
+}
+
+/// A place in the palette of a theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThemeColor {
+    /// The background.
+    Background,
+    /// The text.
+    Text,
+    /// The second background.
+    Background2,
+    /// The second text colour.
+    Text2,
+    /// The accents, from 1 to 6.
+    Accent(u8),
+}
+
+impl ThemeColor {
+    /// Reads a name such as `accent1`.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "background" => Self::Background,
+            "text" => Self::Text,
+            "background2" => Self::Background2,
+            "text2" => Self::Text2,
+            _ => {
+                let n: u8 = s.strip_prefix("accent")?.parse().ok()?;
+                if !(1..=6).contains(&n) || s.len() != 7 {
+                    return None;
+                }
+                Self::Accent(n)
+            }
+        })
+    }
+
+    /// The column in Excel's palette, from 0.
+    pub const fn column(self) -> u8 {
+        match self {
+            Self::Background => 0,
+            Self::Text => 1,
+            Self::Background2 => 2,
+            Self::Text2 => 3,
+            Self::Accent(n) => 3 + n,
+        }
+    }
+
+    /// The steps of the palette: positive ones are lighter, negative ones
+    /// darker, in per cent.
+    const fn steps(self) -> [i32; 5] {
+        match self {
+            Self::Background => [-5, -15, -25, -35, -50],
+            Self::Text => [50, 35, 25, 15, 5],
+            Self::Background2 => [-10, -25, -50, -75, -90],
+            Self::Text2 | Self::Accent(_) => [80, 60, 40, -25, -50],
+        }
+    }
+}
+
+/// The names of the colours of a theme.
+pub const THEME_NAMES: &[&str] = &[
+    "text",
+    "background",
+    "text2",
+    "background2",
+    "accent1",
+    "accent2",
+    "accent3",
+    "accent4",
+    "accent5",
+    "accent6",
+];
 
 const NAMES: &[(&str, u32)] = &[
     ("aliceblue", 0xF0F8FF),
@@ -161,26 +237,17 @@ const NAMES: &[(&str, u32)] = &[
 
 impl Color {
     /// Black.
-    pub const BLACK: Self = Self(0, 0, 0);
+    pub const BLACK: Self = Self::Rgb(0, 0, 0);
     /// White.
-    pub const WHITE: Self = Self(255, 255, 255);
+    pub const WHITE: Self = Self::Rgb(255, 255, 255);
 
     /// A colour from `0xRRGGBB`.
     pub const fn from_u32(n: u32) -> Self {
-        Self((n >> 16) as u8, (n >> 8) as u8, n as u8)
+        Self::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
     }
 
-    /// The colour as `0xRRGGBB`.
-    pub const fn to_u32(self) -> u32 {
-        (self.0 as u32) << 16 | (self.1 as u32) << 8 | self.2 as u32
-    }
-
-    /// The colour as `RRGGBB`.
-    pub fn hex(self) -> String {
-        format!("{:02X}{:02X}{:02X}", self.0, self.1, self.2)
-    }
-
-    /// Reads `#rgb`, `#rrggbb`, `rgb(r, g, b)` or a name such as `navy`.
+    /// Reads `#rgb`, `#rrggbb`, `rgb(r, g, b)`, a name such as `navy` or a
+    /// colour of the theme such as `accent1`.
     pub fn parse(s: &str) -> Result<Self, String> {
         let t = s.trim();
         if let Some(hex) = t.strip_prefix('#') {
@@ -193,7 +260,7 @@ impl Color {
                 3 => {
                     let n = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
                     let (r, g, b) = ((n >> 8) & 15, (n >> 4) & 15, n & 15);
-                    Ok(Self((r * 17) as u8, (g * 17) as u8, (b * 17) as u8))
+                    Ok(Self::Rgb((r * 17) as u8, (g * 17) as u8, (b * 17) as u8))
                 }
                 6 => Ok(Self::from_u32(
                     u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?,
@@ -228,45 +295,131 @@ impl Color {
                     }
                 }
             }
-            return Ok(Self(out[0], out[1], out[2]));
+            return Ok(Self::Rgb(out[0], out[1], out[2]));
         }
         let key = lower.replace([' ', '-', '_'], "");
         if let Some((_, n)) = NAMES.iter().find(|(name, _)| *name == key) {
             return Ok(Self::from_u32(*n));
         }
-        let hint = closest(&key, NAMES.iter().map(|(n, _)| *n));
+        if let Some(t) = ThemeColor::parse(&key) {
+            return Ok(Self::Theme(t, 0));
+        }
+        let hint = closest(
+            &key,
+            NAMES
+                .iter()
+                .map(|(n, _)| *n)
+                .chain(THEME_NAMES.iter().copied()),
+        );
         Err(match hint {
             Some(h) => format!("\"{s}\" is not a colour; did you mean \"{h}\"?"),
             None => format!("\"{s}\" is not a colour"),
         })
     }
 
-    /// How bright the colour looks, from 0 to 1.
-    pub fn luminance(self) -> f64 {
-        (0.2126 * f64::from(self.0) + 0.7152 * f64::from(self.1) + 0.0722 * f64::from(self.2))
-            / 255.0
+    /// The colour mixed with white (positive) or black (negative), from -1
+    /// to 1. Colours of the theme come only in the steps Excel offers.
+    fn shaded(self, amount: f64) -> Result<Self, String> {
+        match self {
+            Self::Rgb(r, g, b) => {
+                let mix = |c: u8| -> u8 {
+                    let c = f64::from(c);
+                    let v = if amount >= 0.0 {
+                        c + (255.0 - c) * amount
+                    } else {
+                        c * (1.0 + amount)
+                    };
+                    v.round().clamp(0.0, 255.0) as u8
+                };
+                Ok(Self::Rgb(mix(r), mix(g), mix(b)))
+            }
+            Self::Theme(..) if amount == 0.0 => Ok(self),
+            Self::Theme(t, _) => {
+                let steps = t.steps();
+                let wanted = (amount * 100.0).round() as i32;
+                match steps
+                    .iter()
+                    .position(|s| *s == wanted && (amount * 100.0 - f64::from(*s)).abs() < 0.01)
+                {
+                    Some(i) => Ok(Self::Theme(t, i as u8 + 1)),
+                    None => {
+                        let all: Vec<String> = steps
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "\"{}\": {}",
+                                    if *s > 0 { "lighter" } else { "darker" },
+                                    f64::from(s.abs()) / 100.0
+                                )
+                            })
+                            .collect();
+                        Err(format!(
+                            "Excel has this colour of the theme only in the shades {}",
+                            all.join(", ")
+                        ))
+                    }
+                }
+            }
+        }
     }
 
-    /// The colour mixed with white (positive) or black (negative), from -1 to 1.
-    pub fn tint(self, amount: f64) -> Self {
-        let mix = |c: u8| -> u8 {
-            let c = f64::from(c);
-            let v = if amount >= 0.0 {
-                c + (255.0 - c) * amount
-            } else {
-                c * (1.0 + amount)
-            };
-            v.round().clamp(0.0, 255.0) as u8
-        };
-        Self(mix(self.0), mix(self.1), mix(self.2))
+    /// Reads `{ "base": "accent1", "lighter": 0.8 }`.
+    fn from_object(map: &serde_json::Map<String, Value>, cx: &mut Cx) -> Option<Self> {
+        let mut base = None;
+        let mut amount: Option<f64> = None;
+        for (k, v) in map {
+            match k.as_str() {
+                "base" => base = cx.key(k, |cx| Self::decode(v, cx)),
+                "lighter" | "darker" => {
+                    let n = v.as_f64().filter(|n| (0.0..=1.0).contains(n));
+                    match (n, amount) {
+                        (None, _) => {
+                            cx.key(k, |cx| cx.expected("a share from 0 to 1", v));
+                            return None;
+                        }
+                        (Some(_), Some(_)) => {
+                            cx.error("a colour is made lighter or darker, not both", None);
+                            return None;
+                        }
+                        (Some(n), None) => amount = Some(if k == "lighter" { n } else { -n }),
+                    }
+                }
+                _ => cx.key(k, |cx| {
+                    cx.error(
+                        format!("unknown property \"{k}\" in a colour"),
+                        suggest(k, &["base", "lighter", "darker"]),
+                    );
+                }),
+            }
+        }
+        if !map.contains_key("base") {
+            cx.error("a colour as an object needs the property \"base\"", None);
+            return None;
+        }
+        let base = base?;
+        if matches!(base, Self::Theme(_, 1..)) {
+            cx.error("a shade cannot be shaded again", None);
+            return None;
+        }
+        match base.shaded(amount.unwrap_or(0.0)) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                cx.error(e, None);
+                None
+            }
+        }
     }
 }
 
 impl Decode for Color {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
-        let Value::String(s) = v else {
-            cx.expected("a colour", v);
-            return None;
+        let s = match v {
+            Value::String(s) => s,
+            Value::Object(map) => return cx.nested(|cx| Self::from_object(map, cx)),
+            _ => {
+                cx.expected("a colour", v);
+                return None;
+            }
         };
         match Self::parse(s) {
             Ok(c) => Some(c),
@@ -283,10 +436,19 @@ impl Decode for Color {
         }
     }
 
-    fn schema(_: &mut Defs) -> Value {
-        json!({
-            "type": "string",
-            "description": "A colour: \"#rgb\", \"#rrggbb\", \"rgb(r, g, b)\" or a name such as \"navy\"."
+    fn schema(defs: &mut Defs) -> Value {
+        defs.named("Color", |_| {
+            json!({
+                "description": "A colour: \"#rgb\", \"#rrggbb\", \"rgb(r, g, b)\", a name such as \"navy\", a colour of the theme (text, background, text2, background2, accent1 to accent6), or { base, lighter } or { base, darker } for a shade of one.",
+                "anyOf": [
+                    { "type": "string" },
+                    { "type": "object", "properties": {
+                        "base": { "type": "string" },
+                        "lighter": { "type": "number", "minimum": 0, "maximum": 1 },
+                        "darker": { "type": "number", "minimum": 0, "maximum": 1 }
+                    }, "required": ["base"], "additionalProperties": false }
+                ]
+            })
         })
     }
 }
@@ -297,17 +459,57 @@ mod tests {
 
     #[test]
     fn parses() {
-        assert_eq!(Color::parse("#1a2b3c"), Ok(Color(0x1a, 0x2b, 0x3c)));
-        assert_eq!(Color::parse("#fa0"), Ok(Color(255, 170, 0)));
-        assert_eq!(Color::parse("Navy"), Ok(Color(0, 0, 128)));
-        assert_eq!(Color::parse("dark blue"), Ok(Color(0, 0, 139)));
-        assert_eq!(Color::parse("rgb(20, 40, 60)"), Ok(Color(20, 40, 60)));
-        assert_eq!(Color::parse("rgb(100%, 0%, 50%)"), Ok(Color(255, 0, 128)));
+        assert_eq!(Color::parse("#1a2b3c"), Ok(Color::Rgb(0x1a, 0x2b, 0x3c)));
+        assert_eq!(Color::parse("#fa0"), Ok(Color::Rgb(255, 170, 0)));
+        assert_eq!(Color::parse("Navy"), Ok(Color::Rgb(0, 0, 128)));
+        assert_eq!(Color::parse("dark blue"), Ok(Color::Rgb(0, 0, 139)));
+        assert_eq!(Color::parse("rgb(20, 40, 60)"), Ok(Color::Rgb(20, 40, 60)));
+        assert_eq!(
+            Color::parse("rgb(100%, 0%, 50%)"),
+            Ok(Color::Rgb(255, 0, 128))
+        );
         assert!(Color::parse("#12").is_err());
         assert!(Color::parse("#gggggg").is_err());
         assert!(Color::parse("#11223344").unwrap_err().contains("opacity"));
         assert!(Color::parse("nvy").unwrap_err().contains("navy"));
         assert!(Color::parse("rgb(300,0,0)").is_err());
-        assert_eq!(Color(0x1a, 0x2b, 0x3c).hex(), "1A2B3C");
+    }
+
+    #[test]
+    fn colours_of_the_theme() {
+        let read = |v: Value| {
+            let mut cx = Cx::new(8);
+            let c = Color::decode(&v, &mut cx);
+            let p = cx.finish();
+            (c, p.first().map(|p| p.message.clone()).unwrap_or_default())
+        };
+        let accent = ThemeColor::Accent(1);
+        assert_eq!(read(json!("accent1")).0, Some(Color::Theme(accent, 0)));
+        assert_eq!(
+            read(json!({ "base": "accent1", "lighter": 0.8 })).0,
+            Some(Color::Theme(accent, 1))
+        );
+        assert_eq!(
+            read(json!({ "base": "accent1", "darker": 0.25 })).0,
+            Some(Color::Theme(accent, 4))
+        );
+        assert_eq!(
+            read(json!({ "base": "#646464", "darker": 0.5 })).0,
+            Some(Color::Rgb(50, 50, 50))
+        );
+        assert!(read(json!("accent7")).1.contains("accent"));
+        assert!(
+            read(json!({ "base": "accent1", "lighter": 0.3 }))
+                .1
+                .contains("0.4")
+        );
+        assert!(
+            read(json!({ "base": "red", "lighter": 2 }))
+                .1
+                .contains("0 to 1")
+        );
+        assert!(read(json!({ "lighter": 0.5 })).1.contains("base"));
+        let shade = json!({ "base": { "base": "accent1", "lighter": 0.8 }, "darker": 0.5 });
+        assert!(read(shade).1.contains("again"));
     }
 }

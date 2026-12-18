@@ -18,7 +18,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Text, numbers, dates, times, durations, booleans, errors, links, rich text
 - [x] Number formats: currencies, percentages, dates and own formats, by language
 - [x] Styles by name, fonts, fills, borders, alignment, rotation, wrapping
-- [ ] Themes: the colours and fonts of the workbook as a whole
+- [x] Themes: the colours and fonts of the workbook as a whole, and shades of their colours
 - [x] Merged cells, row heights, column widths that fit the content, grouping, hiding
 - [x] Text that looks like a formula stays text
 
@@ -34,7 +34,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Filters on ranges with their conditions set, and the rows hidden
 - [ ] Filters of tables with conditions; sorting
 - [x] Frozen panes, zoom
-- [ ] Split views
+- [x] Split views
 - [x] Data validation: lists, ranges, messages
 - [x] Conditional formatting: rules, colour scales, data bars, icons
 - [x] Pivot tables that Excel fills when it opens the file
@@ -46,7 +46,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Charts: column, bar, line, area, pie, doughnut, scatter, radar, stock, combined
 - [ ] Bubble charts
 - [x] Axes, titles, legends, labels, trend lines, own colours
-- [ ] Charts in the colours of a theme of one's own (comes with themes)
+- [x] Charts in the colours of a theme of one's own
 - [ ] Charts seen drawn in Excel (so far their XML is checked, not their picture)
 - [x] Pictures (PNG, JPEG, GIF, BMP) and text boxes
 - [ ] Other shapes: lines, arrows, rectangles, ovals
@@ -61,4 +61,4 @@ An item is ticked when it works, is tested and is documented.
 ## 7. Templates and existing files
 - [ ] Start from a given XLSX or XLTX and fill it
 - [ ] Change an existing XLSX by JSON instructions and leave everything else in it untouched
-- [ ] Good own templates: budget, invoice list, project plan, financial model, dashboard
+- [x] Workbooks to start from, under `examples`: budget, invoice list, project plan, financial model, dashboard, report
