@@ -182,37 +182,158 @@ pub fn num_cmp(a: f64, b: f64) -> Ordering {
 /// The plain letters a letter with an accent is sorted with.
 fn plain_letters(c: char) -> &'static str {
     match c {
-        'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
-        'æ' => "ae",
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
-        'ď' | 'đ' | 'ð' => "d",
-        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
-        'ĥ' | 'ħ' => "h",
-        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
-        'ĵ' => "j",
-        'ķ' => "k",
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
-        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
-        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'à'..='å'
+        | 'ā'
+        | 'ă'
+        | 'ą'
+        | 'ǎ'
+        | 'ǟ'
+        | 'ǡ'
+        | 'ǻ'
+        | 'ȁ'
+        | 'ȃ'
+        | 'ȧ'
+        | 'ḁ'
+        | 'ạ'
+        | 'ả'
+        | 'ấ'
+        | 'ầ'
+        | 'ẩ'
+        | 'ẫ'
+        | 'ậ'
+        | 'ắ'
+        | 'ằ'
+        | 'ẳ'
+        | 'ẵ'
+        | 'ặ' => "a",
+        'æ' | 'ǣ' | 'ǽ' => "ae",
+        'ƀ' | 'ḃ' | 'ḅ' | 'ḇ' => "b",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'ḉ' => "c",
+        'ð' | 'ď' | 'đ' | 'ḋ' | 'ḍ' | 'ḏ' | 'ḑ' | 'ḓ' => "d",
+        'ǆ' | 'ǳ' => "dz",
+        'è'..='ë'
+        | 'ē'
+        | 'ĕ'
+        | 'ė'
+        | 'ę'
+        | 'ě'
+        | 'ȅ'
+        | 'ȇ'
+        | 'ȩ'
+        | 'ḕ'
+        | 'ḗ'
+        | 'ḙ'
+        | 'ḛ'
+        | 'ḝ'
+        | 'ẹ'
+        | 'ẻ'
+        | 'ẽ'
+        | 'ế'
+        | 'ề'
+        | 'ể'
+        | 'ễ'
+        | 'ệ' => "e",
+        'ḟ' => "f",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' | 'ḡ' => "g",
+        'ĥ' | 'ħ' | 'ȟ' | 'ḣ' | 'ḥ' | 'ḧ' | 'ḩ' | 'ḫ' | 'ẖ' => "h",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ḭ' | 'ḯ' | 'ỉ' | 'ị' => {
+            "i"
+        }
+        'ĳ' => "ij",
+        'ĵ' | 'ǰ' => "j",
+        'ķ' | 'ǩ' | 'ḱ' | 'ḳ' | 'ḵ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'ḷ' | 'ḹ' | 'ḻ' | 'ḽ' => "l",
+        'ǉ' => "lj",
+        'ḿ' | 'ṁ' | 'ṃ' => "m",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ǹ' | 'ṅ' | 'ṇ' | 'ṉ' | 'ṋ' => "n",
+        'ǌ' => "nj",
+        'ò'..='ö'
+        | 'ø'
+        | 'ō'
+        | 'ŏ'
+        | 'ő'
+        | 'ơ'
+        | 'ǒ'
+        | 'ǫ'
+        | 'ǭ'
+        | 'ǿ'
+        | 'ȍ'
+        | 'ȏ'
+        | 'ȫ'
+        | 'ȭ'
+        | 'ȯ'
+        | 'ȱ'
+        | 'ṍ'
+        | 'ṏ'
+        | 'ṑ'
+        | 'ṓ'
+        | 'ọ'
+        | 'ỏ'
+        | 'ố'
+        | 'ồ'
+        | 'ổ'
+        | 'ỗ'
+        | 'ộ'
+        | 'ớ'
+        | 'ờ'
+        | 'ở'
+        | 'ỡ'
+        | 'ợ' => "o",
         'œ' => "oe",
-        'ŕ' | 'ŗ' | 'ř' => "r",
-        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+        'ṕ' | 'ṗ' => "p",
+        'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' | 'ṙ' | 'ṛ' | 'ṝ' | 'ṟ' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'ṡ' | 'ṣ' | 'ṥ' | 'ṧ' | 'ṩ' => "s",
         'ß' => "ss",
-        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'ţ' | 'ť' | 'ŧ' | 'ț' | 'ṫ' | 'ṭ' | 'ṯ' | 'ṱ' | 'ẗ' => "t",
         'þ' => "th",
-        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
-        'ŵ' => "w",
-        'ý' | 'ÿ' | 'ŷ' => "y",
-        'ź' | 'ż' | 'ž' => "z",
+        'ù'..='ü'
+        | 'ũ'
+        | 'ū'
+        | 'ŭ'
+        | 'ů'
+        | 'ű'
+        | 'ų'
+        | 'ư'
+        | 'ǔ'
+        | 'ǖ'
+        | 'ǘ'
+        | 'ǚ'
+        | 'ǜ'
+        | 'ȕ'
+        | 'ȗ'
+        | 'ṳ'
+        | 'ṵ'
+        | 'ṷ'
+        | 'ṹ'
+        | 'ṻ'
+        | 'ụ'
+        | 'ủ'
+        | 'ứ'
+        | 'ừ'
+        | 'ử'
+        | 'ữ'
+        | 'ự' => "u",
+        'ṽ' | 'ṿ' => "v",
+        'ŵ' | 'ẁ' | 'ẃ' | 'ẅ' | 'ẇ' | 'ẉ' | 'ẘ' => "w",
+        'ẋ' | 'ẍ' => "x",
+        'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ẏ' | 'ẙ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => "y",
+        'ź' | 'ż' | 'ž' | 'ẑ' | 'ẓ' | 'ẕ' => "z",
         _ => "",
     }
 }
 
+/// Hyphens and apostrophes, which a dictionary passes over.
+const fn passed_over(c: char) -> bool {
+    matches!(c, '-' | '\'')
+}
+
 /// What a text is sorted by first: signs before digits before letters,
-/// letters without their accents.
+/// letters without their accents, also where the accent is a character of
+/// its own.
 fn sort_keys(s: &str) -> impl Iterator<Item = (u8, char)> {
-    s.chars().flat_map(char::to_lowercase).flat_map(|c| {
+    let skip = |c: &char| !passed_over(*c) && !matches!(c, '\u{300}'..='\u{36f}');
+    let lower = s.chars().flat_map(char::to_lowercase).filter(skip);
+    lower.flat_map(|c| {
         let plain = plain_letters(c);
         let own = plain.is_empty().then_some(c);
         plain.chars().chain(own).map(|c| {
@@ -227,9 +348,14 @@ fn sort_keys(s: &str) -> impl Iterator<Item = (u8, char)> {
 }
 
 /// Orders two texts without regard to case, as a dictionary does: "Ä" stands
-/// beside "A". Texts that differ in anything but case are never equal.
+/// beside "A", and "co-op" right after "coop". Texts that differ in anything
+/// but case are never equal.
 pub fn text_cmp(a: &str, b: &str) -> Ordering {
-    sort_keys(a).cmp(sort_keys(b)).then_with(|| lower_cmp(a, b))
+    let over = |s: &str| s.chars().filter(|c| passed_over(*c)).count();
+    sort_keys(a)
+        .cmp(sort_keys(b))
+        .then_with(|| over(a).cmp(&over(b)))
+        .then_with(|| lower_cmp(a, b))
 }
 
 fn lower_cmp(a: &str, b: &str) -> Ordering {
@@ -414,6 +540,21 @@ pub fn parse_number(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texts_in_the_order_of_a_dictionary() {
+        let sorted = [
+            "", "!", "1", "a", "Ä", "ạ", "ab", "a-b", "a'-b", "a-z", "b", "coop", "co-op", "z",
+        ];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(text_cmp(a, b), i.cmp(&j), "{a} {b}");
+            }
+        }
+        assert_eq!(text_cmp("A\u{308}b", "ac"), Ordering::Less);
+        assert_ne!(text_cmp("A\u{308}", "Ä"), Ordering::Equal);
+        assert_eq!(text_cmp("ÄB", "äb"), Ordering::Equal);
+    }
 
     #[test]
     fn general_format() {

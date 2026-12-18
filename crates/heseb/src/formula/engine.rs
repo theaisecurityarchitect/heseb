@@ -65,15 +65,30 @@ pub struct SheetData {
     pub used_rows: u32,
     /// The number of columns in use.
     pub used_cols: u32,
-    /// Formulas that may spill and are not calculated yet, by row and
-    /// column.
-    pending_spills: BTreeSet<(u32, u32, u32)>,
+    /// Formulas that may spill and are not calculated yet, by
+    /// column, then by row.
+    pending_spills: BTreeMap<u32, BTreeSet<(u32, u32)>>,
     /// The rows that are not shown, and whether a filter hides them.
     /// `SUBTOTAL` and `AGGREGATE` leave such rows out.
     pub hidden_rows: HashMap<u32, bool>,
 }
 
 impl SheetData {
+    /// Notes a formula that may fill cells and is not calculated yet.
+    fn wait(&mut self, cell: CellRef, f: u32) {
+        let rows = self.pending_spills.entry(cell.col).or_default();
+        rows.insert((cell.row, f));
+    }
+
+    fn wait_no_more(&mut self, cell: CellRef, f: u32) {
+        if let Some(rows) = self.pending_spills.get_mut(&cell.col) {
+            rows.remove(&(cell.row, f));
+            if rows.is_empty() {
+                self.pending_spills.remove(&cell.col);
+            }
+        }
+    }
+
     /// The cell, if it has content.
     pub fn slot(&self, row: u32, col: u32) -> Option<&Slot> {
         self.cols.get(&col)?.get(&row)
@@ -149,6 +164,32 @@ pub struct NameDef {
     /// Whether formulas can be calculated with it. What uses another is
     /// unknown.
     pub known: bool,
+}
+
+/// Cells read as empty that a formula may still fill.
+#[derive(Debug, Clone, Default)]
+struct Early {
+    by: HashMap<u32, Vec<Range>>,
+    len: usize,
+}
+
+impl Early {
+    fn note(&mut self, f: u32, range: Range) {
+        if self.len >= 100_000 {
+            return;
+        }
+        let list = self.by.entry(f).or_default();
+        if list.last() != Some(&range) {
+            list.push(range);
+            self.len += 1;
+        }
+    }
+
+    fn overlaps(&self, f: u32, range: &Range) -> bool {
+        self.by
+            .get(&f)
+            .is_some_and(|l| l.iter().any(|r| r.overlaps(range)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +297,7 @@ pub struct Engine {
     pub iterates: bool,
     /// Formulas not calculated yet that may fill cells another formula has
     /// already read as empty, with those cells.
-    early: RefCell<Vec<(u32, Range)>>,
+    early: RefCell<Early>,
 }
 
 /// The default budget of steps.
@@ -329,7 +370,7 @@ impl Engine {
         });
         let s = &mut self.sheets[sheet as usize];
         if may_spill {
-            s.pending_spills.insert((cell.row, cell.col, idx));
+            s.wait(cell, idx);
         }
         s.put(
             cell.row,
@@ -389,9 +430,7 @@ impl Engine {
         let f = &mut self.formulas[idx as usize];
         f.fills = Some(fills);
         f.may_spill = true;
-        self.sheets[sheet as usize]
-            .pending_spills
-            .insert((cell.row, cell.col, idx));
+        self.sheets[sheet as usize].wait(cell, idx);
         idx
     }
 
@@ -432,9 +471,7 @@ impl Engine {
         let f = &mut self.formulas[idx as usize];
         f.single = single;
         f.may_spill = false;
-        self.sheets[sheet as usize]
-            .pending_spills
-            .remove(&(cell.row, cell.col, idx));
+        self.sheets[sheet as usize].wait_no_more(cell, idx);
         idx
     }
 
@@ -581,11 +618,14 @@ impl Engine {
     fn spills_ready(&self, sheet: u32, range: Range) -> R<()> {
         let s = &self.sheets[sheet as usize];
         let mut seen = 0u64;
-        for &(_, col, f) in s.pending_spills.range(..=(range.r2, u32::MAX, u32::MAX)) {
+        let mut seen_columns = 0u64;
+        let columns = s.pending_spills.range(..=range.c2);
+        let waiting = columns.flat_map(|(_, rows)| {
+            seen_columns += 1;
+            rows.range(..=(range.r2, u32::MAX))
+        });
+        for &(_, f) in waiting {
             seen += 1;
-            if col > range.c2 {
-                continue;
-            }
             let fm = &self.formulas[f as usize];
             match (fm.state, fm.fills) {
                 (State::New, _) => return Err(Stop::Need(f)),
@@ -593,15 +633,12 @@ impl Engine {
                 // these cells, the two need each other.
                 (State::Running, Some(r)) if r.overlaps(&range) => return Err(Stop::Need(f)),
                 (State::Running, None) => {
-                    let mut early = self.early.borrow_mut();
-                    if early.last() != Some(&(f, range)) && early.len() < 100_000 {
-                        early.push((f, range));
-                    }
+                    self.early.borrow_mut().note(f, range);
                 }
                 _ => {}
             }
         }
-        self.tick(seen / 8)?;
+        self.tick((seen + seen_columns) / 8)?;
         Ok(())
     }
 
@@ -826,8 +863,7 @@ impl Engine {
         fm.state = State::Done;
         let (sheet, cell) = (fm.sheet, fm.cell);
         if fm.may_spill {
-            let key = (cell.row, cell.col, f);
-            self.sheets[sheet as usize].pending_spills.remove(&key);
+            self.sheets[sheet as usize].wait_no_more(cell, f);
         }
         // What an array formula fills is as unknown as the formula.
         if let (Some(r), Outcome::Unknown(_)) = (fm.fills, &fm.outcome) {
@@ -911,11 +947,7 @@ impl Engine {
                         }
                     }
                     self.formulas[f as usize].spill = Some(range);
-                    let read = self
-                        .early
-                        .borrow()
-                        .iter()
-                        .any(|(g, r)| *g == f && r.overlaps(&range));
+                    let read = self.early.borrow().overlaps(f, &range);
                     if read && self.circles.len() < 100 {
                         self.circles.push(Circle { formulas: vec![f] });
                     }
@@ -927,9 +959,13 @@ impl Engine {
             Value::Array(a) => scalar(a.get(0, 0)),
             other => scalar(other),
         };
-        if fills.is_some() && self.formulas[f as usize].spill != fills {
-            self.finish(f, Outcome::Unknown(SIZE.into()));
-            return;
+        if let Some(fills) = fills {
+            // A single value stands in the cell of the formula alone.
+            let spill = self.formulas[f as usize].spill;
+            if spill.unwrap_or(Range::cell(cell)) != fills {
+                self.finish(f, Outcome::Unknown(SIZE.into()));
+                return;
+            }
         }
         if let Some(slot) = self.sheets[sheet]
             .cols
@@ -971,7 +1007,7 @@ impl Engine {
             }
             return;
         }
-        self.early.borrow_mut().clear();
+        *self.early.borrow_mut() = Early::default();
         for s in &mut self.sheets {
             for rows in s.cols.values_mut() {
                 rows.retain(|_, slot| {
@@ -991,9 +1027,7 @@ impl Engine {
             f.circular = false;
             f.state = State::New;
             if f.may_spill {
-                self.sheets[f.sheet as usize]
-                    .pending_spills
-                    .insert((f.cell.row, f.cell.col, i as u32));
+                self.sheets[f.sheet as usize].wait(f.cell, i as u32);
             }
         }
         self.calculate();

@@ -349,31 +349,60 @@ fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// The pixels from one column to another, and from one row to another.
-fn between_cells(s: &PlanSheet, a: CellRef, b: CellRef) -> (f64, f64) {
-    let mut width = f64::from(b.col - a.col) * 64.0;
-    for col in s.columns.range(a.col..b.col).map(|c| c.1) {
-        let own = match col.width {
-            _ if col.hidden => 0.0,
-            Some(w) => column_pixels(w),
-            None => 64.0,
-        };
-        width += own - 64.0;
+/// Where the columns and rows of a sheet start, in pixels.
+struct Grid {
+    /// The columns and rows of a size of their own, each with how much
+    /// farther than usual the next one starts, all before it counted in.
+    cols: Vec<(u32, f64)>,
+    rows: Vec<(u32, f64)>,
+}
+
+impl Grid {
+    fn new(s: &PlanSheet) -> Self {
+        let mut sum = 0.0;
+        let cols = s.columns.iter().map(|(at, col)| {
+            sum += match col.width {
+                _ if col.hidden => 0.0,
+                Some(w) => column_pixels(w),
+                None => 64.0,
+            } - 64.0;
+            (*at, sum)
+        });
+        let cols = cols.collect();
+        let mut sum = 0.0;
+        let rows = s.rows.iter().map(|(at, row)| {
+            sum += match row.height {
+                _ if row.hidden => 0.0,
+                Some(h) => h / 0.75,
+                None => 20.0,
+            } - 20.0;
+            (*at, sum)
+        });
+        let rows = rows.collect();
+        Self { cols, rows }
     }
-    let mut height = f64::from(b.row - a.row) * 20.0;
-    for row in s.rows.range(a.row..b.row).map(|r| r.1) {
-        let own = match row.height {
-            _ if row.hidden => 0.0,
-            Some(h) => h / 0.75,
-            None => 20.0,
+
+    /// The top left corner of a cell.
+    fn corner(&self, c: CellRef) -> (f64, f64) {
+        let at = |own: &[(u32, f64)], n: u32, usual: f64| {
+            let before = own.partition_point(|x| x.0 < n);
+            let more = before.checked_sub(1).map_or(0.0, |i| own[i].1);
+            f64::from(n) * usual + more
         };
-        height += own - 20.0;
+        (at(&self.cols, c.col, 64.0), at(&self.rows, c.row, 20.0))
     }
-    (width, height)
+}
+
+/// The number inside the first element of a name in a piece of XML.
+fn number_in(xml: &str, name: &str) -> Option<u64> {
+    let open = format!("<xdr:{name}>");
+    let a = xml.find(&open)? + open.len();
+    let b = a + xml[a..].find('<')?;
+    xml[a..b].parse().ok()
 }
 
 /// A text box as the writer wrote it, made the shape it stands for.
-fn shape(s: &PlanSheet, p: &PlanShape, anchor: &str) -> Option<String> {
+fn shape(grid: &Grid, p: &PlanShape, anchor: &str) -> Option<String> {
     let mut xml = anchor.to_owned();
     let mut swap = |from: &str, to: &str| -> Option<()> {
         let at = xml.find(from)?;
@@ -426,66 +455,61 @@ fn shape(s: &PlanSheet, p: &PlanShape, anchor: &str) -> Option<String> {
         tail.push_str(&format!("<a:{element} type=\"{kind}\"/>"));
     }
     swap("</a:ln>", &format!("{tail}</a:ln>"))?;
+    const PIXEL: u64 = 9525;
+    let mut put = |open: &str, close: &str, new: &str| -> Option<()> {
+        let a = xml.find(open)?;
+        let b = a + xml[a..].find(close)? + close.len();
+        xml.replace_range(a..b, new);
+        Some(())
+    };
+    let corner = |name: &str, col: u64, x: u64, row: u64, y: u64| {
+        format!(
+            "<xdr:{name}><xdr:col>{col}</xdr:col><xdr:colOff>{x}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{y}</xdr:rowOff></xdr:{name}>"
+        )
+    };
     if let Some(to) = p.to {
-        let (w, h) = between_cells(s, p.body.at, to);
-        let a = xml.find("<xdr:to>")?;
-        let b = a + xml[a..].find("</xdr:to>")?;
-        xml.replace_range(
-            a..b,
-            &format!(
-                "<xdr:to><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff>",
-                to.col, to.row
-            ),
-        );
-        let a = xml.find("<a:ext ")?;
-        let b = a + xml[a..].find("/>")? + 2;
-        xml.replace_range(
-            a..b,
-            &format!(
-                "<a:ext cx=\"{}\" cy=\"{}\"/>",
-                (w * 9525.0).round() as u64,
-                (h * 9525.0).round() as u64
-            ),
-        );
-        // It starts in the corner of its cell, not beside another shape.
-        for off in ["<xdr:colOff>", "<xdr:rowOff>"] {
-            let a = xml.find(off)? + off.len();
-            let b = a + xml[a..].find('<')?;
-            xml.replace_range(a..b, "0");
-        }
-        let a = xml.find("<a:off ")?;
-        let b = a + xml[a..].find("/>")? + 2;
-        let (x, y) = between_cells(s, CellRef::new(0, 0), p.body.at);
-        xml.replace_range(
-            a..b,
-            &format!(
-                "<a:off x=\"{}\" y=\"{}\"/>",
-                (x * 9525.0).round() as u64,
-                (y * 9525.0).round() as u64
-            ),
-        );
+        // From the corner of one cell to that of another, whatever else
+        // stands there and whether or not the cells are shown.
+        let from = p.body.at;
+        let (x, y) = grid.corner(from);
+        let (x2, y2) = grid.corner(to);
+        let emu = |v: f64| (v * PIXEL as f64).round() as u64;
+        let at = |name: &str, c: CellRef| corner(name, c.col.into(), 0, c.row.into(), 0);
+        put("<xdr:from>", "</xdr:from>", &at("from", from))?;
+        put("<xdr:to>", "</xdr:to>", &at("to", to))?;
+        put(
+            "<a:off ",
+            "/>",
+            &format!("<a:off x=\"{}\" y=\"{}\"/>", emu(x), emu(y)),
+        )?;
+        put(
+            "<a:ext ",
+            "/>",
+            &format!("<a:ext cx=\"{}\" cy=\"{}\"/>", emu(x2 - x), emu(y2 - y)),
+        )?;
     } else if is_line {
-        // Level or upright: it ends in the row or column it starts in.
-        for (none, names, size) in [
-            (p.body.width == 0, ["col", "colOff"], " cx=\""),
-            (p.body.height == 0, ["row", "rowOff"], " cy=\""),
-        ] {
-            if !none {
-                continue;
-            }
-            for name in names {
-                let (open, close) = (format!("<xdr:{name}>"), format!("</xdr:{name}>"));
-                let a = xml.find(&open)? + open.len();
-                let b = a + xml[a..].find(&close)?;
-                let from = xml[a..b].to_owned();
-                let a = xml.rfind(&open)? + open.len();
-                let b = a + xml[a..].find(&close)?;
-                xml.replace_range(a..b, &from);
-            }
-            let a = xml.find(size)? + size.len();
-            let b = a + xml[a..].find('"')?;
-            xml.replace_range(a..b, "0");
-        }
+        // The writer has a smallest size; a line may be smaller.
+        let a = anchor.find("<xdr:from>")?;
+        let b = anchor.find("<xdr:to>")?;
+        let (from, to) = (&anchor[a..b], &anchor[b..]);
+        let end = |cell: &str, off: &str, size: u32| -> Option<(u64, u64)> {
+            let (c1, o1) = (number_in(from, cell)?, number_in(from, off)?);
+            let (c2, o2) = (number_in(to, cell)?, number_in(to, off)?);
+            let less = u64::from(super::SMALLEST.saturating_sub(size)) * PIXEL;
+            Some(if less == 0 {
+                (c2, o2)
+            } else if c2 != c1 && o2 >= less {
+                (c2, o2 - less)
+            } else {
+                (c1, o1 + u64::from(size) * PIXEL)
+            })
+        };
+        let (w, h) = (p.body.width, p.body.height);
+        let (col, x) = end("col", "colOff", w)?;
+        let (row, y) = end("row", "rowOff", h)?;
+        put("<xdr:to>", "</xdr:to>", &corner("to", col, x, row, y))?;
+        let (w, h) = (u64::from(w) * PIXEL, u64::from(h) * PIXEL);
+        put("<a:ext ", "/>", &format!("<a:ext cx=\"{w}\" cy=\"{h}\"/>"))?;
     }
     if is_line {
         let a = xml.find("<xdr:txBody>")?;
@@ -500,6 +524,7 @@ fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
     const OPEN: &str = "<xdr:twoCellAnchor";
     const CLOSE: &str = "</xdr:twoCellAnchor>";
     let lost = || "a shape was written in an unknown form".to_owned();
+    let grid = Grid::new(s);
     let mut waiting = super::boxes(s).into_iter();
     let mut out = String::with_capacity(xml.len() + 1024);
     let mut rest = xml;
@@ -514,7 +539,7 @@ fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
             None
         };
         match shaped {
-            Some(p) => out.push_str(&shape(s, p, anchor).ok_or_else(lost)?),
+            Some(p) => out.push_str(&shape(&grid, p, anchor).ok_or_else(lost)?),
             None => out.push_str(anchor),
         }
         rest = &rest[b..];

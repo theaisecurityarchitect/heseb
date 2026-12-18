@@ -3425,6 +3425,33 @@ impl Builder<'_> {
         a
     }
 
+    /// Warns of words for lines where a chart has none.
+    fn line_words(
+        &mut self,
+        kind: ChartKind,
+        width: bool,
+        smooth: bool,
+        markers: bool,
+        path: &str,
+    ) {
+        use ChartKind as K;
+        let lined = matches!(kind, K::Line | K::Scatter | K::Radar);
+        let curved = matches!(kind, K::Line | K::Scatter);
+        for (word, given, fits) in [
+            ("line_width", width, lined),
+            ("smooth", smooth, curved),
+            ("markers", markers, lined),
+        ] {
+            if given && !fits {
+                self.warn(
+                    &format!("{path}/{word}"),
+                    format!("a chart of this kind has no lines between points; \"{word}\" changes nothing"),
+                    None,
+                );
+            }
+        }
+    }
+
     fn check_labels(
         &mut self,
         labels: Option<&Labels>,
@@ -3706,10 +3733,23 @@ impl Builder<'_> {
                     );
                 }
             }
+            let kind = s.kind.unwrap_or(c.kind);
+            self.line_words(
+                kind,
+                s.line_width.is_some(),
+                s.smooth == Some(true),
+                s.markers == Some(true),
+                &sp,
+            );
             let labels = self.check_labels(
                 s.labels.as_ref(),
-                s.kind.unwrap_or(c.kind),
-                c.stacked,
+                kind,
+                // A second kind is never stacked.
+                if kind == c.kind {
+                    c.stacked
+                } else {
+                    Stacking::None
+                },
                 &format!("{sp}/labels"),
             );
             let Some(values) = values else { continue };
@@ -3772,6 +3812,19 @@ impl Builder<'_> {
             );
             return None;
         }
+        // A combined chart has lines if any of its kinds has.
+        let lined = series
+            .iter()
+            .filter_map(|s| s.kind)
+            .find(|k| *k == ChartKind::Line)
+            .unwrap_or(c.kind);
+        self.line_words(
+            lined,
+            false,
+            c.smooth == Some(true),
+            c.markers == Some(true),
+            path,
+        );
         let mut kinds: Vec<ChartKind> = series.iter().filter_map(|s| s.kind).collect();
         kinds.sort_by_key(|k| *k as u8);
         kinds.dedup();
@@ -3845,10 +3898,7 @@ impl Builder<'_> {
                 .filter(|t| !t.is_empty()),
             None => None,
         };
-        let alt = match &c.alt {
-            Some(t) => self.clean(t, &format!("{path}/alt")),
-            None => None,
-        };
+        let alt = self.alt(c.alt.as_ref(), &format!("{path}/alt"));
         let x_axis = self.check_axis(&c.x_axis, &format!("{path}/x_axis"));
         let y_axis = self.check_axis(&c.y_axis, &format!("{path}/y_axis"));
         let y2_axis = self.check_axis(&c.y2_axis, &format!("{path}/y2_axis"));

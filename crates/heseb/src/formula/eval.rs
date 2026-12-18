@@ -920,6 +920,8 @@ impl Engine {
                     }
                 }
                 Expr::Name(n) => match self.name(n, sheet) {
+                    // Nobody knows how many values it has.
+                    Some(def) if !def.known => return true,
                     Some(def) => {
                         if !matches!(
                             def.expr.unparen(),
@@ -1036,10 +1038,12 @@ impl Engine {
                 }
                 Expr::Name(n) => {
                     if let Some(def) = self.name(n, sheet) {
-                        let plain = matches!(
-                            def.expr.unparen(),
-                            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_)
-                        ) || matches!(def.expr.unparen(), Expr::Ref(r) if r.area.kind == AreaKind::Cell && !matches!(r.sheet, Some(SheetRef::Span(..))));
+                        let plain = def.known
+                            && matches!(
+                                def.expr.unparen(),
+                                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_)
+                            )
+                            || matches!(def.expr.unparen(), Expr::Ref(r) if r.area.kind == AreaKind::Cell && !matches!(r.sheet, Some(SheetRef::Span(..))));
                         if single && !plain {
                             return true;
                         }
@@ -1069,6 +1073,11 @@ impl Engine {
                         // Only what asks for one value by itself, such as
                         // the condition of IF, still takes one of many.
                         let mut inside: Vec<&Expr> = args.iter().collect();
+                        if def.name == "INDEX" {
+                            // Its row and its column are single values.
+                            let picks = inside.drain(1.min(args.len())..);
+                            stack.extend(picks.map(|a| (a, true)));
+                        }
                         while let Some(e) = inside.pop() {
                             budget = budget.saturating_sub(1);
                             if budget == 0 {

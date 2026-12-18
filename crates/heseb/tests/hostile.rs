@@ -991,18 +991,34 @@ fn damaged_workbooks_never_crash() {
         "<![CDATA[",
         "<?x ?>",
     ];
-    let base = excel_parts(CT_BOOK, SHEET1);
     let limits = Limits {
         calc_steps: 2_000_000,
         ..Limits::default()
     };
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
     let (mut opened, mut changed) = (0, 0);
-    for round in 0..1500 {
+    // First cells that change, then a table that grows.
+    let plain = excel_parts(CT_BOOK, SHEET1);
+    let grown = fixture::table_parts(
+        fixture::ORDERS,
+        fixture::ORDERS_TABLE,
+        fixture::ORDERS_RULES,
+        &[],
+    );
+    const ROWS: &str = r#"{ "heseb": 1, "tables": { "Orders": { "add": [["a", 1], ["b", { "formula": "=B3*2" }]] } } }"#;
+    for round in 0..3000 {
+        let table = round % 2 == 1;
+        let (base, changes) = if table {
+            (&grown, ROWS)
+        } else {
+            (&plain, CHANGES)
+        };
         let mut parts = base.clone();
         // One to three wounds, mostly in the parts with the most structure.
         for _ in 0..=dice.roll(3) {
             let which = match dice.roll(10) {
+                0..=3 if table => 6,
+                4 if table => parts.len() - 1,
                 0..=4 => 4,
                 5 => 2,
                 6 => 8,
@@ -1041,7 +1057,7 @@ fn damaged_workbooks_never_crash() {
         if inspect(&file, &limits).is_ok() {
             opened += 1;
         }
-        if let Ok(done) = edit(&file, CHANGES, &limits) {
+        if let Ok(done) = edit(&file, changes, &limits) {
             changed += 1;
             // What was written reads as a workbook, sheet by sheet.
             let mut book = Book::open(&done.xlsx, &ReadLimits::default())
@@ -1062,7 +1078,7 @@ fn damaged_workbooks_never_crash() {
         opened > 100 && changed > 50,
         "{opened} opened, {changed} changed"
     );
-    assert!(opened < 1500, "every damaged file opened");
+    assert!(opened < 3000, "every damaged file opened");
 }
 
 /// The workbook with the second sheet, or another part, replaced.
@@ -1241,4 +1257,70 @@ fn traps_found_in_the_second_review() {
     let s = fixture::text(&unzip(&r.xlsx), "xl/worksheets/sheet1.xml");
     let c = fixture::cell(&s, "C1");
     assert!(!c.contains("<v>7</v>"), "{c}");
+}
+
+#[test]
+fn growing_tables_is_bounded() {
+    let limits = Limits::default();
+    let start = std::time::Instant::now();
+    let (rows, table) = (fixture::ORDERS, fixture::ORDERS_TABLE);
+    let add = r#"{ "heseb": 1, "tables": { "Orders": { "add": [["a", 1]] } } }"#;
+    // Very many cells that share a formula each of them has to get anew.
+    let mut many = String::new();
+    for r in 10..60_000 {
+        let f = if r == 10 {
+            "<f t=\"shared\" ref=\"H10:H59999\" si=\"7\">SUM($B$3:$B$4)+H9</f>"
+        } else {
+            "<f t=\"shared\" si=\"7\"/>"
+        };
+        many.push_str(&format!("<row r=\"{r}\"><c r=\"H{r}\">{f}</c></row>"));
+    }
+    let file = fixture::with_table(&format!("{rows}{many}"), table, "");
+    let done = edit(&file, add, &limits).unwrap_or_else(|e| panic!("{e}"));
+    let s = fixture::text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    let last = fixture::cell(&s, "H59999");
+    assert!(last.contains("<f>SUM($B$3:$B$5)+H59998</f>"), "{last}");
+    // A rule for a hundred thousand places.
+    let places: Vec<String> = (0..100_000).map(|i| format!("B{}:B4", 3 + i % 2)).collect();
+    let rule = format!(
+        "<conditionalFormatting sqref=\"{}\"><cfRule type=\"expression\" priority=\"1\"><formula>1</formula></cfRule></conditionalFormatting>",
+        places.join(" ")
+    );
+    let file = fixture::with_table(rows, table, &rule);
+    edit(&file, add, &limits).unwrap_or_else(|e| panic!("{e}"));
+    // A table that says it ends at the last row, or before it starts.
+    let low = table.replace("A2:D5", "A1048573:D1048576");
+    let file = fixture::with_table("", &low, "");
+    let four = add.replace(r#"["a", 1]"#, r#"["a"], ["a"], ["a"], ["a"], ["a"], ["a"]"#);
+    let got = edit(&file, &four, &limits)
+        .expect_err("no room")
+        .to_string();
+    assert!(got.contains("the last row of a sheet"), "{got}");
+    let none = table.replace("A2:D5", "A2:D3");
+    let got = edit(&fixture::with_table(rows, &none, ""), add, &limits);
+    let got = got.expect_err("no data").to_string();
+    assert!(got.contains("no row of data"), "{got}");
+    let wide = table.replace("A2:D5", "A2:XFD5");
+    let got = edit(&fixture::with_table(rows, &wide, ""), add, &limits);
+    let got = got.expect_err("names missing").to_string();
+    assert!(got.contains("does not name all its columns"), "{got}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn many_formulas_that_wait_for_each_other() {
+    // Very many cells read before a formula that may fill them, and very
+    // many formulas that fill cells.
+    let mut rows = String::from(
+        "<row r=\"1\"><c r=\"A1\" cm=\"1\"><f t=\"array\" ref=\"A1:A2\">SEQUENCE(2)*SUM(C1:C50000)</f></c><c r=\"C1\"><f>D1+1</f></c></row>",
+    );
+    for r in 2..50_000 {
+        rows.push_str(&format!(
+            "<row r=\"{r}\"><c r=\"C{r}\"><f>D{r}+1</f></c><c r=\"F{r}\" cm=\"1\"><f t=\"array\" ref=\"F{r}:G{r}\">{{1,2}}</f></c></row>"
+        ));
+    }
+    let start = std::time::Instant::now();
+    let json = r#"{ "heseb": 1, "cells": { "Data": { "J1": 1 } } }"#;
+    edit(&data_sheet(&rows), json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }

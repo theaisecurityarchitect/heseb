@@ -197,10 +197,17 @@ pub struct PlanTextBox {
 const MAX_SIDE: f64 = 10_000.0;
 
 impl Builder<'_> {
-    fn alt(&mut self, alt: Option<&String>, path: &str) -> Option<String> {
+    pub(super) fn alt(&mut self, alt: Option<&String>, path: &str) -> Option<String> {
         let alt = alt?;
-        if utf16_len(alt) > 2000 {
-            self.err(path, "a description has up to 2000 characters", None);
+        if utf16_len(alt) > 255 {
+            self.err(
+                path,
+                format!(
+                    "a description has up to 255 characters; this one has {}",
+                    utf16_len(alt)
+                ),
+                None,
+            );
             return None;
         }
         self.clean(alt, path)
@@ -427,6 +434,31 @@ impl Builder<'_> {
                 path,
                 "a line has no text and no fill",
                 Some("put the text into a text box beside it".into()),
+            );
+            return None;
+        }
+        let text_look = [
+            ("color", s.color.is_some()),
+            ("font", s.font.is_some()),
+            ("size", s.size.is_some()),
+            ("bold", s.bold),
+            ("italic", s.italic),
+            ("underline", s.underline),
+            ("align", s.align.is_some()),
+        ];
+        if let Some((word, _)) = text_look.iter().find(|(_, given)| is_line && *given) {
+            self.err(
+                &format!("{path}/{word}"),
+                format!("a line has no text, so it has no \"{word}\""),
+                Some("the colour of a line is \"line\", its width \"line_width\"".into()),
+            );
+            return None;
+        }
+        if is_line && s.line == Some(Paint::None) {
+            self.err(
+                &format!("{path}/line"),
+                "a line without a colour cannot be seen",
+                None,
             );
             return None;
         }

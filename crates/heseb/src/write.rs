@@ -1281,13 +1281,16 @@ fn boxes(s: &PlanSheet) -> Vec<(&PlanTextBox, u32, Option<&PlanShape>)> {
     out
 }
 
+/// The smallest width and height of a text box the writer keeps, in pixels.
+const SMALLEST: u32 = 5;
+
 fn text_box(theme: &PlanTheme, t: &PlanTextBox) -> xl::Shape {
     let mut shape = xl::Shape::textbox()
         .set_text(&t.text)
-        // The writer takes nothing for its default. A level or upright line
-        // is put right afterwards.
-        .set_width(t.width.max(1))
-        .set_height(t.height.max(1));
+        // The writer takes less for its default. A line that is flatter or
+        // narrower is put right afterwards.
+        .set_width(t.width.max(SMALLEST))
+        .set_height(t.height.max(SMALLEST));
     let mut font = xl::ShapeFont::new();
     if let Some(name) = &t.font {
         font = font.set_name(match name.as_str() {

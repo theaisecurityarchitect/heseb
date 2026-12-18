@@ -238,7 +238,8 @@ data has no dates of its own.
 `sort` puts the rows in order when the file is made: numbers, then texts,
 then true and false; empty cells come last either way, and equal rows keep
 their order. Texts are ordered as in a dictionary: signs, digits, letters, and
-"Ä" beside "A". Languages that order their letters otherwise, such as Swedish,
+"Ä" beside "A"; hyphens and apostrophes count only where texts are the same
+without them. Formulas compare texts in the same order. Languages that order their letters otherwise, such as Swedish,
 are not told apart. Only columns with given values can be sorted by, not calculated
 ones, and a row with a formula of its own cannot be moved.
 
@@ -348,7 +349,7 @@ A text box floats above the cells.
 | `fill` | The colour inside, or `false` for a box one can see through. |
 | `line`, `line_width` | The colour of the line around, or `false` for none, and its width in points. |
 | `align` | `left`, `center` or `right`, and `top`, `middle` or `bottom`. |
-| `alt` | A description for people who cannot see the box. |
+| `alt` | A description for people who cannot see the box, up to 255 characters as for charts and pictures. |
 
 ## Shapes and lines
 
@@ -374,7 +375,8 @@ with a fill it has none unless `line`, `line_width` or `dash` ask for one.
 A `line` runs from the top left corner of the cell `at` to that of the cell
 `to`, in any direction, and moves with these cells. Instead of `to` it can have
 a `width` and a `height` in pixels; without a height it is level. `start` and
-`end` are `none`, `arrow`, `triangle`, `circle` or `diamond`. Shapes cannot be
+`end` are `none`, `arrow`, `triangle`, `circle` or `diamond`. The colour of a
+line is `line`; it has no text and no properties of text. Shapes cannot be
 turned yet.
 
 ## Rules for input

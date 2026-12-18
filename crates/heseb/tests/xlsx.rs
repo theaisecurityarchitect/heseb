@@ -1651,6 +1651,9 @@ fn shapes_that_are_turned_down() {
     for (shape, message) in [
         (r#"{ "shape": "elipse" }"#, "ellipse"),
         (r#"{ "shape": "line", "text": "x" }"#, "no text"),
+        (r#"{ "shape": "line", "color": "red" }"#, "\"line\""),
+        (r#"{ "shape": "line", "bold": true }"#, "no \"bold\""),
+        (r#"{ "shape": "line", "line": false }"#, "cannot be seen"),
         (r#"{ "shape": "rect", "end": "arrow" }"#, "only a line"),
         (
             r#"{ "shape": "line", "at": "B2", "to": "B2" }"#,
@@ -1669,4 +1672,86 @@ fn shapes_that_are_turned_down() {
             Err(e) => assert!(e.to_string().contains(message), "{shape}: {e}"),
         }
     }
+}
+
+#[test]
+fn small_lines_and_lines_from_crowded_or_hidden_cells() {
+    let mut shapes = vec![
+        r#"{ "shape": "line", "at": "A30", "width": 300, "height": 3 }"#.to_owned(),
+        r#"{ "shape": "line", "at": "A40", "width": 1, "height": 200 }"#.to_owned(),
+        r#"{ "shape": "line", "at": "D1", "to": "D9", "dash": "dotted" }"#.to_owned(),
+    ];
+    for _ in 0..25 {
+        shapes.push(r#"{ "shape": "line", "at": "B2", "to": "C8" }"#.to_owned());
+    }
+    let p = render(&format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "columns": {{ "D": {{ "hidden": true }} }}, "shapes": [{}] }}] }}"#,
+        shapes.join(",")
+    ));
+    let d = &p["xl/drawings/drawing1.xml"];
+    let anchors: Vec<&str> = d.split("<xdr:twoCellAnchor").skip(1).collect();
+    assert_eq!(anchors.len(), 28);
+    let start = |c: u32, r: u32| {
+        format!(
+            "<xdr:from><xdr:col>{c}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
+        )
+    };
+    // Each starts in its cell, however many start there.
+    assert_eq!(d.matches(&start(1, 1)).count(), 25, "{d}");
+    let hidden = anchors
+        .iter()
+        .find(|a| a.contains("sysDot"))
+        .expect("a line");
+    assert!(hidden.contains(&start(3, 0)), "{hidden}");
+    assert!(
+        hidden.contains("<a:ext cx=\"0\" cy=\"1524000\"/>"),
+        "{hidden}"
+    );
+    let flat = anchors
+        .iter()
+        .find(|a| a.contains("<a:ext cx=\"2857500\" cy=\"28575\"/>"))
+        .expect("the flat line");
+    assert!(
+        flat.contains("<xdr:row>29</xdr:row><xdr:rowOff>28575</xdr:rowOff></xdr:to>"),
+        "{flat}"
+    );
+    let thin = anchors
+        .iter()
+        .find(|a| a.contains("<a:ext cx=\"9525\" cy=\"1905000\"/>"))
+        .expect("the thin line");
+    assert!(
+        thin.contains("<xdr:to><xdr:col>0</xdr:col><xdr:colOff>9525</xdr:colOff>"),
+        "{thin}"
+    );
+}
+
+#[test]
+fn words_of_charts_that_do_not_fit() {
+    let chart = |chart: &str| {
+        heseb::render(
+            &format!(
+                r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [["a", 1, 2], ["b", 2, 3]], "charts": [{chart}] }}] }}"#
+            ),
+            &Limits::default(),
+        )
+    };
+    // The columns beside stacked lines are not stacked.
+    let done = chart(
+        r#"{ "type": "line", "stacked": true, "series": [{ "values": "B1:B2" }, { "type": "column", "values": "C1:C2", "labels": { "value": true, "position": "outside-end" } }] }"#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+    let done = chart(
+        r#"{ "type": "bubble", "smooth": true, "series": [{ "categories": "A1:A2", "values": "B1:B2", "sizes": "C1:C2", "line_width": 2, "markers": true }] }"#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let said: Vec<&str> = done.warnings.iter().map(|w| w.message.as_str()).collect();
+    for word in ["line_width", "smooth", "markers"] {
+        assert!(said.iter().any(|w| w.contains(word)), "{word}: {said:?}");
+    }
+    let long = chart(&format!(
+        r#"{{ "type": "column", "data": "A1:C2", "alt": "{}" }}"#,
+        "x".repeat(256)
+    ));
+    assert!(long.is_err_and(|e| e.to_string().contains("up to 255 characters")));
 }

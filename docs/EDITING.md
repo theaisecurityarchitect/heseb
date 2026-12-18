@@ -176,7 +176,9 @@ sheets and names, and formulas that need their own result are errors.
 - Some but not all cells of an array formula that fills several cells.
 - A cell of a data table (what-if analysis).
 - A new text for the header of a column of a table.
-- A new formula whose result fills several cells.
+- A new formula whose result fills several cells. Where Heseb cannot
+  calculate the formula and so cannot tell, it is written to fill one cell,
+  with a warning.
 - Rows for a table that has no room below it: cells with content, merged
   cells, another table, or cells a formula fills. The same holds if a cell of
   its totals row has a note.

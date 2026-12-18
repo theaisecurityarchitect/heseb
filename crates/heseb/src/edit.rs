@@ -1934,6 +1934,7 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
             }
         }
         // New formulas.
+        let mut unsure_size: Vec<(String, String)> = Vec::new();
         for (key, op) in &w.ops {
             if !matches!(op.body, Body::Formula(_)) {
                 continue;
@@ -1948,7 +1949,16 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
                 results.insert(*key, (result, from.array));
                 continue;
             }
-            let array = f.dynamic() || after.eng.needs_array(expr, key.0 as u32);
+            let many = after.eng.may_spill(expr, key.0 as u32);
+            let array = f.dynamic() || many || after.eng.needs_array(expr, key.0 as u32);
+            if many && result.is_none() {
+                let path = op.path.to_string();
+                let message = format!(
+                    "Heseb cannot calculate the formula in {} and cannot tell whether it fills several cells; it is written to fill one",
+                    w.place(*key)
+                );
+                unsure_size.push((path, message));
+            }
             let blocked = f.dynamic() && result == Some(Value::Err(ErrKind::Spill));
             results.insert(*key, (result, array));
             if f.spill.is_some() || blocked {
@@ -1963,6 +1973,13 @@ pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
         }
         if !w.problems.is_empty() {
             return Err(Error::Invalid(w.problems));
+        }
+        for (path, message) in unsure_size {
+            w.warn(
+                &path,
+                message,
+                Some("take one value out of the result, for example with INDEX".into()),
+            );
         }
         if after.eng.out_of_budget {
             w.warn(

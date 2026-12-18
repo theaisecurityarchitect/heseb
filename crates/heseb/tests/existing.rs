@@ -71,7 +71,10 @@ fn a_workbook_is_read() {
 
 mod fixture;
 
-use fixture::{cell, excel_book, excel_parts, text, unzip, zip_of};
+use fixture::{
+    ORDERS, ORDERS_RULES, ORDERS_TABLE, cell, excel_book, excel_parts, text, unzip, with_table,
+    with_table_and, zip_of,
+};
 use heseb::Error;
 use heseb::edit::{Edited, edit, inspect};
 
@@ -911,57 +914,6 @@ fn a_cell_is_set_once() {
     assert_eq!(got.lines().count(), 1, "{got}");
 }
 
-const ORDERS: &str = r##"<row r="1"><c r="A1" t="inlineStr"><is><t>Orders</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Item</t></is></c><c r="B2" t="inlineStr"><is><t>Net</t></is></c><c r="C2" t="inlineStr"><is><t>Gross</t></is></c><c r="D2" t="inlineStr"><is><t>Sum</t></is></c></row><row r="3"><c r="A3" s="1" t="inlineStr"><is><t>Desk</t></is></c><c r="B3"><v>10</v></c><c r="C3"><f t="shared" ref="C3:C4" si="0">B3*2</f><v>20</v></c><c r="D3"><f>SUM(B$3:B3)</f><v>10</v></c><c r="F3"><f>SUM(B3:B4)</f><v>30</v></c></row><row r="4"><c r="A4" s="1" t="inlineStr"><is><t>Chair</t></is></c><c r="B4"><v>20</v></c><c r="C4"><f t="shared" si="0"/><v>40</v></c><c r="D4"><f>SUM(B$3:B4)</f><v>30</v></c><c r="F4"><f>B5*2</f><v>60</v></c><c r="G4"><f>B4</f><v>20</v></c></row><row r="5"><c r="A5" t="inlineStr"><is><t>All</t></is></c><c r="B5" s="1"><f>SUBTOTAL(109,Orders[Net])</f><v>30</v></c><c r="C5"><f>SUM(C3:C4)</f><v>60</v></c><c r="F5"><f>ROWS(Orders[Net])</f><v>2</v></c></row><row r="9"><c r="A9" t="inlineStr"><is><t>below</t></is></c></row>"##;
-
-const ORDERS_TABLE: &str = r##"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Orders" displayName="Orders" ref="A2:D5" totalsRowCount="1"><autoFilter ref="A2:D4"/><sortState ref="A3:D4"><sortCondition ref="B3:B4"/></sortState><tableColumns count="4"><tableColumn id="1" name="Item" totalsRowLabel="All"/><tableColumn id="2" name="Net" totalsRowFunction="sum"/><tableColumn id="3" name="Gross" totalsRowFunction="custom"><calculatedColumnFormula>B3*2</calculatedColumnFormula><totalsRowFormula>SUM(C3:C4)</totalsRowFormula></tableColumn><tableColumn id="4" name="Sum"/></tableColumns></table>"##;
-
-const ORDERS_RULES: &str = r##"<conditionalFormatting sqref="B3:B4"><cfRule type="expression" priority="1"><formula>B3&gt;AVERAGE($B$3:$B$4)</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="A3:G4"><cfRule type="expression" priority="2"><formula>$B3&gt;5</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="B5:C5"><cfRule type="expression" priority="3"><formula>B5&gt;5</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="G9"><formula1>$A$3:$A$4</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="A5" location="A1"/></hyperlinks>"##;
-
-/// The workbook with a table on the second sheet.
-fn with_table(rows: &str, table: &str, rules: &str) -> Vec<u8> {
-    with_table_and(rows, table, rules, &[])
-}
-
-fn with_table_and(rows: &str, table: &str, rules: &str, more: &[(&str, &str)]) -> Vec<u8> {
-    let mut parts = excel_parts(fixture::CT_BOOK, fixture::SHEET1);
-    for p in &mut parts {
-        let text = String::from_utf8_lossy(&p.1).into_owned();
-        match p.0.as_str() {
-            "[Content_Types].xml" => {
-                p.1 = text
-                    .replace("</Types>", r#"<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>"#)
-                    .into_bytes();
-            }
-            "xl/worksheets/sheet2.xml" => {
-                p.1 = format!(
-                    r#"<worksheet xmlns="{}" xmlns:r="{}"><dimension ref="A1:G9"/><sheetData>{rows}</sheetData>{rules}<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
-                    fixture::MAIN, fixture::REL
-                )
-                .into_bytes();
-            }
-            "xl/workbook.xml" => {
-                p.1 = text
-                    .replace("</definedNames>", "<definedName name=\"Nets\">Data!$B$3:$B$4</definedName><definedName name=\"Total\">Data!$B$5</definedName><definedName name=\"_xlnm.Print_Area\" localSheetId=\"1\">Data!$A$1:$G$5</definedName></definedNames>")
-                    .into_bytes();
-            }
-            _ => {}
-        }
-    }
-    parts.push((
-        "xl/worksheets/_rels/sheet2.xml.rels".into(),
-        format!(
-            r#"<Relationships xmlns="{}"><Relationship Id="rId1" Type="{}/table" Target="../tables/table1.xml"/><Relationship Id="rId2" Type="{}/comments" Target="../comments1.xml"/></Relationships>"#,
-            fixture::PKG_REL, fixture::REL, fixture::REL
-        )
-        .into_bytes(),
-    ));
-    parts.push(("xl/tables/table1.xml".into(), table.as_bytes().to_vec()));
-    for (name, content) in more {
-        parts.push(((*name).into(), content.as_bytes().to_vec()));
-    }
-    zip_of(&parts)
-}
-
 #[test]
 fn rows_are_added_to_a_table() {
     let chart = r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:f>Data!$B$3:$B$4</c:f><c:f>Data!$B$2</c:f><c:f>Invoice!$B$3:$B$4</c:f></c:chart>"#;
@@ -1230,4 +1182,70 @@ fn formulas_of_a_column_heseb_does_not_know_are_carried_on() {
     );
     let sheet = text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
     assert_eq!(cell(&sheet, "D5"), r#"<c r="D5"><f>SUM(B$3:B5)</f></c>"#);
+}
+
+#[test]
+fn formulas_stored_by_a_new_excel_in_one_cell_are_calculated() {
+    let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>3</v></c><c r="C1" cm="1"><f t="array" ref="C1">SUM(A1:A2*B1:B2)</f><v>11</v></c><c r="D1"><f>C1+1</f><v>12</v></c></row><row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>4</v></c></row>"#;
+    let (sheet, done) = data_after(&with_data(rows, ""), r#"{ "A1": 2 }"#);
+    assert_eq!(
+        cell(&sheet, "C1"),
+        r#"<c r="C1" cm="1"><f t="array" ref="C1">SUM(A1:A2*B1:B2)</f><v>14</v></c>"#
+    );
+    assert!(cell(&sheet, "D1").contains("<v>15</v>"), "{sheet}");
+    assert!(
+        !done
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("no stored result"))
+    );
+}
+
+#[test]
+fn new_formulas_that_cannot_be_calculated_are_stored_as_arrays() {
+    let rows = r#"<row r="1"><c r="A1"><v>1</v></c></row>"#;
+    let file = with_settings(
+        rows,
+        r#"<definedName name="Rel">Data!A1:A3</definedName>"#,
+        "",
+    );
+    let (sheet, _) = data_after(&file, r#"{ "F1": { "formula": "=SUM(Rel*2)" } }"#);
+    assert_eq!(
+        cell(&sheet, "F1"),
+        r#"<c r="F1"><f t="array" ref="F1">SUM(Rel*2)</f></c>"#
+    );
+    let shown = with_settings(rows, "", r#"<calcPr fullPrecision="0"/>"#);
+    let (sheet, done) = data_after(
+        &shown,
+        r#"{ "F1": { "formula": "=UNIQUE(A1:A9)" }, "G1": { "formula": "=SUM(A1:A9)" } }"#,
+    );
+    assert!(cell(&sheet, "F1").contains("t=\"array\""), "{sheet}");
+    assert!(!cell(&sheet, "G1").contains("t=\"array\""), "{sheet}");
+    let said = done
+        .warnings
+        .iter()
+        .filter(|w| w.message.contains("fills several cells"));
+    assert_eq!(
+        said.map(|w| w.path.as_str()).collect::<Vec<_>>(),
+        ["/cells/Data/F1"]
+    );
+}
+
+#[test]
+fn index_takes_whole_ranges_only_to_pick_from() {
+    let row = |f: &str| {
+        format!(
+            r#"<row r="1"><c r="A1"><v>7</v></c><c r="B1"><v>1</v></c><c r="C1"><v>2</v></c><c r="F1"><f>{f}</f></c></row>"#
+        )
+    };
+    let (sheet, _) = data_after(
+        &with_data(&row("INDEX(A1:A5,MATCH(1,(B1:B5=1)*(C1:C5=2),0))"), ""),
+        r#"{ "A1": 8 }"#,
+    );
+    assert!(!cell(&sheet, "F1").contains("<v>"), "{sheet}");
+    let (sheet, _) = data_after(
+        &with_data(&row("INDEX(A1:A5,MATCH(1,B1:B5,0))"), ""),
+        r#"{ "A1": 8 }"#,
+    );
+    assert!(cell(&sheet, "F1").contains("<v>8</v>"), "{sheet}");
 }
