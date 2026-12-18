@@ -304,6 +304,24 @@ pub enum SeriesName {
     Cell(ChartRange),
 }
 
+/// The places the labels of a kind of chart can stand at.
+pub(crate) fn label_places(kind: ChartKind, stacked: Stacking) -> &'static [&'static str] {
+    match kind {
+        ChartKind::Column | ChartKind::Bar => {
+            if stacked == Stacking::None {
+                &["center", "inside-end", "inside-base", "outside-end"]
+            } else {
+                &["center", "inside-end", "inside-base"]
+            }
+        }
+        ChartKind::Line | ChartKind::Scatter | ChartKind::Bubble | ChartKind::Stock => {
+            &["center", "above", "below", "left", "right"]
+        }
+        ChartKind::Pie => &["center", "inside-end", "outside-end", "best-fit"],
+        ChartKind::Area | ChartKind::Doughnut | ChartKind::Radar => &[],
+    }
+}
+
 /// A series of a chart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanSeries {
@@ -313,6 +331,8 @@ pub struct PlanSeries {
     pub values: ChartRange,
     /// The categories, or the x values.
     pub categories: Option<ChartRange>,
+    /// The sizes of the bubbles. Set in bubble charts, and only there.
+    pub sizes: Option<ChartRange>,
     /// The kind, when it differs from the chart's.
     pub kind: Option<ChartKind>,
     /// Whether it belongs to the second axis.
@@ -3378,10 +3398,26 @@ impl Builder<'_> {
         a
     }
 
-    fn check_labels(&mut self, labels: Option<&Labels>, path: &str) -> Option<Labels> {
+    fn check_labels(
+        &mut self,
+        labels: Option<&Labels>,
+        kind: ChartKind,
+        stacked: Stacking,
+        path: &str,
+    ) -> Option<Labels> {
         let mut l = labels?.clone();
-        if !(l.value || l.category || l.series || l.percent) {
+        if !(l.value || l.category || l.series || l.percent || l.size) {
             return None;
+        }
+        if l.percent && !matches!(kind, ChartKind::Pie | ChartKind::Doughnut) {
+            self.err(
+                path,
+                "only the labels of pie and doughnut charts show a share in per cent",
+                None,
+            );
+        }
+        if l.size && kind != ChartKind::Bubble {
+            self.err(path, "only the labels of bubble charts show a size", None);
         }
         if let Some(f) = &l.format {
             let code = self.fmt.resolve(f);
@@ -3416,6 +3452,23 @@ impl Builder<'_> {
                     hint,
                 );
                 l.position = None;
+            } else {
+                // A place the kind does not know would make Excel repair
+                // the file.
+                let known = label_places(kind, stacked);
+                if !known.contains(&p.as_str()) {
+                    let hint = if known.is_empty() {
+                        "leave the position out".to_owned()
+                    } else {
+                        format!("the places are {}", known.join(", "))
+                    };
+                    self.err(
+                        &format!("{path}/position"),
+                        format!("a chart of this kind has no labels at \"{p}\""),
+                        Some(hint),
+                    );
+                    l.position = None;
+                }
             }
         }
         Some(l)
@@ -3491,7 +3544,14 @@ impl Builder<'_> {
                     c2: r.c1,
                 },
             };
-            for col in r.c1 + 1..=r.c2 {
+            // In a bubble chart every series has two columns: the y values
+            // and, beside them, the sizes.
+            let bubble = c.kind == ChartKind::Bubble;
+            if bubble && r.cols() % 2 == 0 {
+                self.err(&dp, format!("\"{data}\" has {} columns; the data of a bubble chart has the x values in its first column, and then two columns per series: the y values and the sizes", r.cols()), None);
+                return None;
+            }
+            for col in (r.c1 + 1..=r.c2).step_by(if bubble { 2 } else { 1 }) {
                 series.push(PlanSeries {
                     name: Some(SeriesName::Cell(ChartRange {
                         sheet: block.sheet,
@@ -3512,6 +3572,15 @@ impl Builder<'_> {
                         },
                     },
                     categories: Some(cats),
+                    sizes: bubble.then_some(ChartRange {
+                        sheet: block.sheet,
+                        range: Range {
+                            r1: r.r1 + 1,
+                            c1: col + 1,
+                            r2: r.r2,
+                            c2: col + 1,
+                        },
+                    }),
                     kind: None,
                     secondary: false,
                     color: None,
@@ -3530,6 +3599,23 @@ impl Builder<'_> {
                 Some(t) => self.line(t, si, &format!("{sp}/categories")),
                 None => None,
             };
+            let sizes = match &s.sizes {
+                Some(t) => self.line(t, si, &format!("{sp}/sizes")),
+                None => None,
+            };
+            if c.kind == ChartKind::Bubble && s.sizes.is_none() {
+                self.err(
+                    &sp,
+                    "a series of a bubble chart needs the sizes of its bubbles under \"sizes\"",
+                    None,
+                );
+            } else if c.kind != ChartKind::Bubble && s.sizes.is_some() {
+                self.err(
+                    &format!("{sp}/sizes"),
+                    "only the series of a bubble chart have sizes",
+                    Some("set the \"type\" of the chart to \"bubble\"".into()),
+                );
+            }
             let name = match &s.name {
                 None => None,
                 Some(n) if n.trim_start().starts_with('=') => {
@@ -3593,7 +3679,12 @@ impl Builder<'_> {
                     );
                 }
             }
-            let labels = self.check_labels(s.labels.as_ref(), &format!("{sp}/labels"));
+            let labels = self.check_labels(
+                s.labels.as_ref(),
+                s.kind.unwrap_or(c.kind),
+                c.stacked,
+                &format!("{sp}/labels"),
+            );
             let Some(values) = values else { continue };
             if let Some(cats) = categories {
                 if cats.range.area() != values.range.area() {
@@ -3608,10 +3699,24 @@ impl Builder<'_> {
                     );
                 }
             }
+            if let Some(sizes) = sizes {
+                if sizes.range.area() != values.range.area() {
+                    self.err(
+                        &format!("{sp}/sizes"),
+                        format!(
+                            "the series has {} values but {} sizes",
+                            values.range.area(),
+                            sizes.range.area()
+                        ),
+                        None,
+                    );
+                }
+            }
             series.push(PlanSeries {
                 name,
                 values,
                 categories,
+                sizes,
                 kind: s.kind.filter(|k| *k != c.kind),
                 secondary: s.axis == AxisSide::Secondary,
                 color: s.color,
@@ -3640,12 +3745,22 @@ impl Builder<'_> {
             );
             return None;
         }
+        let mut kinds: Vec<ChartKind> = series.iter().filter_map(|s| s.kind).collect();
+        kinds.sort_by_key(|k| *k as u8);
+        kinds.dedup();
+        if kinds.len() > 1 {
+            self.err(
+                path,
+                "a chart combines two kinds, such as columns and lines, not three",
+                None,
+            );
+        }
         match c.kind {
-            ChartKind::Scatter => {
+            ChartKind::Scatter | ChartKind::Bubble => {
                 if series.iter().any(|s| s.categories.is_none()) {
                     self.err(
                         path,
-                        "every series of a scatter chart needs its x values under \"categories\"",
+                        "every series of a scatter or bubble chart needs its x values under \"categories\"",
                         None,
                     );
                 }
@@ -3710,7 +3825,12 @@ impl Builder<'_> {
         let x_axis = self.check_axis(&c.x_axis, &format!("{path}/x_axis"));
         let y_axis = self.check_axis(&c.y_axis, &format!("{path}/y_axis"));
         let y2_axis = self.check_axis(&c.y2_axis, &format!("{path}/y2_axis"));
-        let labels = self.check_labels(c.labels.as_ref(), &format!("{path}/labels"));
+        let labels = self.check_labels(
+            c.labels.as_ref(),
+            c.kind,
+            c.stacked,
+            &format!("{path}/labels"),
+        );
         let legend = match c.legend {
             Some(Legend(p)) => p,
             None if series.len() == 1

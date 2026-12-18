@@ -525,6 +525,206 @@ fn every_kind_of_chart() {
     assert!(c.contains("<c:grouping val=\"percentStacked\"/>"));
 }
 
+/// The messages of a chart that is turned down.
+fn chart_errors(chart: &str) -> String {
+    let json = format!(
+        r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [
+            ["x", "y", "size"], [1, 2, 3], [4, 5, 6], [7, 8, 9]
+        ], "charts": [{chart}] }}] }}"##
+    );
+    match heseb::render(&json, &Limits::default()) {
+        Ok(_) => panic!("accepted: {chart}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn bubble_charts() {
+    let json = r##"{ "heseb": 1, "sheets": [
+        { "name": "It's <data>", "rows": [
+            ["Price", "Sold", "Profit", "Sold B", "Profit B"],
+            [10, 200, { "formula": "=A2*B2/100" }, 150, 5],
+            [12, 180, 30, 170, "none"],
+            [15, 120, null, 190, 9]
+        ] },
+        { "name": "Charts", "rows": [["x"]], "charts": [
+            { "type": "bubble", "at": "A20", "data": "'It''s <data>'!A1:E4" },
+            { "type": "column", "at": "A40", "data": "'It''s <data>'!A1:B4" },
+            { "type": "bubble", "at": "A2", "title": "<c:ser>", "series": [
+                { "name": "B", "values": "'It''s <data>'!D2:D4", "categories": "'It''s <data>'!A2:A4",
+                  "sizes": "'It''s <data>'!E2:E4", "axis": "secondary", "labels": "size" },
+                { "name": "A", "values": "'It''s <data>'!B2:B4", "categories": "'It''s <data>'!A2:A4",
+                  "sizes": "'It''s <data>'!C2:C4", "color": "#336699",
+                  "labels": { "value": true, "size": true, "position": "above" },
+                  "trendline": { "type": "linear" } }
+            ] }
+        ] }
+    ] }"##;
+    let r = heseb::render(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let p = parts(&r.xlsx);
+
+    // The charts are numbered by their place: first that in A2.
+    let c = &p["xl/charts/chart1.xml"];
+    assert!(!c.contains("scatter"), "{c}");
+    assert_eq!(
+        c.matches("<c:bubbleChart><c:varyColors val=\"0\"/>")
+            .count(),
+        2,
+        "{c}"
+    );
+    assert_eq!(c.matches("</c:bubbleChart>").count(), 2, "{c}");
+    assert_eq!(
+        c.matches("<c:bubbleScale val=\"100\"/><c:showNegBubbles val=\"0\"/><c:axId ")
+            .count(),
+        2,
+        "{c}"
+    );
+    let series: Vec<&str> = c.split("<c:ser>").skip(1).collect();
+    assert_eq!(series.len(), 2, "{c}");
+    // The series of the first axis comes first, with its own sizes.
+    let a = series[0];
+    assert!(
+        a.contains("<c:f>'It''s &lt;data&gt;'!$B$2:$B$4</c:f>"),
+        "{a}"
+    );
+    assert!(
+        a.contains(
+            "</c:yVal><c:bubbleSize><c:numRef><c:f>'It''s &lt;data&gt;'!$C$2:$C$4</c:f><c:numCache>\
+             <c:formatCode>General</c:formatCode><c:ptCount val=\"3\"/>\
+             <c:pt idx=\"0\"><c:v>20</c:v></c:pt><c:pt idx=\"1\"><c:v>30</c:v></c:pt></c:numCache>\
+             </c:numRef></c:bubbleSize><c:bubble3D val=\"0\"/></c:ser>"
+        ),
+        "{a}"
+    );
+    assert!(
+        a.contains("</c:spPr><c:invertIfNegative val=\"0\"/><c:dLbls>"),
+        "{a}"
+    );
+    assert!(
+        a.contains("<a:srgbClr val=\"336699\"><a:alpha val=\"75000\"/>"),
+        "{a}"
+    );
+    assert!(
+        a.contains(
+            "<c:dLblPos val=\"t\"/><c:showVal val=\"1\"/><c:showBubbleSize val=\"1\"/></c:dLbls><c:trendline>"
+        ),
+        "{a}"
+    );
+    let b = series[1];
+    assert!(b.contains("!$E$2:$E$4</c:f>"), "{b}");
+    assert!(
+        b.contains("<c:dLbls><c:showBubbleSize val=\"1\"/></c:dLbls>"),
+        "{b}"
+    );
+    // A text counts as zero.
+    assert!(
+        b.contains("<c:pt idx=\"1\"><c:v>0</c:v></c:pt><c:pt idx=\"2\"><c:v>9</c:v></c:pt>"),
+        "{b}"
+    );
+
+    // From a block of data: x, then a pair of columns per series.
+    let c = &p["xl/charts/chart2.xml"];
+    assert_eq!(c.matches("<c:ser>").count(), 2, "{c}");
+    assert_eq!(c.matches("!$A$2:$A$4</c:f>").count(), 2, "{c}");
+    assert!(
+        c.contains("!$D$1</c:f>") && c.contains("<c:bubbleSize>"),
+        "{c}"
+    );
+    assert!(c.contains("<a:schemeClr val=\"accent1\">"), "{c}");
+    assert!(p["xl/charts/chart3.xml"].contains("<c:barChart>"));
+}
+
+#[test]
+fn charts_that_cannot_be_drawn() {
+    for (chart, message) in [
+        (
+            r#"{ "type": "bubble", "series": [{ "values": "B2:B4", "categories": "A2:A4" }] }"#,
+            "needs the sizes",
+        ),
+        (
+            r#"{ "type": "bubble", "series": [{ "values": "B2:B4", "sizes": "C2:C4" }] }"#,
+            "needs its x values",
+        ),
+        (
+            r#"{ "type": "bubble", "series": [{ "values": "B2:B4", "categories": "A2:A4", "sizes": "C2:C3" }] }"#,
+            "3 values but 2 sizes",
+        ),
+        (
+            r#"{ "type": "bubble", "data": "A1:B4" }"#,
+            "two columns per series",
+        ),
+        (
+            r#"{ "type": "line", "series": [{ "values": "B2:B4", "sizes": "C2:C4" }] }"#,
+            "only the series of a bubble chart have sizes",
+        ),
+        (
+            r#"{ "type": "line", "data": "A1:B4", "labels": "size" }"#,
+            "only the labels of bubble charts",
+        ),
+        (
+            r#"{ "type": "line", "data": "A1:B4", "labels": "percent" }"#,
+            "only the labels of pie and doughnut charts",
+        ),
+        (
+            r#"{ "type": "line", "data": "A1:B4", "labels": { "value": true, "position": "inside-end" } }"#,
+            "no labels at",
+        ),
+        (
+            r#"{ "type": "column", "stacked": true, "data": "A1:B4", "labels": { "value": true, "position": "outside-end" } }"#,
+            "no labels at",
+        ),
+        (
+            r#"{ "type": "column", "series": [{ "values": "A2:A4" },
+                { "values": "B2:B4", "type": "line" }, { "values": "C2:C4", "type": "area" }] }"#,
+            "combines two kinds",
+        ),
+    ] {
+        let e = chart_errors(chart);
+        assert!(e.contains(message), "{chart}: {e}");
+    }
+}
+
+#[test]
+fn labels_show_only_what_was_asked_for() {
+    let c = chart_xml(r#"{ "type": "column", "data": "A1:B4", "labels": "series" }"#);
+    assert!(c.contains("<c:showSerName val=\"1\"/>"), "{c}");
+    assert!(!c.contains("<c:showVal "), "{c}");
+    // A place given for the whole chart is left out where a series of
+    // another kind does not know it.
+    let c = chart_xml(
+        r#"{ "type": "column", "labels": { "value": true, "position": "inside-end" }, "series": [
+            { "values": "B2:B4" }, { "values": "C2:C4", "type": "line" }] }"#,
+    );
+    assert_eq!(c.matches("<c:dLblPos ").count(), 1, "{c}");
+    assert_eq!(c.matches("<c:showVal ").count(), 2, "{c}");
+}
+
+#[test]
+fn things_in_the_same_cell_are_all_kept() {
+    let json = format!(
+        r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [["a", "b"], ["x", 1], ["y", 2]],
+            "charts": [
+                {{ "type": "column", "at": "D2", "data": "A1:B3" }},
+                {{ "type": "pie", "at": "D2", "data": "A1:B3" }}
+            ],
+            "images": [
+                {{ "src": "data:image/png;base64,{PNG}", "at": "D2", "alt": "one" }},
+                {{ "src": "data:image/png;base64,{PNG}", "at": "D2", "alt": "two" }}
+            ],
+            "text_boxes": [{{ "text": "first", "at": "D2" }}, {{ "text": "second", "at": "D2" }}]
+        }}] }}"##
+    );
+    let r = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let p = parts(&r.xlsx);
+    assert!(p["xl/charts/chart1.xml"].contains("<c:barChart>"));
+    assert!(p["xl/charts/chart2.xml"].contains("<c:pieChart>"));
+    let d = &p["xl/drawings/drawing1.xml"];
+    for text in ["descr=\"one\"", "descr=\"two\"", "first", "second"] {
+        assert!(d.contains(text), "{text}: {d}");
+    }
+}
+
 #[test]
 fn combined_charts_axes_and_labels() {
     let c = chart_xml(

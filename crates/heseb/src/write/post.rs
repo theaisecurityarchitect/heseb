@@ -1,9 +1,14 @@
 //! What the writer does not know, added to the file it wrote.
 
-use crate::addr::CellRef;
-use crate::build::{FilterOp, FilterRule, FilterValue, Plan, PlanSheet, PlanTable, PlanTheme};
+use crate::addr::{CellRef, quote_sheet};
+use crate::build::{
+    ChartRange, Content, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanSeries, PlanSheet,
+    PlanTable, PlanTheme,
+};
+use crate::formula::Value;
+use crate::model::{ChartKind, Labels};
 use crate::package::{Package, PackageLimits};
-use crate::xml::escape_attr;
+use crate::xml::{escape_attr, escape_text};
 
 /// The width of a column in pixels, from its width in characters.
 fn column_pixels(width: f64) -> f64 {
@@ -215,6 +220,134 @@ fn table(t: &PlanTable, xml: &str) -> Result<String, String> {
     Ok(format!("{head}{sort}{}", &xml[columns..]))
 }
 
+/// The series of a chart in the order the writer puts them: those of the
+/// chart's own kind before the others, and in each the first axis before the
+/// second.
+fn series_in_order(c: &PlanChart) -> Vec<&PlanSeries> {
+    let mut out: Vec<&PlanSeries> = c.series.iter().collect();
+    out.sort_by_key(|s| (s.kind.is_some(), s.secondary));
+    out
+}
+
+fn labels_of<'a>(c: &'a PlanChart, s: &'a PlanSeries) -> Option<&'a Labels> {
+    s.labels.as_ref().or(c.labels.as_ref())
+}
+
+/// Whether the writer shows the value although only something else was
+/// asked for.
+fn value_unasked(l: &Labels) -> bool {
+    (l.series || l.size) && !(l.value || l.category || l.percent)
+}
+
+fn chart_needs_more(c: &PlanChart) -> bool {
+    c.kind == ChartKind::Bubble
+        || c.series
+            .iter()
+            .any(|s| labels_of(c, s).is_some_and(value_unasked))
+}
+
+/// The sizes of bubbles: the cells, and the numbers in them.
+fn sizes(plan: &Plan, r: ChartRange) -> String {
+    let sheet = &plan.sheets[r.sheet];
+    let mut out = format!(
+        "<c:bubbleSize><c:numRef><c:f>{}!{}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>",
+        escape_text(&quote_sheet(&sheet.name)),
+        r.range.absolute(),
+        r.range.area()
+    );
+    let last = sheet.cells.keys().next_back().map_or(0, |k| k.0);
+    let mut i = 0u64;
+    for row in r.range.r1..=r.range.r2.min(last) {
+        for col in r.range.c1..=r.range.c2 {
+            let value = match sheet.cells.get(&(row, col)).map(|c| &c.content) {
+                None | Some(Content::Blank) => None,
+                Some(Content::Number(n)) => Some(*n),
+                Some(Content::Spilled(Value::Num(n))) => Some(*n),
+                Some(Content::Formula(f)) => match &f.result {
+                    Some(Value::Num(n)) => Some(*n),
+                    _ => Some(0.0),
+                },
+                // Excel takes anything else for zero.
+                Some(_) => Some(0.0),
+            };
+            if let Some(v) = value {
+                out.push_str(&format!("<c:pt idx=\"{i}\"><c:v>{v}</c:v></c:pt>"));
+            }
+            i += 1;
+        }
+    }
+    out.push_str("</c:numCache></c:numRef></c:bubbleSize><c:bubble3D val=\"0\"/>");
+    out
+}
+
+/// Takes out the first element from `open` to `close`.
+fn without(xml: &mut String, open: &str, close: &str) {
+    if let Some(a) = xml.find(open) {
+        if let Some(b) = xml[a..].find(close) {
+            xml.replace_range(a..a + b + close.len(), "");
+        }
+    }
+}
+
+/// One series: the labels as they were asked for, and points made bubbles.
+fn chart_series(plan: &Plan, c: &PlanChart, s: &PlanSeries, xml: &str) -> Option<String> {
+    let mut xml = xml.to_owned();
+    if let Some(l) = labels_of(c, s) {
+        let a = xml.find("<c:dLbls>")?;
+        let b = a + xml[a..].find("</c:dLbls>")?;
+        let mut labels = xml[a..b].to_owned();
+        if value_unasked(l) {
+            without(&mut labels, "<c:showVal ", "/>");
+        }
+        if l.size {
+            labels.push_str("<c:showBubbleSize val=\"1\"/>");
+        }
+        xml.replace_range(a..b, &labels);
+    }
+    if c.kind == ChartKind::Bubble {
+        let shape = xml.find("</c:spPr>")? + "</c:spPr>".len();
+        xml.insert_str(shape, "<c:invertIfNegative val=\"0\"/>");
+        let y = xml.rfind("</c:yVal>")? + "</c:yVal>".len();
+        xml.insert_str(y, &sizes(plan, s.sizes?));
+    }
+    Some(xml)
+}
+
+fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
+    const OPEN: &str = "<c:ser>";
+    const CLOSE: &str = "</c:ser>";
+    let lost = || "a chart was written in an unknown form".to_owned();
+    let mut out = String::with_capacity(xml.len() + 1024);
+    let mut rest = xml;
+    for s in series_in_order(c) {
+        let a = rest.find(OPEN).ok_or_else(lost)?;
+        let b = a + rest[a..].find(CLOSE).ok_or_else(lost)? + CLOSE.len();
+        out.push_str(&rest[..a]);
+        out.push_str(&chart_series(plan, c, s, &rest[a..b]).ok_or_else(lost)?);
+        rest = &rest[b..];
+    }
+    if rest.contains(OPEN) {
+        return Err(lost());
+    }
+    out.push_str(rest);
+    if c.kind == ChartKind::Bubble {
+        // Texts cannot hold these marks: their < is escaped.
+        let style = "<c:scatterStyle val=\"lineMarker\"/>";
+        if !out.contains(style) {
+            return Err(lost());
+        }
+        out = out
+            .replace(style, "<c:varyColors val=\"0\"/>")
+            .replace("<c:scatterChart>", "<c:bubbleChart>")
+            .replace("</c:scatterChart>", "</c:bubbleChart>")
+            .replace(
+                "</c:ser><c:axId ",
+                "</c:ser><c:bubbleScale val=\"100\"/><c:showNegBubbles val=\"0\"/><c:axId ",
+            );
+    }
+    Ok(out)
+}
+
 /// Adds to the written file what the writer left out.
 pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let splits = plan.sheets.iter().any(|s| s.split != Default::default());
@@ -223,7 +356,12 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .iter()
         .flat_map(|s| &s.tables)
         .any(|t| !t.rules.is_empty() || !t.sort.is_empty());
-    if !plan.theme.is_set() && !splits && !tables {
+    let charts = plan
+        .sheets
+        .iter()
+        .flat_map(|s| &s.charts)
+        .any(chart_needs_more);
+    if !plan.theme.is_set() && !splits && !tables && !charts {
         return Ok(bytes);
     }
     // The file is our own; it may be as large as it came out.
@@ -251,6 +389,22 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
             let part = format!("xl/tables/table{}.xml", i + 1);
             let xml = table(t, &pkg.read_text(&part)?)?;
             pkg.write(&part, xml.into_bytes());
+        }
+    }
+    if charts {
+        let mut n = 0;
+        for s in &plan.sheets {
+            // The writer numbers the charts of a sheet by their place.
+            let mut placed: Vec<&PlanChart> = s.charts.iter().collect();
+            placed.sort_by_key(|c| (c.at.row, c.at.col));
+            for c in placed {
+                n += 1;
+                if chart_needs_more(c) {
+                    let part = format!("xl/charts/chart{n}.xml");
+                    let xml = chart(plan, c, &pkg.read_text(&part)?)?;
+                    pkg.write(&part, xml.into_bytes());
+                }
+            }
         }
     }
     pkg.finish()

@@ -259,7 +259,7 @@ the name of a series at the top of each further column. Instead of it,
 
 | Property | Meaning |
 | --- | --- |
-| `type` | `column`, `bar`, `line`, `area`, `pie`, `doughnut`, `scatter`, `radar`, `stock`. |
+| `type` | `column`, `bar`, `line`, `area`, `pie`, `doughnut`, `scatter`, `bubble`, `radar`, `stock`. |
 | `at`, `width`, `height` | The cell of the top left corner, and the size in pixels. |
 | `title`, `legend`, `labels`, `alt` | The title, the place of the legend (`right`, `left`, `top`, `bottom`, `top-right` or `false`), labels at the points, and a description. |
 | `stacked` | `true`, or `"percent"`. |
@@ -268,8 +268,9 @@ the name of a series at the top of each further column. Instead of it,
 | `hole`, `gap`, `overlap`, `smooth`, `markers`, `style` | Details of the kind. |
 
 A series has `name` (a text, or a cell as `"=Data!B1"`), `values`,
-`categories` (the x values in a scatter chart), `type` (a `line` on a
-`column` chart makes a combined chart), `axis`, `color`, `line_width`,
+`categories` (the x values in a scatter or bubble chart), `sizes` (in a
+bubble chart), `type` (a `line` on a `column` chart makes a combined chart of
+two kinds), `axis`, `color`, `line_width`,
 `smooth`, `markers`, `labels` and `trendline`.
 
 `x_axis` is always the axis of the categories and `y_axis` that of the
@@ -280,7 +281,24 @@ the order open, high, low, close. It draws a line from high to low for every
 category; with three series the close is marked, with four a bar runs from
 open to close. If the categories are dates, the axis is a date axis.
 
-Bubble charts are not available yet.
+A `bubble` chart has the x values of a series in `categories`, the y values
+in `values` and the sizes in `sizes`, all three of the same length. As `data`,
+its block has the x values in the first column and then two columns per
+series: the y values and the sizes. Bubbles with a negative size are not drawn.
+
+```json
+{ "type": "bubble", "series": [
+  { "name": "Products", "categories": "B2:B9", "values": "C2:C9", "sizes": "D2:D9", "labels": "size" }
+] }
+```
+
+`labels` is `true` for the values, a text naming the parts (`value`,
+`category`, `series`, `percent` in pie and doughnut charts, `size` in bubble
+charts), or an object with these parts, `format` and `position`. The places
+depend on the kind: `center`, `inside-end`, `inside-base` and, unless stacked,
+`outside-end` for columns and bars; `center`, `above`, `below`, `left`, `right`
+for lines, points, bubbles and stocks; `center`, `inside-end`, `outside-end`,
+`best-fit` for a pie; none for the others.
 
 ## Pictures
 

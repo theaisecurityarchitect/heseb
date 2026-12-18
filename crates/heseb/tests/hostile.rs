@@ -481,7 +481,9 @@ fn made_up_workbooks_never_panic() {
             if rng.below(3) == 0 {
                 extra.push_str(&format!(
                     r#", "charts": [{{ "type": "{}", "data": "{}" }}]"#,
-                    ["column", "pie", "scatter", "stock", "line", "nope"][rng.below(6)],
+                    [
+                        "column", "pie", "scatter", "bubble", "stock", "line", "nope"
+                    ][rng.below(7)],
                     ["A1:C4", "A1", "T0", "T1[#All]", "S0!A1:B3", "Z:Z", "1:2"][rng.below(7)]
                 ));
             }

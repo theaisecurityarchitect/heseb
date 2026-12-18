@@ -665,6 +665,7 @@ keyword! {
         Pie = "pie",
         Doughnut = "doughnut",
         Scatter = "scatter",
+        Bubble = "bubble",
         Radar = "radar",
         Stock = "stock",
     }
@@ -807,6 +808,8 @@ pub struct Labels {
     pub series: bool,
     /// Whether the share is shown, in pie and doughnut charts.
     pub percent: bool,
+    /// Whether the size is shown, in bubble charts.
+    pub size: bool,
     /// The number format.
     pub format: Option<String>,
     /// Where the label stands: "center", "inside-end", "outside-end", "inside-base", "above", "below", "left", "right", "best-fit".
@@ -828,10 +831,11 @@ impl Decode for Labels {
                         "category" => out.category = true,
                         "series" => out.series = true,
                         "percent" => out.percent = true,
+                        "size" => out.size = true,
                         _ => {
                             cx.error(
                                 format!("\"{word}\" is not a part of a label"),
-                                suggest(word, &["value", "category", "series", "percent"]),
+                                suggest(word, &["value", "category", "series", "percent", "size"]),
                             );
                             return None;
                         }
@@ -847,6 +851,7 @@ impl Decode for Labels {
                         "category" => out.category = bool::decode(fv, cx).unwrap_or(false),
                         "series" => out.series = bool::decode(fv, cx).unwrap_or(false),
                         "percent" => out.percent = bool::decode(fv, cx).unwrap_or(false),
+                        "size" => out.size = bool::decode(fv, cx).unwrap_or(false),
                         "format" => out.format = String::decode(fv, cx),
                         "position" => out.position = String::decode(fv, cx),
                         _ => cx.error(
@@ -854,7 +859,8 @@ impl Decode for Labels {
                             suggest(
                                 k,
                                 &[
-                                    "value", "category", "series", "percent", "format", "position",
+                                    "value", "category", "series", "percent", "size", "format",
+                                    "position",
                                 ],
                             ),
                         ),
@@ -871,7 +877,7 @@ impl Decode for Labels {
 
     fn schema(_: &mut Defs) -> Value {
         json!({
-            "description": "Labels at the points: true for the values, a text naming the parts (\"value\", \"category\", \"series\", \"percent\"), or { value, category, series, percent, format, position }.",
+            "description": "Labels at the points: true for the values, a text naming the parts (\"value\", \"category\", \"series\", \"percent\", \"size\"), or { value, category, series, percent, size, format, position }.",
             "anyOf": [{ "type": "boolean" }, { "type": "string" }, { "type": "object" }]
         })
     }
@@ -884,8 +890,10 @@ object! {
         pub name: Option<String>,
         /// The cells with the values, such as "B2:B13", "Budget!B2:B13" or "Sales[Amount]".
         pub values: String,
-        /// The cells with the categories, or the x values of a scatter chart.
+        /// The cells with the categories, or the x values of a scatter or bubble chart.
         pub categories: Option<String>,
+        /// The cells with the sizes of the bubbles of a bubble chart.
+        pub sizes: Option<String>,
         /// Another kind for this series, in a combined chart: "column", "line", "area".
         pub kind: Option<ChartKind>,
         /// The axis the series belongs to: "primary" or "secondary".
@@ -909,7 +917,7 @@ object! {
 object! {
     /// A chart.
     pub struct Chart {
-        /// The kind: "column", "bar", "line", "area", "pie", "doughnut", "scatter", "radar", "stock".
+        /// The kind: "column", "bar", "line", "area", "pie", "doughnut", "scatter", "bubble", "radar", "stock".
         pub kind: ChartKind,
         /// The cell its top left corner stands in. By default to the right of what the sheet holds.
         pub at: Option<String>,
@@ -925,7 +933,7 @@ object! {
         pub data: Option<String>,
         /// Whether series are stacked: true, false or "percent".
         pub stacked: Stacking,
-        /// The axis of the categories; of the x values in a scatter chart.
+        /// The axis of the categories; of the x values in a scatter or bubble chart.
         pub x_axis: Axis,
         /// The axis of the values.
         pub y_axis: Axis,

@@ -45,7 +45,7 @@ An item is ticked when it works, is tested and is documented.
 
 ## 5. Charts and pictures
 - [x] Charts: column, bar, line, area, pie, doughnut, scatter, radar, stock, combined
-- [ ] Bubble charts
+- [x] Bubble charts
 - [x] Axes, titles, legends, labels, trend lines, own colours
 - [x] Charts in the colours of a theme of one's own
 - [ ] Charts seen drawn in Excel (so far their XML is checked, not their picture)

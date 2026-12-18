@@ -13,10 +13,10 @@ use rust_xlsxwriter as xl;
 use crate::build::{Compare, CondRule, ValidationRule};
 use crate::model::{ErrorStyle, SparkKind, When};
 
-use crate::addr::Range;
+use crate::addr::{CellRef, Range};
 use crate::build::{
     ChartRange, Content, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanLink, PlanSeries,
-    PlanSheet, PlanTable, PlanTextBox, PlanTheme, SeriesName,
+    PlanSheet, PlanTable, PlanTextBox, PlanTheme, SeriesName, label_places,
 };
 use crate::color::Color;
 use crate::formula::Value;
@@ -414,6 +414,9 @@ fn chart_type(
         (ChartKind::Area, Stacking::Percent) => T::AreaPercentStacked,
         (ChartKind::Pie, _) => T::Pie,
         (ChartKind::Doughnut, _) => T::Doughnut,
+        // The writer knows no bubbles; they are written as points and made
+        // into bubbles afterwards.
+        (ChartKind::Bubble, _) => T::Scatter,
         (ChartKind::Scatter, _) => match (smooth, markers) {
             (None, _) => T::Scatter,
             (Some(true), Some(false)) => T::ScatterSmooth,
@@ -432,7 +435,7 @@ fn chart_type(
     }
 }
 
-fn data_label(l: &Labels) -> xl::ChartDataLabel {
+fn data_label(l: &Labels, kind: ChartKind, stacked: Stacking) -> xl::ChartDataLabel {
     let mut d = xl::ChartDataLabel::new();
     if l.value {
         d.show_value();
@@ -449,7 +452,10 @@ fn data_label(l: &Labels) -> xl::ChartDataLabel {
     if let Some(f) = &l.format {
         d.set_num_format(f);
     }
-    if let Some(p) = &l.position {
+    // Labels given for a whole combined chart may stand at a place that one
+    // of its kinds does not know.
+    let places = label_places(kind, stacked);
+    if let Some(p) = l.position.as_ref().filter(|p| places.contains(&p.as_str())) {
         use xl::ChartDataLabelPosition as P;
         d.set_position(match p.as_str() {
             "center" => P::Center,
@@ -496,6 +502,18 @@ fn axis(a: &Axis, out: &mut xl::ChartAxis, value_axis: bool) {
     }
     if a.hidden {
         out.set_hidden(true);
+    }
+}
+
+/// How many things already stand in a cell.
+#[derive(Default)]
+struct Places(HashMap<(u32, u32), u32>);
+
+impl Places {
+    fn next(&mut self, at: CellRef) -> u32 {
+        let n = self.0.entry((at.row, at.col)).or_insert(0);
+        *n += 1;
+        *n - 1
     }
 }
 
@@ -573,6 +591,23 @@ impl Writer<'_> {
                 m.set_none();
             }
             out.set_marker(&m);
+        } else if kind == ChartKind::Bubble {
+            // Bubbles lie on top of each other, so one can see through them.
+            let fill = match col {
+                Some(col) => Some(color(col)),
+                None if c.style.is_none() => Some(xl::Color::Theme(4 + (index % 6) as u8, 0)),
+                None => None,
+            };
+            let mut f = xl::ChartFormat::new();
+            f.set_no_line();
+            if let Some(fill) = fill {
+                f.set_solid_fill(
+                    xl::ChartSolidFill::new()
+                        .set_color(fill)
+                        .set_transparency(25),
+                );
+            }
+            out.set_format(&mut f);
         } else if col.is_some() || s.line_width.is_some() {
             let mut f = xl::ChartFormat::new();
             if lined {
@@ -624,7 +659,12 @@ impl Writer<'_> {
             }
         }
         if let Some(l) = s.labels.as_ref().or(c.labels.as_ref()) {
-            out.set_data_label(&data_label(l));
+            let stacked = if s.kind.is_none() {
+                c.stacked
+            } else {
+                Stacking::None
+            };
+            out.set_data_label(&data_label(l, kind, stacked));
         }
         if let Some(t) = &s.trendline {
             let mut tl = xl::ChartTrendline::new();
@@ -725,7 +765,7 @@ impl Writer<'_> {
         }
         if !matches!(c.kind, ChartKind::Pie | ChartKind::Doughnut) {
             let bar = c.kind == ChartKind::Bar;
-            let scatter = c.kind == ChartKind::Scatter;
+            let scatter = matches!(c.kind, ChartKind::Scatter | ChartKind::Bubble);
             if bar {
                 // The bars lie: the categories run up the side, which the
                 // writer calls the y axis.
@@ -1058,10 +1098,15 @@ impl Writer<'_> {
             }
         }
 
+        // The writer keeps one chart, picture and box per place; what stands
+        // in the same cell is moved by a pixel each, so that nothing is lost.
+        let mut taken = Places::default();
         for c in &s.charts {
             let chart = self.chart(c);
-            ws.insert_chart(c.at.row, c.at.col as u16, &chart)?;
+            let d = taken.next(c.at);
+            ws.insert_chart_with_offset(c.at.row, c.at.col as u16, &chart, d, d)?;
         }
+        let mut taken = Places::default();
         for im in &s.images {
             let mut image =
                 xl::Image::new_from_buffer(&im.data)?.set_scale_to_size(im.width, im.height, false);
@@ -1081,10 +1126,14 @@ impl Writer<'_> {
                 }
                 image = image.set_url(url)?;
             }
-            ws.insert_image(im.at.row, im.at.col as u16, &image)?;
+            let d = taken.next(im.at);
+            ws.insert_image_with_offset(im.at.row, im.at.col as u16, &image, d, d)?;
         }
+        let mut taken = Places::default();
         for t in &s.text_boxes {
-            ws.insert_shape(t.at.row, t.at.col as u16, &text_box(&plan.theme, t))?;
+            let d = taken.next(t.at);
+            let shape = text_box(&plan.theme, t);
+            ws.insert_shape_with_offset(t.at.row, t.at.col as u16, &shape, d, d)?;
         }
         for p in &s.pivots {
             let src = p.source.range;
