@@ -942,6 +942,18 @@ object! {
         pub tables: Vec<Table>,
         /// Charts.
         pub charts: Vec<Chart>,
+        /// Rules for what people may type into cells.
+        pub validations: Vec<Validation>,
+        /// Looks that depend on the values of cells.
+        pub conditional: Vec<Conditional>,
+        /// Small charts inside cells.
+        pub sparklines: Vec<Sparkline>,
+        /// A range with filter buttons in its first row, such as "A1:F200". Tables have their own.
+        pub filter: Option<String>,
+        /// How the sheet is printed.
+        pub print: Print,
+        /// Whether the sheet is protected: true, or { password, allow }. Cells with "locked": false stay open.
+        pub protect: Option<ProtectSpec>,
         /// What stays in place while the rest scrolls, such as "A2".
         pub freeze: Option<Freeze>,
         /// The zoom in per cent, from 10 to 400.
@@ -1167,4 +1179,380 @@ object! {
         pub active: Option<String>,
     }
     required(heseb, sheets)
+}
+
+/// A short text shown with a cell: a text, or a title and a text.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Message {
+    /// The title.
+    pub title: String,
+    /// The text.
+    pub text: String,
+}
+
+impl Decode for Message {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self {
+                title: String::new(),
+                text: s.clone(),
+            }),
+            Value::Object(map) => {
+                let mut out = Self::default();
+                for (k, fv) in map {
+                    cx.key(k, |cx| match k.as_str() {
+                        "title" => out.title = String::decode(fv, cx).unwrap_or_default(),
+                        "text" => out.text = String::decode(fv, cx).unwrap_or_default(),
+                        _ => cx.error(
+                            format!("unknown property \"{k}\" in a message"),
+                            suggest(k, &["title", "text"]),
+                        ),
+                    });
+                }
+                Some(out)
+            }
+            _ => {
+                cx.expected("a text, or { title, text }", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "A message: a text, or { title, text }.",
+            "anyOf": [
+                { "type": "string" },
+                { "type": "object", "properties": { "title": { "type": "string" }, "text": { "type": "string" } } }
+            ]
+        })
+    }
+}
+
+keyword! {
+    /// What a cell may hold.
+    pub enum Allow {
+        Any = "any",
+        List = "list",
+        Whole = "whole",
+        Decimal = "decimal",
+        Date = "date",
+        Time = "time",
+        TextLength = "text-length",
+        Custom = "custom",
+    }
+}
+
+keyword! {
+    /// What happens when a value is not allowed.
+    pub enum ErrorStyle { Stop = "stop", Warning = "warning", Information = "information" }
+}
+
+object! {
+    /// A rule for what people may type into cells.
+    pub struct Validation {
+        /// The cells, such as "B2:B20"; several ranges as a list.
+        pub range: OneOrMany<String>,
+        /// What is allowed: "list", "whole" (whole numbers), "decimal", "date", "time", "text-length", "custom" or "any".
+        pub allow: Allow,
+        /// The entries of a list.
+        pub values: Vec<Value>,
+        /// The cells that hold the entries of a list, such as "Lists!A1:A9", or a name.
+        pub source: Option<String>,
+        /// The smallest value allowed: a number, a date, a time, or a formula starting with =.
+        pub min: Option<Value>,
+        /// The largest value allowed.
+        pub max: Option<Value>,
+        /// The one value allowed.
+        pub equal: Option<Value>,
+        /// The one value not allowed.
+        pub not_equal: Option<Value>,
+        /// Values must be greater than this.
+        pub greater: Option<Value>,
+        /// Values must be less than this.
+        pub less: Option<Value>,
+        /// Two values; what lies between them is not allowed.
+        pub outside: Vec<Value>,
+        /// For "custom": a formula that is true for allowed values, written for the first cell of the range.
+        pub formula: Option<String>,
+        /// Whether empty cells are allowed.
+        pub blank: bool = true,
+        /// Whether a list shows its arrow in the cell.
+        pub dropdown: bool = true,
+        /// A message shown when the cell is selected.
+        pub prompt: Option<Message>,
+        /// A message shown when a value is not allowed.
+        pub error: Option<Message>,
+        /// How strict the rule is: "stop", "warning" or "information".
+        pub error_style: ErrorStyle,
+    }
+    required(range, allow)
+}
+
+keyword! {
+    /// The condition of a conditional format.
+    pub enum When {
+        Equal = "=",
+        NotEqual = "<>",
+        Greater = ">",
+        GreaterEqual = ">=",
+        Less = "<",
+        LessEqual = "<=",
+        Between = "between",
+        NotBetween = "not-between",
+        Blank = "blank",
+        NotBlank = "not-blank",
+        Error = "error",
+        NotError = "not-error",
+        Duplicate = "duplicate",
+        Unique = "unique",
+        Top = "top",
+        Bottom = "bottom",
+        AboveAverage = "above-average",
+        BelowAverage = "below-average",
+        Contains = "contains",
+        NotContains = "not-contains",
+        BeginsWith = "begins-with",
+        EndsWith = "ends-with",
+        Yesterday = "yesterday",
+        Today = "today",
+        Tomorrow = "tomorrow",
+        Last7Days = "last-7-days",
+        LastWeek = "last-week",
+        ThisWeek = "this-week",
+        NextWeek = "next-week",
+        LastMonth = "last-month",
+        ThisMonth = "this-month",
+        NextMonth = "next-month",
+    }
+}
+
+object! {
+    /// Bars in cells whose lengths show the values.
+    pub struct DataBar {
+        /// The colour of the bars.
+        pub color: Option<Color>,
+        /// The colour of bars for negative values.
+        pub negative: Option<Color>,
+        /// Whether the bars have one colour instead of fading out.
+        pub solid: bool,
+        /// Whether only the bars show, without the numbers.
+        pub only: bool,
+    }
+}
+
+/// Data bars: `true`, a colour, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataBarSpec(pub DataBar);
+
+impl Decode for DataBarSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) => Some(Self(DataBar::default())),
+            Value::String(_) => Color::decode(v, cx).map(|c| {
+                Self(DataBar {
+                    color: Some(c),
+                    ..DataBar::default()
+                })
+            }),
+            _ => DataBar::decode(v, cx).map(Self),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "const": true }, Color::schema(defs), DataBar::schema(defs)] })
+    }
+}
+
+object! {
+    /// A look that cells take on when a condition holds, or that shows
+    /// their values as colours, bars or icons.
+    pub struct Conditional {
+        /// The cells, such as "B2:B20"; several ranges as a list.
+        pub range: OneOrMany<String>,
+        /// The condition: "=", "<>", ">", ">=", "<", "<=", "between", "not-between", "blank", "not-blank", "error", "not-error", "duplicate", "unique", "top", "bottom", "above-average", "below-average", "contains", "not-contains", "begins-with", "ends-with", or a time such as "today", "last-7-days", "this-month".
+        pub when: Option<When>,
+        /// The value compared with: a number, a text, a date, or a formula starting with =.
+        pub value: Option<Value>,
+        /// The lower value of "between".
+        pub min: Option<Value>,
+        /// The upper value of "between".
+        pub max: Option<Value>,
+        /// How many cells "top" and "bottom" pick. By default 10.
+        pub count: Option<u16>,
+        /// Whether "count" is a share in per cent.
+        pub percent: bool,
+        /// A formula that is true where the look applies, written for the first cell of the range.
+        pub formula: Option<String>,
+        /// Two or three colours for the lowest, the middle and the highest values.
+        pub scale: Vec<Color>,
+        /// Bars in the cells: true, a colour, or { color, negative, solid, only }.
+        pub bar: Option<DataBarSpec>,
+        /// Icons by value: "3-arrows", "3-arrows-gray", "3-flags", "3-traffic-lights", "3-traffic-lights-rim", "3-signs", "3-symbols-circled", "3-symbols", "3-stars", "3-triangles", "4-arrows", "4-arrows-gray", "4-red-to-black", "4-ratings", "4-traffic-lights", "5-arrows", "5-arrows-gray", "5-ratings", "5-quarters", "5-boxes".
+        pub icons: Option<String>,
+        /// Whether the icons run the other way.
+        pub reverse: bool,
+        /// Whether only the icons show, without the numbers.
+        pub icons_only: bool,
+        /// A named style for the cells where the condition holds, or several.
+        pub style: OneOrMany<String>,
+    }
+    flatten(props: StyleProps)
+    required(range)
+}
+
+keyword! {
+    /// The kind of a sparkline.
+    pub enum SparkKind { Line = "line", Column = "column", WinLoss = "win-loss" }
+}
+
+object! {
+    /// Small charts inside cells.
+    pub struct Sparkline {
+        /// The cell that shows it, or a range of cells for one sparkline each.
+        pub at: String,
+        /// The cells with the values. For a range of sparklines, a block with one row or one column for each.
+        pub data: String,
+        /// The kind: "line", "column" or "win-loss".
+        pub kind: SparkKind,
+        /// The colour.
+        pub color: Option<Color>,
+        /// The width of the line in points.
+        pub line_width: Option<f64>,
+        /// Whether every point is marked.
+        pub markers: bool,
+        /// Whether the highest point is marked.
+        pub high: bool,
+        /// Whether the lowest point is marked.
+        pub low: bool,
+        /// Whether the first point is marked.
+        pub first: bool,
+        /// Whether the last point is marked.
+        pub last: bool,
+        /// Whether negative points are marked.
+        pub negative: bool,
+        /// Whether the axis is shown.
+        pub axis: bool,
+        /// Whether all sparklines of the range share one scale.
+        pub same_scale: bool,
+    }
+    required(at, data)
+}
+
+keyword! {
+    /// The way the paper is turned.
+    pub enum Orientation { Portrait = "portrait", Landscape = "landscape" }
+}
+
+object! {
+    /// The edges of a printed page, in centimetres.
+    pub struct Margins {
+        /// At the left.
+        pub left: Option<f64>,
+        /// At the right.
+        pub right: Option<f64>,
+        /// At the top.
+        pub top: Option<f64>,
+        /// At the bottom.
+        pub bottom: Option<f64>,
+        /// From the edge of the paper to the header.
+        pub header: Option<f64>,
+        /// From the edge of the paper to the footer.
+        pub footer: Option<f64>,
+    }
+}
+
+object! {
+    /// A header or a footer: three texts. In them, {page} is the page number, {pages} the number of pages, {date}, {time}, {file} and {sheet}.
+    pub struct HeaderFooter {
+        /// At the left.
+        pub left: Option<String>,
+        /// In the middle.
+        pub center: Option<String>,
+        /// At the right.
+        pub right: Option<String>,
+    }
+}
+
+object! {
+    /// How many pages a sheet is fitted to. 0 means as many as needed.
+    pub struct FitPages {
+        /// Pages side by side.
+        pub width: u16 = 1,
+        /// Pages below each other.
+        pub height: u16,
+    }
+}
+
+object! {
+    /// How a sheet is printed.
+    pub struct Print {
+        /// "portrait" or "landscape".
+        pub orientation: Option<Orientation>,
+        /// The paper: "a3", "a4", "a5", "b4", "b5", "letter", "legal", "tabloid", "executive".
+        pub paper: Option<String>,
+        /// The edges of the page in centimetres.
+        pub margins: Margins,
+        /// The size of the print in per cent, from 10 to 400.
+        pub scale: Option<u16>,
+        /// Fit the sheet to pages: { width, height }.
+        pub fit: Option<FitPages>,
+        /// The cells that are printed, such as "A1:F40".
+        pub area: Option<String>,
+        /// Rows repeated at the top of every page, such as "1:2".
+        pub repeat_rows: Option<String>,
+        /// Columns repeated at the left of every page, such as "A:B".
+        pub repeat_columns: Option<String>,
+        /// The header of every page.
+        pub header: HeaderFooter,
+        /// The footer of every page.
+        pub footer: HeaderFooter,
+        /// Whether the grid lines are printed.
+        pub gridlines: bool,
+        /// Whether row numbers and column letters are printed.
+        pub headings: bool,
+        /// Whether the print is centred between left and right.
+        pub center_horizontally: bool,
+        /// Whether the print is centred between top and bottom.
+        pub center_vertically: bool,
+        /// Rows after which a new page starts, as row numbers.
+        pub breaks_after_rows: Vec<u32>,
+        /// Columns after which a new page starts, as letters.
+        pub breaks_after_columns: Vec<String>,
+        /// The number of the first page.
+        pub first_page: Option<u16>,
+        /// Whether pages run across before they run down.
+        pub across_first: bool,
+        /// Whether colours are printed as black and white.
+        pub black_and_white: bool,
+    }
+}
+
+object! {
+    /// The protection of a sheet. It keeps people from changing cells by
+    /// accident; it is not a safeguard for secrets.
+    pub struct Protect {
+        /// A password asked for when the protection is removed. Excel stores it weakly; it does not keep anyone out who wants in.
+        pub password: Option<String>,
+        /// What stays allowed: "select-locked", "select-unlocked", "format-cells", "format-columns", "format-rows", "insert-columns", "insert-rows", "insert-links", "delete-columns", "delete-rows", "sort", "filter", "pivot", "objects", "scenarios". By default selecting cells.
+        pub allow: Option<Vec<String>>,
+    }
+}
+
+/// The protection of a sheet: `true`, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtectSpec(pub Option<Protect>);
+
+impl Decode for ProtectSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) => Some(Self(Some(Protect::default()))),
+            Value::Bool(false) | Value::Null => Some(Self(None)),
+            _ => Protect::decode(v, cx).map(|p| Self(Some(p))),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "boolean" }, Protect::schema(defs)] })
+    }
 }

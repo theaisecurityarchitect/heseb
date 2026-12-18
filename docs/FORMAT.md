@@ -22,7 +22,7 @@ sense of. An error names the place as a JSON Pointer, says what is wrong and,
 where it can, how to put it right:
 
 ```
-/sheets/0/rows/3/1/formula: the formula =SUMM(B2:B3): there is no function SUMM (did you mean SUM?)
+/sheets/0/rows/3/1: the formula =SUMM(B2:B3): SUMM is not a function Excel knows (did you mean SUM?)
 ```
 
 ## The workbook
@@ -234,6 +234,104 @@ A series has `name` (a text, or a cell as `"=Data!B1"`), `values`,
 `categories` (the x values in a scatter chart), `type` (a `line` on a
 `column` chart makes a combined chart), `axis`, `color`, `line_width`,
 `smooth`, `markers`, `labels` and `trendline`.
+
+## Rules for input
+
+`validations` on a sheet say what people may type into cells.
+
+```json
+"validations": [
+  { "range": "A2:A50", "allow": "list", "values": ["open", "done"] },
+  { "range": "B2:B50", "allow": "whole", "min": 1, "max": 100,
+    "error": { "title": "Quantity", "text": "From 1 to 100, please." } },
+  { "range": "C2:C50", "allow": "date", "min": "2026-01-01" },
+  { "range": "D2:D50", "allow": "custom", "formula": "=LEN(D2)=4" }
+]
+```
+
+`allow` is `list`, `whole`, `decimal`, `date`, `time`, `text-length`,
+`custom` or `any`. A list has `values`, or a `source` of cells such as
+`"Lists!A1:A9"`. The others have bounds: `min` and `max` (alone or
+together), `equal`, `not_equal`, `greater`, `less`, or `outside` with two
+values. A bound is a number, a date or a time, or a formula starting with
+`=`. `prompt` is shown when the cell is selected, `error` when a value is
+refused; `error_style` is `stop`, `warning` or `information`. `blank` and
+`dropdown` are on by default. Several ranges are given as a list.
+
+## Looks that depend on values
+
+`conditional` on a sheet gives cells a look when a condition holds, or
+shows their values as colours, bars or icons. Each entry has a `range` and
+exactly one of `when`, `formula`, `scale`, `bar` and `icons`.
+
+```json
+"conditional": [
+  { "range": "D2:D99", "when": "<", "value": 0, "color": "#9C0006", "fill": "#FFC7CE" },
+  { "range": "A2:F99", "formula": "=$F2=\"late\"", "bold": true },
+  { "range": "E2:E99", "scale": ["#F8696B", "#FFEB84", "#63BE7B"] },
+  { "range": "C2:C99", "bar": "#638EC6" },
+  { "range": "B2:B99", "icons": "3-arrows" }
+]
+```
+
+`when` is one of `=`, `<>`, `>`, `>=`, `<`, `<=` (with `value`), `between`
+and `not-between` (with `min` and `max`), `blank`, `not-blank`, `error`,
+`not-error`, `duplicate`, `unique`, `top` and `bottom` (with `count` and
+`percent`), `above-average`, `below-average`, `contains`, `not-contains`,
+`begins-with`, `ends-with` (with a text as `value`), and the times
+`yesterday`, `today`, `tomorrow`, `last-7-days`, `last-week`, `this-week`,
+`next-week`, `last-month`, `this-month`, `next-month`.
+
+The look is given with `style` and style properties. Excel lets a condition
+change colours, bold, italic, underline, strike, the fill, borders and the
+number format, but not the font, its size or the alignment.
+
+## Sparklines
+
+```json
+"sparklines": [{ "at": "N2:N13", "data": "B2:M13", "type": "line", "high": true }]
+```
+
+`at` is a cell, or a row or column of cells for one sparkline each; `data`
+then has a row or a column for each of them. `type` is `line`, `column` or
+`win-loss`. `color`, `line_width`, `markers`, `high`, `low`, `first`,
+`last`, `negative`, `axis` and `same_scale` set the details.
+
+## Filters
+
+`"filter": "A1:F200"` puts filter buttons on the first row of a range that
+is not a table.
+
+## Printing
+
+```json
+"print": { "orientation": "landscape", "paper": "a4", "fit": { "width": 1, "height": 0 },
+  "repeat_rows": "1:1", "footer": { "center": "Page {page} of {pages}" } }
+```
+
+| Property | Meaning |
+| --- | --- |
+| `orientation`, `paper` | `portrait` or `landscape`; `a3`, `a4`, `a5`, `b4`, `b5`, `letter`, `legal`, `tabloid`, `executive`. |
+| `margins` | `left`, `right`, `top`, `bottom`, `header`, `footer`, in centimetres. |
+| `scale` or `fit` | A size in per cent, or the pages to fit to; 0 means as many as needed. |
+| `area`, `repeat_rows`, `repeat_columns` | What is printed, and what is repeated on every page. |
+| `header`, `footer` | `left`, `center`, `right`. In them `{page}`, `{pages}`, `{date}`, `{time}`, `{file}` and `{sheet}` are filled in. |
+| `gridlines`, `headings`, `center_horizontally`, `center_vertically`, `black_and_white`, `across_first`, `first_page` | Details. |
+| `breaks_after_rows`, `breaks_after_columns` | Where new pages start: row numbers and column letters. |
+
+## Protection
+
+`"protect": true` protects a sheet: locked cells cannot be changed. Cells
+are locked unless their style says `"locked": false`. With an object,
+`allow` lists what stays possible (`select-locked`, `select-unlocked`,
+`format-cells`, `format-columns`, `format-rows`, `insert-columns`,
+`insert-rows`, `insert-links`, `delete-columns`, `delete-rows`, `sort`,
+`filter`, `pivot`, `objects`, `scenarios`) and `password` sets a password
+for removing the protection.
+
+Protection guards against changes by accident. Excel stores the password of
+a sheet in a way that is easy to undo; it keeps nobody out who wants in, and
+the content of the file stays readable.
 
 ## Limits
 

@@ -8,6 +8,9 @@ use std::collections::HashMap;
 
 use rust_xlsxwriter as xl;
 
+use crate::build::{Compare, CondRule, ValidationRule};
+use crate::model::{ErrorStyle, SparkKind, When};
+
 use crate::addr::Range;
 use crate::build::{
     ChartRange, Content, Plan, PlanChart, PlanLink, PlanSeries, PlanSheet, PlanTable, SeriesName,
@@ -975,7 +978,7 @@ impl Writer<'_> {
             let chart = self.chart(c);
             ws.insert_chart(c.at.row, c.at.col as u16, &chart)?;
         }
-        Ok(())
+        self.extras(si, ws)
     }
 }
 
@@ -1057,4 +1060,408 @@ fn write_inner(plan: &Plan) -> R<Vec<u8>> {
         wb.define_name(name, &format!("={}", n.formula))?;
     }
     wb.save_to_buffer()
+}
+
+fn plain_range(r: &Range) -> String {
+    let a = format!("{}{}", crate::addr::col_name(r.c1), r.r1 + 1);
+    if r.area() == 1 {
+        a
+    } else {
+        format!("{a}:{}{}", crate::addr::col_name(r.c2), r.r2 + 1)
+    }
+}
+
+fn multi_range(ranges: &[Range]) -> String {
+    ranges.iter().map(plain_range).collect::<Vec<_>>().join(" ")
+}
+
+fn dv_rule(c: &Compare) -> xl::DataValidationRule<xl::Formula> {
+    use xl::DataValidationRule as D;
+    let f = |s: &String| xl::Formula::new(s);
+    match c {
+        Compare::Equal(a) => D::EqualTo(f(a)),
+        Compare::NotEqual(a) => D::NotEqualTo(f(a)),
+        Compare::Greater(a) => D::GreaterThan(f(a)),
+        Compare::GreaterEqual(a) => D::GreaterThanOrEqualTo(f(a)),
+        Compare::Less(a) => D::LessThan(f(a)),
+        Compare::LessEqual(a) => D::LessThanOrEqualTo(f(a)),
+        Compare::Between(a, b) => D::Between(f(a), f(b)),
+        Compare::NotBetween(a, b) => D::NotBetween(f(a), f(b)),
+    }
+}
+
+fn cf_rule(c: &Compare) -> xl::ConditionalFormatCellRule<xl::Formula> {
+    use xl::ConditionalFormatCellRule as C;
+    let f = |s: &String| xl::Formula::new(s);
+    match c {
+        Compare::Equal(a) => C::EqualTo(f(a)),
+        Compare::NotEqual(a) => C::NotEqualTo(f(a)),
+        Compare::Greater(a) => C::GreaterThan(f(a)),
+        Compare::GreaterEqual(a) => C::GreaterThanOrEqualTo(f(a)),
+        Compare::Less(a) => C::LessThan(f(a)),
+        Compare::LessEqual(a) => C::LessThanOrEqualTo(f(a)),
+        Compare::Between(a, b) => C::Between(f(a), f(b)),
+        Compare::NotBetween(a, b) => C::NotBetween(f(a), f(b)),
+    }
+}
+
+fn icon_type(set: &str) -> xl::ConditionalFormatIconType {
+    use xl::ConditionalFormatIconType as I;
+    match set {
+        "3-arrows-gray" => I::ThreeArrowsGray,
+        "3-flags" => I::ThreeFlags,
+        "3-traffic-lights" => I::ThreeTrafficLights,
+        "3-traffic-lights-rim" => I::ThreeTrafficLightsWithRim,
+        "3-signs" => I::ThreeSigns,
+        "3-symbols-circled" => I::ThreeSymbolsCircled,
+        "3-symbols" => I::ThreeSymbols,
+        "3-stars" => I::ThreeStars,
+        "3-triangles" => I::ThreeTriangles,
+        "4-arrows" => I::FourArrows,
+        "4-arrows-gray" => I::FourArrowsGray,
+        "4-red-to-black" => I::FourRedToBlack,
+        "4-ratings" => I::FourHistograms,
+        "4-traffic-lights" => I::FourTrafficLights,
+        "5-arrows" => I::FiveArrows,
+        "5-arrows-gray" => I::FiveArrowsGray,
+        "5-ratings" => I::FiveHistograms,
+        "5-quarters" => I::FiveQuadrants,
+        "5-boxes" => I::FiveBoxes,
+        _ => I::ThreeArrows,
+    }
+}
+
+/// Adds one conditional format with its ranges and, where it has one, its
+/// look.
+macro_rules! add_cf {
+    ($ws:expr, $c:expr, $fmt:expr, $rule:expr) => {{
+        let mut rule = $rule;
+        if let Some(f) = $fmt {
+            rule = rule.set_format(f);
+        }
+        if $c.ranges.len() > 1 {
+            rule = rule.set_multi_range(multi_range(&$c.ranges));
+        }
+        let r = $c.ranges[0];
+        $ws.add_conditional_format(r.r1, r.c1 as u16, r.r2, r.c2 as u16, &rule)?;
+    }};
+}
+
+macro_rules! add_cf_plain {
+    ($ws:expr, $c:expr, $rule:expr) => {{
+        let mut rule = $rule;
+        if $c.ranges.len() > 1 {
+            rule = rule.set_multi_range(multi_range(&$c.ranges));
+        }
+        let r = $c.ranges[0];
+        $ws.add_conditional_format(r.r1, r.c1 as u16, r.r2, r.c2 as u16, &rule)?;
+    }};
+}
+
+impl Writer<'_> {
+    fn extras(&mut self, si: usize, ws: &mut xl::Worksheet) -> R<()> {
+        let plan = self.plan;
+        let s = &plan.sheets[si];
+        for v in &s.validations {
+            let mut dv = xl::DataValidation::new();
+            dv = match &v.rule {
+                ValidationRule::Any => dv.allow_any_value(),
+                ValidationRule::List(items) => dv.allow_list_strings(items)?,
+                ValidationRule::ListSource(f) => dv.allow_list_formula(xl::Formula::new(f)),
+                ValidationRule::Whole(c) => dv.allow_whole_number_formula(dv_rule(c)),
+                ValidationRule::Decimal(c) => dv.allow_decimal_number_formula(dv_rule(c)),
+                ValidationRule::Date(c) => dv.allow_date_formula(dv_rule(c)),
+                ValidationRule::Time(c) => dv.allow_time_formula(dv_rule(c)),
+                ValidationRule::TextLength(c) => dv.allow_text_length_formula(dv_rule(c)),
+                ValidationRule::Custom(f) => dv.allow_custom(xl::Formula::new(f)),
+            };
+            dv = dv.ignore_blank(v.blank).show_dropdown(v.dropdown);
+            if let Some((title, text)) = &v.prompt {
+                dv = dv.set_input_title(title)?.set_input_message(text)?;
+            }
+            if let Some((title, text)) = &v.error {
+                dv = dv.set_error_title(title)?.set_error_message(text)?;
+            }
+            dv = dv.set_error_style(match v.error_style {
+                ErrorStyle::Stop => xl::DataValidationErrorStyle::Stop,
+                ErrorStyle::Warning => xl::DataValidationErrorStyle::Warning,
+                ErrorStyle::Information => xl::DataValidationErrorStyle::Information,
+            });
+            if v.ranges.len() > 1 {
+                dv = dv.set_multi_range(multi_range(&v.ranges));
+            }
+            let r = v.ranges[0];
+            ws.add_data_validation(r.r1, r.c1 as u16, r.r2, r.c2 as u16, &dv)?;
+        }
+        for c in &s.conditional {
+            let fmt = (c.style != 0).then(|| self.formats.get(c.style).clone());
+            match &c.rule {
+                CondRule::Cell(cmp) => add_cf!(
+                    ws,
+                    c,
+                    fmt,
+                    xl::ConditionalFormatCell::new().set_rule(cf_rule(cmp))
+                ),
+                CondRule::Formula(f) => add_cf!(
+                    ws,
+                    c,
+                    fmt,
+                    xl::ConditionalFormatFormula::new().set_rule(xl::Formula::new(f))
+                ),
+                CondRule::Blank { not } => {
+                    let rule = xl::ConditionalFormatBlank::new();
+                    add_cf!(ws, c, fmt, if *not { rule.invert() } else { rule });
+                }
+                CondRule::Error { not } => {
+                    let rule = xl::ConditionalFormatError::new();
+                    add_cf!(ws, c, fmt, if *not { rule.invert() } else { rule });
+                }
+                CondRule::Duplicate { unique } => {
+                    let rule = xl::ConditionalFormatDuplicate::new();
+                    add_cf!(ws, c, fmt, if *unique { rule.invert() } else { rule });
+                }
+                CondRule::Top {
+                    count,
+                    percent,
+                    bottom,
+                } => {
+                    use xl::ConditionalFormatTopRule as T;
+                    let rule = match (bottom, percent) {
+                        (false, false) => T::Top(*count),
+                        (false, true) => T::TopPercent(*count),
+                        (true, false) => T::Bottom(*count),
+                        (true, true) => T::BottomPercent(*count),
+                    };
+                    add_cf!(ws, c, fmt, xl::ConditionalFormatTop::new().set_rule(rule));
+                }
+                CondRule::Average { above } => {
+                    let rule = if *above {
+                        xl::ConditionalFormatAverageRule::AboveAverage
+                    } else {
+                        xl::ConditionalFormatAverageRule::BelowAverage
+                    };
+                    add_cf!(
+                        ws,
+                        c,
+                        fmt,
+                        xl::ConditionalFormatAverage::new().set_rule(rule)
+                    );
+                }
+                CondRule::Text(when, text) => {
+                    use xl::ConditionalFormatTextRule as T;
+                    let rule = match when {
+                        When::NotContains => T::DoesNotContain(text.clone()),
+                        When::BeginsWith => T::BeginsWith(text.clone()),
+                        When::EndsWith => T::EndsWith(text.clone()),
+                        _ => T::Contains(text.clone()),
+                    };
+                    add_cf!(ws, c, fmt, xl::ConditionalFormatText::new().set_rule(rule));
+                }
+                CondRule::Date(when) => {
+                    use xl::ConditionalFormatDateRule as D;
+                    let rule = match when {
+                        When::Yesterday => D::Yesterday,
+                        When::Tomorrow => D::Tomorrow,
+                        When::Last7Days => D::Last7Days,
+                        When::LastWeek => D::LastWeek,
+                        When::ThisWeek => D::ThisWeek,
+                        When::NextWeek => D::NextWeek,
+                        When::LastMonth => D::LastMonth,
+                        When::ThisMonth => D::ThisMonth,
+                        When::NextMonth => D::NextMonth,
+                        _ => D::Today,
+                    };
+                    add_cf!(ws, c, fmt, xl::ConditionalFormatDate::new().set_rule(rule));
+                }
+                CondRule::Scale(colors) => {
+                    if colors.len() == 2 {
+                        add_cf_plain!(
+                            ws,
+                            c,
+                            xl::ConditionalFormat2ColorScale::new()
+                                .set_minimum_color(color(colors[0]))
+                                .set_maximum_color(color(colors[1]))
+                        );
+                    } else {
+                        add_cf_plain!(
+                            ws,
+                            c,
+                            xl::ConditionalFormat3ColorScale::new()
+                                .set_minimum_color(color(colors[0]))
+                                .set_midpoint_color(color(colors[1]))
+                                .set_maximum_color(color(colors[2]))
+                        );
+                    }
+                }
+                CondRule::Bar {
+                    color: col,
+                    negative,
+                    solid,
+                    only,
+                } => {
+                    let mut bar = xl::ConditionalFormatDataBar::new()
+                        .set_solid_fill(*solid)
+                        .set_bar_only(*only);
+                    if let Some(col) = col {
+                        bar = bar
+                            .set_fill_color(color(*col))
+                            .set_border_color(color(*col));
+                    }
+                    if let Some(n) = negative {
+                        bar = bar
+                            .set_negative_fill_color(color(*n))
+                            .set_negative_border_color(color(*n));
+                    }
+                    add_cf_plain!(ws, c, bar);
+                }
+                CondRule::Icons { set, reverse, only } => {
+                    add_cf_plain!(
+                        ws,
+                        c,
+                        xl::ConditionalFormatIconSet::new()
+                            .set_icon_type(icon_type(set))
+                            .reverse_icons(*reverse)
+                            .show_icons_only(*only)
+                    );
+                }
+            }
+        }
+        for sp in &s.sparklines {
+            let d = sp.data;
+            let mut line = xl::Sparkline::new()
+                .set_range((
+                    plan.sheets[d.sheet].name.as_str(),
+                    d.range.r1,
+                    d.range.c1 as u16,
+                    d.range.r2,
+                    d.range.c2 as u16,
+                ))
+                .set_type(match sp.kind {
+                    SparkKind::Line => xl::SparklineType::Line,
+                    SparkKind::Column => xl::SparklineType::Column,
+                    SparkKind::WinLoss => xl::SparklineType::WinLose,
+                })
+                .show_markers(sp.marks[0])
+                .show_high_point(sp.marks[1])
+                .show_low_point(sp.marks[2])
+                .show_first_point(sp.marks[3])
+                .show_last_point(sp.marks[4])
+                .show_negative_points(sp.marks[5])
+                .show_axis(sp.axis);
+            if let Some(col) = sp.color {
+                line = line.set_sparkline_color(color(col));
+            }
+            if let Some(w) = sp.line_width {
+                line = line.set_line_weight(w);
+            }
+            if sp.same_scale {
+                line = line.set_group_max(true).set_group_min(true);
+            }
+            if sp.at.area() == 1 {
+                ws.add_sparkline(sp.at.r1, sp.at.c1 as u16, &line)?;
+            } else {
+                line = line.set_column_order(sp.by_column);
+                ws.add_sparkline_group(
+                    sp.at.r1,
+                    sp.at.c1 as u16,
+                    sp.at.r2,
+                    sp.at.c2 as u16,
+                    &line,
+                )?;
+            }
+        }
+        if let Some(f) = s.filter {
+            ws.autofilter(f.r1, f.c1 as u16, f.r2, f.c2 as u16)?;
+        }
+        let p = &s.print;
+        match p.landscape {
+            Some(true) => {
+                ws.set_landscape();
+            }
+            Some(false) => {
+                ws.set_portrait();
+            }
+            None => {}
+        }
+        if let Some(code) = p.paper {
+            ws.set_paper_size(code);
+        }
+        if let Some(m) = p.margins {
+            ws.set_margins(m[0], m[1], m[2], m[3], m[4], m[5]);
+        }
+        if let Some(sc) = p.scale {
+            ws.set_print_scale(sc);
+        }
+        if let Some((w, h)) = p.fit {
+            ws.set_print_fit_to_pages(w, h);
+        }
+        if let Some(a) = p.area {
+            ws.set_print_area(a.r1, a.c1 as u16, a.r2, a.c2 as u16)?;
+        }
+        if let Some((a, b)) = p.repeat_rows {
+            ws.set_repeat_rows(a, b)?;
+        }
+        if let Some((a, b)) = p.repeat_columns {
+            ws.set_repeat_columns(a as u16, b as u16)?;
+        }
+        if let Some(h) = &p.header {
+            ws.set_header(h);
+        }
+        if let Some(f) = &p.footer {
+            ws.set_footer(f);
+        }
+        if p.gridlines {
+            ws.set_print_gridlines(true);
+        }
+        if p.headings {
+            ws.set_print_headings(true);
+        }
+        if p.center.0 {
+            ws.set_print_center_horizontally(true);
+        }
+        if p.center.1 {
+            ws.set_print_center_vertically(true);
+        }
+        if !p.row_breaks.is_empty() {
+            ws.set_page_breaks(&p.row_breaks)?;
+        }
+        if !p.column_breaks.is_empty() {
+            ws.set_vertical_page_breaks(&p.column_breaks)?;
+        }
+        if let Some(n) = p.first_page {
+            ws.set_print_first_page_number(n);
+        }
+        if p.across_first {
+            ws.set_page_order(false);
+        }
+        if p.black_and_white {
+            ws.set_print_black_and_white(true);
+        }
+        if let Some(pr) = &s.protect {
+            let on = |w: &str| pr.allow.iter().any(|a| a == w);
+            let options = xl::ProtectionOptions {
+                select_locked_cells: on("select-locked"),
+                select_unlocked_cells: on("select-unlocked"),
+                format_cells: on("format-cells"),
+                format_columns: on("format-columns"),
+                format_rows: on("format-rows"),
+                insert_columns: on("insert-columns"),
+                insert_rows: on("insert-rows"),
+                insert_links: on("insert-links"),
+                delete_columns: on("delete-columns"),
+                delete_rows: on("delete-rows"),
+                sort: on("sort"),
+                use_autofilter: on("filter"),
+                use_pivot_tables: on("pivot"),
+                edit_scenarios: on("scenarios"),
+                edit_objects: on("objects"),
+                contents: true,
+            };
+            if let Some(pw) = &pr.password {
+                ws.protect_with_password(pw);
+            }
+            ws.protect_with_options(&options);
+        }
+        Ok(())
+    }
 }

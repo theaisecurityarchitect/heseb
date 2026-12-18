@@ -217,3 +217,198 @@ fn the_same_input_gives_the_same_bytes() {
     let core = &parts(&a)["docProps/core.xml"];
     assert!(core.contains("2000-01-01T00:00:00Z"), "{core}");
 }
+
+#[test]
+fn rules_for_input() {
+    let p = render(
+        r#"{ "heseb": 1, "sheets": [{ "name": "Form", "rows": [["Status", "Qty", "Day", "Code"]],
+            "validations": [
+                { "range": "A2:A50", "allow": "list", "values": ["open", "done", 3],
+                  "prompt": { "title": "Status", "text": "Pick one" }, "error": "Not a status", "error_style": "warning" },
+                { "range": ["B2:B50", "F2:F9"], "allow": "whole", "min": 1, "max": 100 },
+                { "range": "C2:C50", "allow": "date", "min": "2026-01-01" },
+                { "range": "D2:D50", "allow": "custom", "formula": "=LEN(D2)=4", "blank": false },
+                { "range": "E2:E50", "allow": "list", "source": "Lists!A1:A3" },
+                { "range": "G2", "allow": "text-length", "less": 10 },
+                { "range": "H2", "allow": "decimal", "outside": [0, "=B2"] }
+            ] }, { "name": "Lists", "rows": [["a"], ["b"], ["c"]] }] }"#,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(s.contains("<dataValidations count=\"7\">"), "{s}");
+    assert!(s.contains("type=\"list\"") && s.contains("<formula1>\"open,done,3\"</formula1>"));
+    assert!(
+        s.contains("errorStyle=\"warning\"")
+            && s.contains("promptTitle=\"Status\"")
+            && s.contains("error=\"Not a status\"")
+    );
+    assert!(
+        s.contains("sqref=\"B2:B50 F2:F9\"")
+            && s.contains("<formula1>1</formula1><formula2>100</formula2>")
+    );
+    assert!(
+        s.contains("type=\"date\" operator=\"greaterThanOrEqual\"")
+            && s.contains("<formula1>46023</formula1>")
+    );
+    assert!(s.contains("type=\"custom\"") && s.contains("<formula1>LEN(D2)=4</formula1>"));
+    assert!(s.contains("<formula1>Lists!A1:A3</formula1>"));
+    assert!(s.contains("type=\"textLength\" operator=\"lessThan\""));
+    assert!(s.contains("operator=\"notBetween\"") && s.contains("<formula2>B2</formula2>"));
+}
+
+#[test]
+fn looks_that_depend_on_values() {
+    let p = render(
+        r##"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [[1, 2, 3], [4, 5, 6]],
+            "conditional": [
+                { "range": "A1:C2", "when": ">", "value": 4, "fill": "#FFC7CE", "color": "#9C0006" },
+                { "range": "A1:C2", "when": "between", "min": 2, "max": "=$C$1", "bold": true },
+                { "range": "A1:C2", "formula": "=MOD(ROW(),2)=0", "fill": "#EEEEEE" },
+                { "range": "A1:C2", "when": "top", "count": 2, "italic": true },
+                { "range": "A1:C2", "when": "contains", "value": "x<y", "strike": true },
+                { "range": "A1:C2", "when": "=", "value": "done", "color": "green" },
+                { "range": "A1:C2", "when": "duplicate", "underline": true },
+                { "range": "A1:C2", "when": "this-month", "format": "0.00" },
+                { "range": ["A1:A2", "C1:C2"], "scale": ["#F8696B", "#FFEB84", "#63BE7B"] },
+                { "range": "B1:B2", "bar": "#638EC6" },
+                { "range": "A1:C2", "icons": "3-traffic-lights", "reverse": true }
+            ] }] }"##,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(
+        s.contains("type=\"cellIs\"")
+            && s.contains("operator=\"greaterThan\"")
+            && s.contains("<formula>4</formula>")
+    );
+    assert!(s.contains("operator=\"between\"") && s.contains("<formula>$C$1</formula>"));
+    assert!(s.contains("type=\"expression\"") && s.contains("<formula>MOD(ROW(),2)=0</formula>"));
+    assert!(s.contains("type=\"top10\"") && s.contains("rank=\"2\""));
+    assert!(s.contains("type=\"containsText\"") && s.contains("x&lt;y"));
+    assert!(s.contains("<formula>\"done\"</formula>"));
+    assert!(s.contains("type=\"duplicateValues\"") && s.contains("timePeriod=\"thisMonth\""));
+    assert!(
+        s.contains("<conditionalFormatting sqref=\"A1:A2 C1:C2\">") && s.contains("<colorScale>")
+    );
+    assert!(s.contains("<dataBar>") && s.contains("<iconSet reverse=\"1\">"));
+    let styles = &p["xl/styles.xml"];
+    assert!(
+        styles.contains("<dxfs count=\"8\">") && styles.contains("FFFFC7CE"),
+        "{styles}"
+    );
+    // What does not fit is refused.
+    for bad in [
+        r#"{ "range": "A1", "when": ">", "value": 1 }"#,
+        r#"{ "range": "A1", "when": ">", "fill": "red" }"#,
+        r#"{ "range": "A1", "scale": ["red"] }"#,
+        r#"{ "range": "A1", "icons": "9-things" }"#,
+        r#"{ "range": "A1", "when": ">", "value": 1, "size": 20 }"#,
+        r#"{ "range": "A1", "formula": "=NOPE(1)", "bold": true }"#,
+        r#"{ "range": "nowhere", "bar": true }"#,
+    ] {
+        let json =
+            format!(r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "conditional": [{bad}] }}] }}"#);
+        assert!(heseb::render(&json, &Limits::default()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn sparklines_printing_and_protection() {
+    let p = render(
+        r#"{ "heseb": 1, "sheets": [{ "name": "Report", "rows": [["a", 1, 2, 3], ["b", 3, 2, 1], ["c", 2, 2, 5]],
+            "cells": { "F1": { "value": "open", "locked": false } },
+            "sparklines": [{ "at": "E1:E3", "data": "B1:D3", "type": "column", "high": true, "color": "navy" },
+                           { "at": "G1", "data": "B1:D1" }],
+            "filter": "A1:D3",
+            "print": { "orientation": "landscape", "paper": "a4", "fit": { "width": 1, "height": 0 },
+                "margins": { "left": 1.5, "right": 1.5 }, "area": "A1:G3", "repeat_rows": "1:1", "repeat_columns": "A:A",
+                "header": { "left": "Report & more", "right": "{date}" }, "footer": { "center": "Page {page} of {pages}" },
+                "gridlines": true, "center_horizontally": true, "breaks_after_rows": [2], "breaks_after_columns": ["C"] },
+            "protect": { "password": "secret", "allow": ["select-unlocked", "sort"] } }] }"#,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(
+        s.contains("<x14:sparklineGroup")
+            && s.contains("type=\"column\"")
+            && s.contains("high=\"1\"")
+    );
+    assert!(
+        s.contains("<xm:f>Report!B1:D1</xm:f><xm:sqref>E1</xm:sqref>")
+            && s.contains("<xm:f>Report!B3:D3</xm:f><xm:sqref>E3</xm:sqref>"),
+        "{s}"
+    );
+    assert!(s.contains("<autoFilter ref=\"A1:D3\"/>"));
+    assert!(
+        s.contains("orientation=\"landscape\"")
+            && s.contains("paperSize=\"9\"")
+            && s.contains("fitToHeight=\"0\"")
+    );
+    assert!(
+        s.contains("<pageMargins left=\"0.5906\" right=\"0.5906\""),
+        "{s}"
+    );
+    assert!(
+        s.contains("&amp;LReport &amp;&amp; more&amp;R&amp;D")
+            && s.contains("&amp;CPage &amp;P of &amp;N"),
+        "{s}"
+    );
+    assert!(s.contains("<printOptions horizontalCentered=\"1\" gridLines=\"1\"/>"));
+    assert!(
+        s.contains("<rowBreaks count=\"1\"")
+            && s.contains("<brk id=\"2\"")
+            && s.contains("<colBreaks count=\"1\"")
+            && s.contains("<brk id=\"3\"")
+    );
+    assert!(
+        s.contains("<sheetProtection password=")
+            && s.contains("sort=\"0\"")
+            && s.contains("selectLockedCells=\"1\""),
+        "{s}"
+    );
+    let wb = &p["xl/workbook.xml"];
+    assert!(wb.contains("_xlnm.Print_Area") && wb.contains("Report!$A$1:$G$3"));
+    assert!(wb.contains("_xlnm.Print_Titles") && wb.contains("Report!$A:$A,Report!$1:$1"));
+    assert!(wb.contains("_xlnm._FilterDatabase"));
+    assert!(p["xl/styles.xml"].contains("<protection locked=\"0\"/>"));
+}
+
+#[test]
+fn outlines_and_properties() {
+    let p = render(
+        r#"{ "heseb": 1, "info": { "title": "T", "author": ["A", "B"], "subject": "S", "keywords": ["k1", "k2"],
+              "company": "C", "date": "2026-03-04T05:06:07Z", "custom": { "Project": "X", "Budget": 12.5, "Final": true, "Round": 3 } },
+            "active": "Two",
+            "sheets": [{ "name": "One", "hidden": true }, { "name": "Two", "right_to_left": true, "show_zeros": false,
+              "columns": { "B:C": { "level": 1 }, "E": { "level": 1, "collapsed": true, "hidden": true } },
+              "rows": [{ "cells": [1], "level": 1 }, { "cells": [2], "level": 2 }, { "cells": [3], "level": 1, "hidden": true }, [4]] }] }"#,
+    );
+    let core = &p["docProps/core.xml"];
+    assert!(
+        core.contains("<dc:title>T</dc:title>")
+            && core.contains("<dc:creator>A; B</dc:creator>")
+            && core.contains("2026-03-04T05:06:07Z"),
+        "{core}"
+    );
+    assert!(core.contains("<cp:keywords>k1, k2</cp:keywords>"));
+    assert!(p["docProps/app.xml"].contains("<Company>C</Company>"));
+    let custom = &p["docProps/custom.xml"];
+    assert!(
+        custom.contains("name=\"Project\"")
+            && custom.contains("<vt:r8>12.5</vt:r8>")
+            && custom.contains("<vt:bool>true</vt:bool>")
+            && custom.contains("<vt:i4>3</vt:i4>"),
+        "{custom}"
+    );
+    let wb = &p["xl/workbook.xml"];
+    assert!(
+        wb.contains("<sheet name=\"One\" sheetId=\"1\" state=\"hidden\"")
+            && wb.contains("activeTab=\"1\""),
+        "{wb}"
+    );
+    let s = &p["xl/worksheets/sheet2.xml"];
+    assert!(s.contains("rightToLeft=\"1\"") && s.contains("showZeros=\"0\""));
+    assert!(
+        s.contains("<row r=\"1\" spans=\"1:1\" outlineLevel=\"1\">")
+            && s.contains("outlineLevel=\"2\""),
+        "{s}"
+    );
+    assert!(s.contains("<col min=\"2\" max=\"3\"") && s.contains("outlineLevel=\"1\""));
+}

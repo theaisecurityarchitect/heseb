@@ -32,6 +32,12 @@ use crate::model::{
 use crate::numfmt;
 use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpec};
 
+mod extras;
+pub use extras::{
+    Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
+    PlanSparkline, PlanValidation, ValidationRule,
+};
+
 /// The bounds a workbook has to stay within.
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -355,6 +361,18 @@ pub struct PlanSheet {
     pub hidden: Hidden,
     /// Whether it runs from right to left.
     pub right_to_left: bool,
+    /// Rules for what may be typed.
+    pub validations: Vec<PlanValidation>,
+    /// Looks that depend on values.
+    pub conditional: Vec<PlanConditional>,
+    /// Small charts in cells.
+    pub sparklines: Vec<PlanSparkline>,
+    /// A range with filter buttons.
+    pub filter: Option<Range>,
+    /// How the sheet is printed.
+    pub print: PlanPrint,
+    /// The protection of the sheet.
+    pub protect: Option<PlanProtect>,
     /// The number of rows in use.
     pub used_rows: u32,
     /// The number of columns in use.
@@ -1376,6 +1394,9 @@ impl Builder<'_> {
         self.formulas();
         for si in 0..wb.sheets.len() {
             self.sheet_charts(si);
+        }
+        for si in 0..wb.sheets.len() {
+            self.sheet_extras(si);
         }
         for si in 0..wb.sheets.len() {
             self.widths(si);
