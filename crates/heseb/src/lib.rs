@@ -1,6 +1,7 @@
 //! Write Excel workbooks from JSON. See `docs/ROADMAP.md` for what works.
 
 pub mod addr;
+pub mod book;
 pub mod build;
 pub mod color;
 pub mod date;
@@ -10,8 +11,10 @@ pub mod files;
 pub mod formula;
 pub mod model;
 pub mod numfmt;
+pub mod package;
 pub mod style;
 pub mod write;
+pub mod xml;
 
 pub use build::{Limits, Plan};
 pub use decode::Problem;
