@@ -76,6 +76,8 @@ struct Spot {
     free: bool,
     /// Whether one that does not follow for that reason is worth a word.
     say: bool,
+    /// Whether one from a row down to the last, which is fixed, follows.
+    tail: bool,
     one: One,
 }
 
@@ -83,11 +85,13 @@ impl Spot {
     const FREE: Self = Self {
         free: true,
         say: false,
+        tail: false,
         one: One::Other,
     };
     const FIXED: Self = Self {
         free: false,
         say: true,
+        tail: false,
         one: One::Other,
     };
 }
@@ -178,11 +182,26 @@ impl Growth {
         }
     }
 
+    /// Whether a reference goes from some row, which is not fixed, down to
+    /// the last, which is, such as `B3:B$9`: what is left from there on.
+    fn tail(&self, a: &Area) -> bool {
+        let r = &a.range;
+        self.by > 0
+            && a.kind == AreaKind::Range
+            && r.r1 > self.first
+            && r.r2 == self.last
+            && a.abs[3]
+            && !a.abs[1]
+    }
+
     /// The rows a reference names after the table has grown. `None` if they
     /// stay the same. `sums` says that a function adds it up.
     fn rows(&self, a: &Area, spot: &Spot, sums: bool) -> Option<(u32, u32)> {
         let r = &a.range;
         let free = |fixed: bool| spot.free || fixed;
+        if self.tail(a) {
+            return spot.tail.then_some((r.r1, r.r2 + self.by));
+        }
         if !self.touches(a) {
             return None;
         }
@@ -432,25 +451,27 @@ impl Follow<'_> {
             if !self.spend(1 + here.len() as u64) {
                 return;
             }
+            let (c1, c2) = (a.range.c1, a.range.c2);
+            if print {
+                // What is printed takes in all of every table in it.
+                let end = here
+                    .iter()
+                    .map(|g| &self.growths[*g])
+                    .filter(|g| {
+                        let o = &g.old;
+                        c1 <= o.c1 && c2 >= o.c2 && a.range.r1 <= o.r1 && a.range.r2 >= o.r2
+                    })
+                    .map(Growth::bottom)
+                    .max();
+                if let Some(end) = end.filter(|end| *end > a.range.r2) {
+                    let mut a = a;
+                    a.range.r2 = end;
+                    new.push((i, a));
+                }
+                return;
+            }
             for g in here.iter().map(|g| &self.growths[*g]) {
-                let (c1, c2) = (a.range.c1, a.range.c2);
-                if c2 < g.old.c1 || c1 > g.old.c2 {
-                    continue;
-                }
-                if print {
-                    // What is printed takes in all of the table.
-                    let o = &g.old;
-                    let whole =
-                        c1 <= o.c1 && c2 >= o.c2 && a.range.r1 <= o.r1 && a.range.r2 >= o.r2;
-                    if whole && a.range.r2 < g.bottom() {
-                        let mut a = a;
-                        a.range.r2 = g.bottom();
-                        new.push((i, a));
-                        return;
-                    }
-                    continue;
-                }
-                if !g.touches(&a) {
+                if c2 < g.old.c1 || c1 > g.old.c2 || !(g.touches(&a) || g.tail(&a)) {
                     continue;
                 }
                 let spot = spot(g, i, &a);
@@ -937,13 +958,19 @@ impl Work<'_, '_> {
     fn above(&mut self, si: usize) -> Result<Above, String> {
         let part = self.book.sheets[si].part.clone();
         let mut out = Above::default();
+        // A part may be named again and again.
+        let mut seen: HashSet<String> = HashSet::new();
         for (_, kind, target) in relationships(&mut self.book.pkg, &part)? {
-            if !self.book.pkg.has(&target) {
+            if !self.book.pkg.has(&target) || !seen.insert(target.clone()) {
                 continue;
+            }
+            if self.work > MAX_WORK {
+                return Err("the workbook is too large to add rows to its tables".into());
             }
             let bad = |e: crate::xml::XmlError| format!("the part {target} cannot be read: {e}");
             if kind.ends_with("/comments") || kind.ends_with("/threadedComment") {
                 let text = self.book.pkg.read_text(&target)?;
+                self.work = self.work.saturating_add(text.len() as u64 / 8);
                 let mut r = Reader::new(&text);
                 while let Some((t, _)) = r.next_token().map_err(bad)? {
                     if let Token::Start { name, attrs, .. } = t {
@@ -955,6 +982,7 @@ impl Work<'_, '_> {
                 }
             } else if kind.ends_with("/drawing") {
                 let text = self.book.pkg.read_text(&target)?;
+                self.work = self.work.saturating_add(text.len() as u64 / 8);
                 if let Some(sheet) = self.sheets[si].as_ref() {
                     out.things.extend(anchors(&text, sheet).map_err(bad)?);
                 }
@@ -1620,12 +1648,20 @@ impl Work<'_, '_> {
     fn grow_controls(&mut self, follow: &Follow<'_>) -> Result<(), String> {
         for si in 0..self.book.sheets.len() {
             let home = self.book.sheets[si].part.clone();
+            let mut seen: HashSet<String> = HashSet::new();
             for (_, kind, part) in relationships(&mut self.book.pkg, &home)? {
                 let old = kind.ends_with("/vmlDrawing");
-                if !(old || kind.ends_with("/ctrlProp")) || !self.book.pkg.has(&part) {
+                if !(old || kind.ends_with("/ctrlProp"))
+                    || !self.book.pkg.has(&part)
+                    || !seen.insert(part.clone())
+                {
                     continue;
                 }
                 let text = self.book.pkg.read_text(&part)?;
+                // Several sheets may name the same part.
+                if !follow.spend(text.len() as u64 / 8) {
+                    return Err("the workbook is too large to add rows to its tables".into());
+                }
                 if !text.contains("Fmla") && !text.contains("fmla") {
                     continue;
                 }
@@ -2003,10 +2039,7 @@ fn sheet_writes(
         let failed: RefCell<Option<String>> = RefCell::new(None);
         let spot = |g: &Growth, i: usize, a: &Area| {
             let mut spot = Spot::FREE;
-            if g.sheet != si {
-                return spot;
-            }
-            if g.moves(c.row, c.col) {
+            if g.sheet == si && g.moves(c.row, c.col) {
                 spot.one = One::Totals;
             }
             let fixed = if a.kind == AreaKind::Cell {
@@ -2014,10 +2047,18 @@ fn sheet_writes(
             } else {
                 a.abs[1] && a.abs[3]
             };
-            if fixed || c.row < g.first || c.row > g.last {
+            let within = g.sheet == si && c.row >= g.first && c.row <= g.last;
+            // Elsewhere a list may go along with the table as well, such as
+            // one of running totals. A copy of its totals follows them.
+            let list = a.kind == AreaKind::Range && !a.abs[3] && a.range.r1 <= g.last;
+            if fixed || !(within || list && c.row > 0) {
                 return spot;
             }
-            let Some(by) = neighbour(g, c.row) else {
+            let Some(by) = (if within {
+                neighbour(g, c.row)
+            } else {
+                Some(-1)
+            }) else {
                 spot.free = !up_to(a, c.row);
                 return spot;
             };
@@ -2033,11 +2074,20 @@ fn sheet_writes(
                 next.push((by, other.and_then(|o| alike(&e, &o))));
             }
             let other = next.iter().find(|n| n.0 == by).and_then(|n| n.1.as_ref());
-            spot.free = match next_to(a, other.and_then(|o| o.get(i)), by) {
+            let other = other.and_then(|o| o.get(i));
+            spot.free = match next_to(a, other, by) {
                 NextTo::Same => true,
                 NextTo::Along => false,
-                NextTo::Unknown => !up_to(a, c.row),
+                NextTo::Unknown => !(within && up_to(a, c.row)),
             };
+            if !within {
+                spot.say = !spot.free;
+            } else if g.tail(a) {
+                spot.tail = other.is_some_and(|o| o.abs[3] && o.range.r2 == a.range.r2);
+                if !spot.tail {
+                    follow.count(|c| c.loose += 1);
+                }
+            }
             spot
         };
         let new = follow.expr(&e, Some(si), false, &spot);

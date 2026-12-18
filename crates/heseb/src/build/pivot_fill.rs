@@ -82,6 +82,21 @@ pub(super) fn caption(lang: &str, f: PivotFunction, field: &str) -> String {
     format!("{word} {of} {field}")
 }
 
+/// A label with what stands before and after it. A cell holds 32,767
+/// characters, so a very long label is cut short.
+fn around(before: &str, label: &str, after: &str) -> String {
+    let mut room = 32_767 - utf16_len(before) - utf16_len(after);
+    let label: String = label
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= room;
+            room = room.saturating_sub(c.len_utf16());
+            fits
+        })
+        .collect();
+    format!("{before}{label}{after}")
+}
+
 /// A label, such that two cells with the same label have the same.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Label {
@@ -203,12 +218,11 @@ struct Axis {
     /// For each field its labels in order, each with the cell of the source
     /// that has it first.
     labels: Vec<Vec<(Label, Option<CellRef>)>>,
-    /// The different rows of labels, in order, as indexes into `labels`.
-    leaves: Vec<Vec<u32>>,
-    /// Each beginning of such a row, with a number of its own. 0 is the
-    /// empty one, which stands for everything.
-    groups: HashMap<Vec<u32>, u32>,
-    /// For each record of the source its groups, from all to the closest.
+    /// The different rows of labels, in order, as indexes into `labels`,
+    /// each with a record of the source that has it.
+    leaves: Vec<(Vec<u32>, usize)>,
+    /// For each record of the source its groups by number, from 0, which
+    /// is everything, to the closest.
     paths: Vec<Vec<u32>>,
 }
 
@@ -229,10 +243,8 @@ struct Line {
 
 impl Axis {
     fn group(&self, l: &Line) -> u32 {
-        if l.depth == 0 {
-            return 0;
-        }
-        self.groups[&self.leaves[l.leaf][..l.depth]]
+        let of = self.leaves.get(l.leaf).and_then(|l| self.paths.get(l.1));
+        of.map_or(0, |groups| groups[l.depth])
     }
 
     /// The lines: each leaf, and the totals of the groups before them
@@ -250,9 +262,9 @@ impl Axis {
         if n == 0 {
             return vec![line((0, 0), 0, 0)];
         }
-        for (i, leaf) in self.leaves.iter().enumerate() {
+        for (i, (leaf, _)) in self.leaves.iter().enumerate() {
             let same = |j: usize| {
-                let other = self.leaves.get(j)?;
+                let (other, _) = self.leaves.get(j)?;
                 Some(leaf.iter().zip(other).take_while(|(a, b)| a == b).count())
             };
             let new = i.checked_sub(1).and_then(same).unwrap_or(0);
@@ -283,12 +295,14 @@ impl Axis {
 
 impl Builder<'_> {
     /// The value of a cell of the plan. `None` if it is not known.
-    fn plan_value(&self, sheet: usize, row: u32, col: u32) -> Option<Value> {
+    pub(super) fn plan_value(&self, sheet: usize, row: u32, col: u32) -> Option<Value> {
+        // The results are put into the plan after the first look at it.
+        let calculated = || self.eng.result(sheet as u32, row, col);
         let Some(cell) = self.sheets[sheet].cells.get(&(row, col)) else {
-            return Some(Value::Empty);
+            return calculated();
         };
         Some(match &cell.content {
-            Content::Blank => Value::Empty,
+            Content::Blank => calculated()?,
             Content::Number(n) => Value::Num(*n),
             Content::Text(t) => Value::text(t),
             Content::Bool(b) => Value::Bool(*b),
@@ -296,7 +310,10 @@ impl Builder<'_> {
             Content::Rich(runs) => {
                 Value::text(runs.iter().map(|r| r.text.as_str()).collect::<String>())
             }
-            Content::Formula(f) => f.result.clone()?,
+            Content::Formula(f) => match &f.result {
+                Some(v) => v.clone(),
+                None => calculated()?,
+            },
             Content::Spilled(v) => v.clone(),
         })
     }
@@ -353,25 +370,30 @@ impl Builder<'_> {
             of.push(mine.into_iter().map(|i| place[i as usize]).collect());
         }
         let records = (last - r.r1) as usize + usize::from(r.r2 > last);
-        let mut groups: HashMap<Vec<u32>, u32> = HashMap::from([(Vec::new(), 0)]);
+        // A group is known by the one around it and its own label.
+        let mut groups: HashMap<(u32, u32), u32> = HashMap::new();
         let mut paths: Vec<Vec<u32>> = Vec::with_capacity(records);
-        let mut leaves: HashSet<Vec<u32>> = HashSet::new();
+        let mut leaves: Vec<(Vec<u32>, usize)> = Vec::new();
         for i in 0..records {
-            let key: Vec<u32> = of.iter().map(|o| o[i]).collect();
-            let mut path = Vec::with_capacity(key.len() + 1);
-            for k in 0..=key.len() {
-                let next = groups.len() as u32;
-                path.push(*groups.entry(key[..k].to_vec()).or_insert(next));
+            let mut path = Vec::with_capacity(of.len() + 1);
+            let mut group = 0;
+            path.push(group);
+            let mut new = leaves.is_empty();
+            for o in &of {
+                let next = groups.len() as u32 + 1;
+                group = *groups.entry((group, o[i])).or_insert(next);
+                new |= group == next;
+                path.push(group);
             }
             paths.push(path);
-            leaves.insert(key);
+            if new {
+                leaves.push((of.iter().map(|o| o[i]).collect(), i));
+            }
         }
-        let mut leaves: Vec<Vec<u32>> = leaves.into_iter().collect();
         leaves.sort_unstable();
         Some(Axis {
             labels,
             leaves,
-            groups,
             paths,
         })
     }
@@ -400,9 +422,7 @@ impl Builder<'_> {
     pub(super) fn fill_pivot(&mut self, si: usize, p: &mut PlanPivot) -> Result<(), String> {
         let words = words(self.fmt.locale.lang);
         let r = p.source.range;
-        let last =
-            r.r2.min(self.sheets[p.source.sheet].used_rows.max(1) - 1)
-                .max(r.r1);
+        let last = r.r2.min(self.filled_rows(p.source.sheet) - 1).max(r.r1);
         let unknown = || "its source holds formulas that are not calculated here".to_owned();
         let places = (p.rows.len() as u64 + 1) * (p.columns.len() as u64 + 1);
         let work = u64::from(last - r.r1 + 1) * places * p.values.len() as u64;
@@ -412,8 +432,46 @@ impl Builder<'_> {
         }
         let rows = self.axis(p, &p.rows, last).ok_or_else(unknown)?;
         let cols = self.axis(p, &p.columns, last).ok_or_else(unknown)?;
-        // The numbers of every group of rows in every group of columns.
         let n = p.values.len();
+
+        // ----- the shape of the table -----
+        let compact = p.layout == PivotLayout::Compact;
+        let (nr, nc) = (p.rows.len(), p.columns.len());
+        let label_cols = match (nr, nc) {
+            (0, 0) => 0,
+            _ if compact => 1,
+            _ => nr.max(1),
+        } as u32;
+        let heads = if nc == 0 {
+            1
+        } else {
+            1 + nc as u32 + u32::from(n > 1)
+        };
+        let lines = rows.lines(p.layout != PivotLayout::Tabular, p.column_totals && nr > 0);
+        let columns = cols.lines(false, p.row_totals && nc > 0);
+        let column_groups: Vec<u32> = columns.iter().map(|l| cols.group(l)).collect();
+        let top = p.at.row
+            + if p.filters.is_empty() {
+                0
+            } else {
+                p.filters.len() as u32 + 1
+            };
+        let left = p.at.col;
+        let height = u64::from(heads) + lines.len() as u64;
+        let width = u64::from(label_cols) + (columns.len() * n) as u64;
+        let fits = u64::from(top) + height <= u64::from(p.room.r2) + 1
+            && u64::from(left) + width <= u64::from(p.room.c2) + 1;
+        if !fits || height * width > self.limits.cells.saturating_sub(self.cells) {
+            return Err("it needs more cells than there are".into());
+        }
+        let body = Range {
+            r1: top,
+            c1: left,
+            r2: top + height as u32 - 1,
+            c2: left + width as u32 - 1,
+        };
+
+        // The numbers of every group of rows in every group of columns.
         let at: Vec<u32> = p
             .values
             .iter()
@@ -440,42 +498,6 @@ impl Builder<'_> {
                 }
             }
         }
-
-        // ----- the shape of the table -----
-        let compact = p.layout == PivotLayout::Compact;
-        let (nr, nc) = (p.rows.len(), p.columns.len());
-        let label_cols = match (nr, nc) {
-            (0, 0) => 0,
-            _ if compact => 1,
-            _ => nr.max(1),
-        } as u32;
-        let heads = if nc == 0 {
-            1
-        } else {
-            1 + nc as u32 + u32::from(n > 1)
-        };
-        let lines = rows.lines(p.layout != PivotLayout::Tabular, p.column_totals && nr > 0);
-        let columns = cols.lines(false, p.row_totals && nc > 0);
-        let top = p.at.row
-            + if p.filters.is_empty() {
-                0
-            } else {
-                p.filters.len() as u32 + 1
-            };
-        let left = p.at.col;
-        let height = u64::from(heads) + lines.len() as u64;
-        let width = u64::from(label_cols) + (columns.len() * n) as u64;
-        let fits = u64::from(top) + height <= u64::from(p.room.r2) + 1
-            && u64::from(left) + width <= u64::from(p.room.c2) + 1;
-        if !fits || height * width > self.limits.cells.saturating_sub(self.cells) {
-            return Err("it needs more cells than there are".into());
-        }
-        let body = Range {
-            r1: top,
-            c1: left,
-            r2: top + height as u32 - 1,
-            c2: left + width as u32 - 1,
-        };
 
         // ----- its cells -----
         let mut out: Vec<(u32, u32, Content, Option<String>, u8)> = Vec::new();
@@ -534,7 +556,7 @@ impl Builder<'_> {
                     }
                     continue;
                 }
-                let leaf = &cols.leaves[l.leaf];
+                let leaf = &cols.leaves[l.leaf].0;
                 for k in l.shows.0..l.shows.1 {
                     let label = &cols.labels[k][leaf[k] as usize];
                     let row = top + 1 + k as u32;
@@ -542,9 +564,9 @@ impl Builder<'_> {
                         let shown = self.label_text(p, label);
                         for (j, c) in captions.iter().enumerate() {
                             let t = if n == 1 {
-                                format!("{}{shown}{}", words.total.0, words.total.1)
+                                around(words.total.0, &shown, words.total.1)
                             } else {
-                                format!("{shown} {c}")
+                                around("", &shown, &format!(" {c}"))
                             };
                             out.push((row, col + j as u32, Content::Text(t), None, 0));
                         }
@@ -565,13 +587,13 @@ impl Builder<'_> {
             if l.grand {
                 out.push((row, left, text(words.grand_total), None, 0));
             } else if nr > 0 {
-                let leaf = &rows.leaves[l.leaf];
+                let leaf = &rows.leaves[l.leaf].0;
                 for k in l.shows.0..l.shows.1 {
                     let label = &rows.labels[k][leaf[k] as usize];
                     let col = if compact { left } else { left + k as u32 };
                     if l.total {
                         let shown = self.label_text(p, label);
-                        let t = format!("{}{shown}{}", words.total.0, words.total.1);
+                        let t = around(words.total.0, &shown, words.total.1);
                         out.push((row, col, Content::Text(t), None, 0));
                     } else {
                         let (content, format) = self.label_cell(p, label);
@@ -583,8 +605,8 @@ impl Builder<'_> {
                 }
             }
             let a = rows.group(l);
-            for (c, across) in columns.iter().enumerate() {
-                let Some(t) = tallies.get(&(a, cols.group(across))) else {
+            for (c, across) in column_groups.iter().enumerate() {
+                let Some(t) = tallies.get(&(a, *across)) else {
                     continue;
                 };
                 for (j, v) in p.values.iter().enumerate() {
@@ -639,41 +661,9 @@ impl Builder<'_> {
 
     /// The formulas that read cells of pivot tables. They were calculated
     /// while those cells were empty, so their results go.
-    pub(super) fn forget_pivot_readers(&mut self) {
-        let rooms: Vec<(u32, Range)> = self
-            .sheets
-            .iter()
-            .enumerate()
-            .flat_map(|(i, s)| s.pivots.iter().map(move |p| (i as u32, p.room)))
-            .collect();
-        if rooms.is_empty() {
-            return;
-        }
-        let readers = self.eng.readers_of(&rooms);
-        for &f in &readers {
-            let (si, at) = {
-                let p = &self.pending[f as usize];
-                (p.sheet, p.cell)
-            };
-            let spill = self.eng.formulas[f as usize].spill;
-            for row in spill.iter().flat_map(|r| r.r1..=r.r2) {
-                for col in spill.iter().flat_map(|r| r.c1..=r.c2) {
-                    if let Some(c) = self.sheets[si].cells.get_mut(&(row, col)) {
-                        if matches!(c.content, Content::Spilled(_)) {
-                            c.content = Content::Blank;
-                        }
-                    }
-                }
-            }
-            if let Some(Content::Formula(pf)) = self.sheets[si]
-                .cells
-                .get_mut(&(at.row, at.col))
-                .map(|c| &mut c.content)
-            {
-                pf.result = None;
-                pf.spill = None;
-            }
-        }
+    pub(super) fn forget_pivot_readers(&mut self, rooms: &[(u32, Range)]) {
+        let readers = self.eng.forget_readers(rooms, "it reads a pivot table");
+        self.pivot_readers.extend(&readers);
         if let Some(first) = readers.first() {
             let p = &self.pending[*first as usize];
             let path = Arc::clone(&p.path);

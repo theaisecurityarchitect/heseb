@@ -580,6 +580,10 @@ struct Builder<'a> {
     row_work: u64,
     /// The steps taken to add up pivot tables.
     pivot_work: u64,
+    /// The checked pivot tables of each sheet, until they are placed.
+    planned: Option<Vec<Vec<(usize, PlanPivot)>>>,
+    /// The formulas that read a pivot table.
+    pivot_readers: HashSet<u32>,
     pivots: usize,
     files: &'a crate::files::Files,
     stripped: bool,
@@ -641,6 +645,8 @@ pub fn build(
         picture_bytes: 0,
         row_work: 0,
         pivot_work: 0,
+        planned: None,
+        pivot_readers: HashSet::new(),
         pivots: 0,
         files,
         stripped: false,
@@ -3094,6 +3100,10 @@ impl Builder<'_> {
             self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
         }
 
+        // What reads a pivot table is not known, and no filter may take it
+        // for the empty cells it was calculated with.
+        self.plan_pivots();
+
         // Filters hide rows by what the cells give. Subtotals leave hidden
         // rows out, so they are calculated again.
         if self.cx.count() == 0 {
@@ -3156,6 +3166,7 @@ impl Builder<'_> {
                         _ => Value::Err(ErrKind::Value),
                     })
                 }
+                Outcome::Unknown(_) if self.pivot_readers.contains(&(i as u32)) => None,
                 Outcome::Unknown(why) => {
                     let e = groups.entry((Arc::clone(&self.pending[i].path), format!("is not calculated here ({why}); Excel calculates it when the file is opened"))).or_insert((cell_name, 0));
                     e.1 += 1;

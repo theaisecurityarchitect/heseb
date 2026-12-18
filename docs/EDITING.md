@@ -117,7 +117,10 @@ cells are left out or `null`.
   with its row, as `SUM(B$2:B9)` in row 9 does. Heseb compares it with the
   formula in the row next to it: what both name alike follows the table, what
   goes along with the row stays. So `=B2/B10` in every row finds the totals
-  where they have gone, in the new rows as well.
+  where they have gone, in the new rows as well. What is left from a row on,
+  as `SUM(B3:B$9)`, reaches to the new end.
+- A list of running totals below the table or on another sheet stays as it
+  is: its last sum ends with the row it ended with, like those above it.
 - In a table with one row of data, a chart that shows the one cell of a
   column shows the whole column afterwards, and a sum in the totals row adds
   it up. Other formulas and names that name this one cell stay with it.

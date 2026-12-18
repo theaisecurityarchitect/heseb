@@ -2053,3 +2053,108 @@ fn what_reads_a_pivot_table_is_left_to_excel() {
         p.warnings
     );
 }
+
+#[test]
+fn pivot_tables_and_what_filters_see_of_them() {
+    // A formula that reads a pivot table is not known when a filter asks.
+    let json = r#"{ "heseb": 1, "sheets": [
+        { "name": "Data", "rows": [["k", "v"], ["a", 1], ["b", 2]] },
+        { "name": "P", "pivots": [{ "source": "Data!A1:B3", "rows": ["k"], "values": ["v"] }] },
+        { "name": "T", "tables": [{ "name": "Seen", "columns": [{ "name": "x" }, { "name": "y" }],
+            "filter": { "y": { "when": ">", "value": 0 } },
+            "rows": [["a", { "formula": "=P!B2" }], ["b", { "formula": "=P!B3+1" }], ["c", 5], ["d", 0]] }],
+          "cells": { "E1": { "formula": "=SUBTOTAL(109,B2:B5)" }, "E2": { "formula": "=SUBTOTAL(109,B4:B5)" } } }] }"#;
+    let p = render(json);
+    let sheet = &p["xl/worksheets/sheet3.xml"];
+    assert_eq!(hidden_rows(sheet, 6), [5]);
+    // What is not known has no value in the file.
+    for at in ["B2", "B3", "E1"] {
+        let c = cell(sheet, at);
+        assert!(c.contains("<f>") && !c.contains("<v>"), "{c}");
+        assert!(!c.contains(" t="), "{c}");
+    }
+    assert!(cell(sheet, "E2").contains("<v>5</v>"));
+}
+
+#[test]
+fn headings_of_pivot_tables_that_are_taken() {
+    let book = |head: &str, lang: &str| {
+        format!(
+            r#"{{ "heseb": 1, "lang": "{lang}", "sheets": [
+            {{ "name": "Data", "rows": [["k", "v", "{head}"], ["a", 1, 1], ["b", 2, 1]] }},
+            {{ "name": "P", "pivots": [{{ "source": "Data!A1:C3", "rows": ["k"], "values": ["v"] }}] }}] }}"#
+        )
+    };
+    for (head, lang) in [("sum of v", "en"), ("Summe von v", "de")] {
+        let p = render(&book(head, lang));
+        let t = &p["xl/pivotTables/pivotTable1.xml"];
+        let want = if lang == "de" {
+            "Summe von v2"
+        } else {
+            "Sum of v2"
+        };
+        assert!(t.contains(&format!("name=\"{want}\"")), "{t}");
+    }
+    // With its own words the heading can become too long.
+    let json = book("x", "en").replace("\"v\"", &format!("\"{}\"", "v".repeat(250)));
+    let e = heseb::plan(&json, &Limits::default()).map(|_| ());
+    assert!(e.is_err_and(|e| e.to_string().contains("longer than 255")));
+}
+
+#[test]
+fn pivot_tables_do_not_sum_up_each_other() {
+    let json = |source: &str| {
+        format!(
+            r#"{{ "heseb": 1, "sheets": [
+            {{ "name": "Data", "rows": [["k", "v"], ["a", 1], ["b", 2]] }},
+            {{ "name": "P", "cells": {{ "A20": "k", "B20": "v", "A21": "a", "B21": 2 }},
+               "pivots": [{{ "source": "Data!A1:B3", "rows": ["k"], "values": ["v"] }}] }},
+            {{ "name": "Q", "pivots": [{{ "source": "{source}", "rows": ["k"], "values": ["v"] }}] }}] }}"#
+        )
+    };
+    let problem = |source: &str| match heseb::plan(&json(source), &Limits::default()) {
+        Ok(_) => String::new(),
+        Err(e) => e.to_string(),
+    };
+    assert_eq!(problem("P!A20:B21"), "");
+    let p = problem("P!A2:B5");
+    assert!(p.contains("another pivot table cannot be summed up"), "{p}");
+    let p = problem("P!A1:B5").replace('\n', " ");
+    assert!(p.contains("pivot table"), "{p}");
+}
+
+#[test]
+fn very_long_labels_of_pivot_tables() {
+    let long = "x".repeat(32_767);
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [
+        {{ "name": "Data", "rows": [["k", "l", "v"], ["{long}", "a", 1], ["{long}", "b", 2]] }},
+        {{ "name": "P", "pivots": [{{ "source": "Data!A1:C3", "rows": ["k", "l"], "values": ["v"], "layout": "tabular" }}] }}] }}"#
+    );
+    render(&json);
+}
+
+#[test]
+fn results_that_look_like_other_values() {
+    let p = render(
+        r##"{ "heseb": 1, "sheets": [{ "name": "S", "cells": {
+        "A1": { "formula": "=\"in\"&\"f\"" }, "A2": { "formula": "=\"TRUE\"&\"\"" },
+        "A3": { "formula": "=\"5\"&\"\"" }, "A4": { "formula": "=\"#N/A\"&\"\"" },
+        "A5": { "formula": "=\"􏿽\"&\"\"" }, "A6": { "formula": "=2+3" } } }] }"##,
+    );
+    let sheet = &p["xl/worksheets/sheet1.xml"];
+    for (at, want) in [
+        ("A1", "inf"),
+        ("A2", "TRUE"),
+        ("A3", "5"),
+        ("A4", "#N/A"),
+        ("A5", "\u{10FFFD}"),
+    ] {
+        let c = cell(sheet, at);
+        assert!(
+            c.contains(" t=\"str\"") && c.contains(&format!("<v>{want}</v>")),
+            "{c}"
+        );
+    }
+    assert!(!cell(sheet, "A6").contains(" t="));
+}

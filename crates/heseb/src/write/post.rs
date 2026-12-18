@@ -592,6 +592,39 @@ fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
         .ok_or_else(lost)
 }
 
+/// Whether a sheet holds results the writer was given with a mark.
+fn has_marks(s: &PlanSheet) -> bool {
+    s.cells.values().any(|c| match &c.content {
+        Content::Formula(f) => super::marked(f.result.as_ref()),
+        _ => false,
+    })
+}
+
+/// Takes the marks of results away, and all of a result that is not known:
+/// the writer would store a 0.
+fn results(xml: &str) -> String {
+    let mark = format!("<v>{}", super::MARK);
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find(&mark) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + mark.len()..];
+        match rest.strip_prefix("</v>") {
+            Some(after) => {
+                rest = after;
+                let cell = out.rfind("<c ").unwrap_or(0);
+                let kind = " t=\"str\"";
+                if let Some(k) = out[cell..].find(kind) {
+                    out.replace_range(cell + k..cell + k + kind.len(), "");
+                }
+            }
+            None => out.push_str("<v>"),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Adds to the written file what the writer left out.
 pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let splits = plan.sheets.iter().any(|s| s.split != Default::default());
@@ -612,7 +645,9 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .flat_map(|s| &s.pivots)
         .any(|p| p.body.is_some());
     let comments = super::comments::any(plan);
-    if !plan.theme.is_set() && !splits && !tables && !charts && !shapes && !pivots && !comments {
+    let marks = plan.sheets.iter().any(has_marks);
+    if !(plan.theme.is_set() || splits || tables || charts || shapes || pivots || comments || marks)
+    {
         return Ok(bytes);
     }
     // The file is our own; it may be as large as it came out.
@@ -629,6 +664,11 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         pkg.write(part, xml.into_bytes());
     }
     for (i, s) in plan.sheets.iter().enumerate() {
+        if has_marks(s) {
+            let part = format!("xl/worksheets/sheet{}.xml", i + 1);
+            let xml = results(&pkg.read_text(&part)?);
+            pkg.write(&part, xml.into_bytes());
+        }
         if s.split != Default::default() {
             let part = format!("xl/worksheets/sheet{}.xml", i + 1);
             let xml = pane(s, &pkg.read_text(&part)?)?;

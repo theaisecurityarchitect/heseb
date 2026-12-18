@@ -1487,3 +1487,69 @@ fn times_in_new_rows_of_a_table() {
     assert!(cell(&sheet, "B5").contains("<v>1.5</v>"), "{sheet}");
     assert!(warned(&done, "not a date"), "{:?}", done.warnings);
 }
+
+#[test]
+fn what_is_left_and_running_totals_follow_a_table() {
+    // B2:B$4, B3:B$4 and B4:B$4 beside the table: what is left from there.
+    let left = [("2", 4), ("3", 3), ("4", 2)];
+    let rows = left.iter().fold(SHARES.to_owned(), |s, (r, v)| {
+        let at = s.find(&format!("<c r=\"E{r}\">")).unwrap();
+        let end = at + s[at..].find("</c>").unwrap();
+        let new = format!("<c r=\"E{r}\"><f>SUM(B{r}:B$4)</f><v>{v}</v>");
+        format!("{}{new}{}", &s[..at], &s[end..])
+    });
+    // Running totals below, and one sum of everything.
+    let rows = format!(
+        "{rows}<row r=\"20\"><c r=\"E20\"><f>SUM(B$2:B2)</f></c></row><row r=\"21\"><c r=\"E21\"><f>SUM(B$2:B3)</f></c></row><row r=\"22\"><c r=\"E22\"><f>SUM(B$2:B4)</f></c></row><row r=\"23\"><c r=\"E23\"><f>SUM(B2:B4)</f></c></row>"
+    );
+    let file = with_table(&rows, SHARES_TABLE, "");
+    let (sheet, _, done) = grown(&file, r#"{ "Shares": { "add": [[4, 4], [5, 8]] } }"#);
+    let is = |at: &str, f: &str, v: &str| {
+        let c = cell(&sheet, at);
+        assert!(c.contains(&format!("<f>{f}</f><v>{v}</v>")), "{c}");
+    };
+    is("E2", "SUM(B2:B$6)", "16");
+    is("E3", "SUM(B3:B$6)", "15");
+    is("E4", "SUM(B4:B$6)", "14");
+    is("E22", "SUM(B$2:B4)", "4");
+    is("E23", "SUM(B2:B6)", "16");
+    assert!(!warned(&done, "reference"), "{:?}", done.warnings);
+
+    // In a column of the table the new rows go on with it.
+    let rows = left.iter().fold(SHARES.to_owned(), |s, (r, v)| {
+        let share = if *r == "4" { "0.5" } else { "0.25" };
+        s.replace(
+            &format!("B{r}/B5</f><v>{share}</v>"),
+            &format!("SUM(B{r}:B$4)</f><v>{v}</v>"),
+        )
+    });
+    let file = with_table(&rows, SHARES_TABLE, "");
+    let (sheet, _, _) = grown(&file, r#"{ "Shares": { "add": [[4, 4], [5, 8]] } }"#);
+    for (at, f, v) in [
+        ("C3", "SUM(B3:B$6)", "15"),
+        ("C5", "SUM(B5:B$6)", "12"),
+        ("C6", "SUM(B6:B$6)", "8"),
+    ] {
+        let c = cell(&sheet, at);
+        assert!(c.contains(&format!("<f>{f}</f><v>{v}</v>")), "{c}");
+    }
+}
+
+#[test]
+fn the_printed_area_takes_in_tables_side_by_side() {
+    let table = |name: &str, at: &str| {
+        format!(
+            r#"{{ "name": "{name}", "at": "{at}", "columns": [{{ "name": "x" }}, {{ "name": "y" }}], "rows": [["a", 1], ["b", 2]] }}"#
+        )
+    };
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{}, {}], "print": {{ "area": "A1:E3" }} }}] }}"#,
+        table("Left", "A1"),
+        table("Right", "D1")
+    );
+    let book = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let edit = r#"{ "heseb": 1, "tables": { "Left": { "add": [["c", 3]] }, "Right": { "add": [["c", 3], ["d", 4], ["e", 5]] } } }"#;
+    let parts = unzip(&change(&book.xlsx, edit).xlsx);
+    let wb = text(&parts, "xl/workbook.xml");
+    assert!(wb.contains("S!$A$1:$E$6<"), "{wb}");
+}

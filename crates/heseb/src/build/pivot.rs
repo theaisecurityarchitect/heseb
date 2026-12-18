@@ -77,13 +77,24 @@ fn pivot_style(s: &str) -> Option<Option<(char, u8)>> {
 impl Builder<'_> {
     /// The text a cell shows, for a header or a label.
     pub(super) fn shown(&self, sheet: usize, row: u32, col: u32) -> String {
-        match self.sheets[sheet].cells.get(&(row, col)) {
-            Some(cell) => {
-                let style = &self.styles[cell.style as usize];
-                display_text(&cell.content, style, &self.fmt)
+        let cell = self.sheets[sheet].cells.get(&(row, col));
+        let style = &self.styles[cell.map_or(0, |c| c.style) as usize];
+        match cell.map(|c| &c.content) {
+            // The results are put into the plan later.
+            None | Some(Content::Blank | Content::Formula(_)) => {
+                match self.plan_value(sheet, row, col) {
+                    Some(Value::Empty) | None => String::new(),
+                    Some(v) => display_text(&Content::Spilled(v), style, &self.fmt),
+                }
             }
-            None => String::new(),
+            Some(content) => display_text(content, style, &self.fmt),
         }
+    }
+
+    /// How many rows of a sheet hold something, at least 1.
+    pub(super) fn filled_rows(&self, sheet: usize) -> u32 {
+        let used = self.sheets[sheet].used_rows;
+        used.max(self.eng.sheets[sheet].used_rows).max(1)
     }
 
     fn pivot_field(&mut self, name: &str, fields: &[String], path: &str) -> Option<usize> {
@@ -111,7 +122,7 @@ impl Builder<'_> {
             );
             return None;
         }
-        if r.cols() > 16_384 || r.r2 >= self.sheets[source.sheet].used_rows.max(1) + 1_000_000 {
+        if r.cols() > 16_384 || r.r2 >= self.filled_rows(source.sheet) + 1_000_000 {
             return None;
         }
         // The headers: every column needs one, and no two the same.
@@ -126,10 +137,18 @@ impl Builder<'_> {
                 r.r1 + 1
             );
             if text.is_empty() {
+                let other = self.wb.sheets[source.sheet].pivots.iter().any(|o| {
+                    let at =
+                        o.at.as_deref()
+                            .map_or(Some(CellRef::new(0, 0)), |a| CellRef::parse(a.trim()));
+                    at.is_some_and(|at| at.row <= r.r1 && at.col <= col)
+                });
                 self.err(
                     &sp,
                     format!("the header cell {place} is empty; every column of the source of a pivot table needs a header"),
-                    None,
+                    other.then(|| {
+                        "the cells of another pivot table cannot be summed up; name the source of that one".into()
+                    }),
                 );
                 return None;
             }
@@ -248,9 +267,34 @@ impl Builder<'_> {
                 }
                 None => None,
             };
-            let caption = name
-                .clone()
-                .unwrap_or_else(|| pivot_fill::caption(lang, v.function, &fields[f]));
+            let caption = match &name {
+                Some(n) => n.clone(),
+                None => {
+                    // A heading cannot be that of a column of the source:
+                    // then it is numbered.
+                    let plain = pivot_fill::caption(lang, v.function, &fields[f]);
+                    let taken = |c: &str| {
+                        let c = c.to_lowercase();
+                        fields.iter().any(|f| f.to_lowercase() == c)
+                    };
+                    let mut caption = plain.clone();
+                    let mut n = 2;
+                    while taken(&caption) {
+                        caption = format!("{plain}{n}");
+                        n += 1;
+                    }
+                    if utf16_len(&caption) > 255 {
+                        self.err(
+                            &vp,
+                            format!("the heading \"{caption}\" is longer than 255 characters"),
+                            Some("give it a shorter one with \"name\"".into()),
+                        );
+                        ok = false;
+                        continue;
+                    }
+                    caption
+                }
+            };
             if !captions.insert(caption.to_lowercase()) {
                 self.err(
                     &vp,
@@ -309,22 +353,26 @@ impl Builder<'_> {
 
         // How much room the table can come to need. The labels of the
         // source say how many lines and columns there are at the most.
-        let data_rows = u64::from(r.r2.min(self.sheets[source.sheet].used_rows.max(1) - 1))
-            .saturating_sub(u64::from(r.r1));
+        let last = r.r2.min(self.filled_rows(source.sheet) - 1);
+        let data_rows = u64::from(last).saturating_sub(u64::from(r.r1));
         let keyed = (placed[0].len() + placed[1].len()) as u64;
         if !self.spend_rows(data_rows.saturating_mul(keyed.max(1)), &sp) {
             return None;
         }
-        let last = r.r2.min(self.sheets[source.sheet].used_rows.max(1) - 1);
         let groups = |b: &Self, cols: &[usize]| -> u64 {
             // The different labels at every depth, counted together: a
-            // line for each group and each group within it.
-            let mut seen: HashSet<Vec<Option<pivot_fill::Label>>> = HashSet::new();
+            // line for each group and each group within it. A group is
+            // known by the one around it and its own label.
+            let mut labels: HashMap<Option<pivot_fill::Label>, u32> = HashMap::new();
+            let mut seen: HashMap<(u32, u32), u32> = HashMap::new();
             for row in r.r1 + 1..=last {
-                let mut key = Vec::with_capacity(cols.len());
+                let mut group = 0;
                 for &c in cols {
-                    key.push(b.label(source.sheet, row, r.c1 + c as u32));
-                    seen.insert(key.clone());
+                    let n = labels.len() as u32;
+                    let label = b.label(source.sheet, row, r.c1 + c as u32);
+                    let label = *labels.entry(label).or_insert(n);
+                    let n = seen.len() as u32 + 1;
+                    group = *seen.entry((group, label)).or_insert(n);
                 }
             }
             // Rows of the source below its content count as one empty label.
@@ -375,24 +423,77 @@ impl Builder<'_> {
     }
 }
 
+/// A pivot table and its place in the list of its sheet.
+type Planned = Vec<(usize, PlanPivot)>;
+
 impl Builder<'_> {
-    pub(super) fn sheet_pivots(&mut self, si: usize) {
+    /// Checks all the pivot tables, after the calculation and before
+    /// anything is decided by its results.
+    pub(super) fn plan_pivots(&mut self) {
         let wb = self.wb;
-        for (i, p) in wb.sheets[si].pivots.iter().enumerate() {
-            let path = format!("/sheets/{si}/pivots/{i}");
-            self.pivots += 1;
-            if self.pivots > self.limits.pivots {
-                self.err(
-                    &path,
-                    format!("a workbook has up to {} pivot tables", self.limits.pivots),
-                    None,
-                );
-                return;
+        let mut all: Vec<Planned> = Vec::new();
+        'sheets: for (si, s) in wb.sheets.iter().enumerate() {
+            let mut here = Vec::new();
+            for (i, p) in s.pivots.iter().enumerate() {
+                let path = format!("/sheets/{si}/pivots/{i}");
+                self.pivots += 1;
+                if self.pivots > self.limits.pivots {
+                    self.err(
+                        &path,
+                        format!("a workbook has up to {} pivot tables", self.limits.pivots),
+                        None,
+                    );
+                    break 'sheets;
+                }
+                let number = self.pivots;
+                if let Some(pivot) = self.pivot(si, p, &path, number) {
+                    here.push((i, pivot));
+                }
             }
-            let number = self.pivots;
-            let Some(pivot) = self.pivot(si, p, &path, number) else {
-                continue;
-            };
+            all.push(here);
+        }
+        all.resize_with(wb.sheets.len(), Vec::new);
+        // None may sum up what another shows.
+        let mut rooms: Vec<(u32, Range)> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (si, here) in all.iter().enumerate() {
+            for (_, p) in here {
+                rooms.push((si as u32, p.room));
+                names.push(p.name.clone());
+            }
+        }
+        for (si, here) in all.iter().enumerate() {
+            for (i, p) in here {
+                let hit = rooms.iter().zip(&names).find(|((s, room), name)| {
+                    *s as usize == p.source.sheet
+                        && **name != p.name
+                        && room.overlaps(&p.source.range)
+                });
+                if let Some((_, name)) = hit {
+                    self.err(
+                        &format!("/sheets/{si}/pivots/{i}/source"),
+                        format!("the source takes in cells the pivot table \"{name}\" may come to fill"),
+                        Some("the cells of another pivot table cannot be summed up; name the source of that one".into()),
+                    );
+                }
+            }
+        }
+        self.planned = Some(all);
+        if !rooms.is_empty() && self.cx.count() == 0 {
+            self.forget_pivot_readers(&rooms);
+        }
+    }
+
+    pub(super) fn sheet_pivots(&mut self, si: usize) {
+        if self.planned.is_none() {
+            self.plan_pivots();
+        }
+        let here = self
+            .planned
+            .as_mut()
+            .map(|all| std::mem::take(&mut all[si]));
+        for (i, pivot) in here.into_iter().flatten() {
+            let path = format!("/sheets/{si}/pivots/{i}");
             // Excel fills the table when it opens the file, and refuses if
             // anything is in the way. So the room has to be free.
             let room = pivot.room;
@@ -458,7 +559,6 @@ impl Builder<'_> {
         if self.cx.count() > 0 {
             return;
         }
-        self.forget_pivot_readers();
         for si in 0..self.sheets.len() {
             for i in 0..self.sheets[si].pivots.len() {
                 let mut p = self.sheets[si].pivots[i].clone();

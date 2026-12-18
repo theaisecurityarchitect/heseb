@@ -1436,3 +1436,76 @@ fn adding_up_pivot_tables_is_bounded() {
     let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
     assert!(p.warnings.is_empty() && p.sheets[1].cells.len() > 1000);
 }
+
+#[test]
+fn pivot_tables_of_many_fields_and_formulas_around_them() {
+    // Every row a group of its own at each of 63 depths.
+    let heads: Vec<String> = (0..64).map(|i| format!("\"f{i}\"")).collect();
+    let rows: Vec<String> = (0..3000)
+        .map(|r| {
+            let cells: Vec<String> = (0..64).map(|c| (r * 64 + c).to_string()).collect();
+            format!("[{}]", cells.join(","))
+        })
+        .collect();
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "D", "rows": [[{}],{}] }},
+            {{ "name": "P", "pivots": [{{ "source": "D!A1:BL3001", "rows": [{}], "values": ["f63"] }}] }}] }}"#,
+        heads.join(","),
+        rows.join(","),
+        heads[..63].join(",")
+    );
+    let start = std::time::Instant::now();
+    let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(p.sheets[1].pivots.len(), 1);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+
+    // Running totals that all read each other and, at the end, the pivot.
+    let rows: Vec<String> = (2..4000)
+        .map(|r| format!(r#"[{{ "formula": "=SUM(A$1:A{})" }}]"#, r - 1))
+        .collect();
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "D", "rows": [["k", "v"], ["a", 1]] }},
+            {{ "name": "P", "pivots": [{{ "source": "D!A1:B2", "rows": ["k"], "values": ["v"] }}] }},
+            {{ "name": "R", "rows": [[{{ "formula": "=P!B2" }}],{}], "cells": {{ "C1": {{ "formula": "=1+1" }} }} }}] }}"#,
+        rows.join(",")
+    );
+    let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        p.warnings.iter().any(|w| w
+            .message
+            .contains("3999 formula(s) read cells of a pivot table")),
+        "{:?}",
+        p.warnings
+    );
+}
+
+#[test]
+fn parts_named_again_and_again_are_read_once() {
+    let notes = format!(
+        "<comments xmlns=\"{}\"><authors><author>a</author></authors><commentList>{}</commentList></comments>",
+        fixture::MAIN,
+        "<comment ref=\"H1\" authorId=\"0\"><text><t>x</t></text></comment>".repeat(20_000)
+    );
+    let mut parts = fixture::table_parts(
+        fixture::ORDERS,
+        fixture::ORDERS_TABLE,
+        "",
+        &[("xl/comments1.xml", &notes)],
+    );
+    let rels = parts
+        .iter_mut()
+        .find(|p| p.0 == "xl/worksheets/_rels/sheet2.xml.rels")
+        .unwrap();
+    let more: String = (0..2000)
+        .map(|i| format!("<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments1.xml\"/>", i + 100))
+        .collect();
+    let text = String::from_utf8(rels.1.clone()).unwrap();
+    rels.1 = text
+        .replace("</Relationships>", &format!("{more}</Relationships>"))
+        .into_bytes();
+    let file = fixture::zip_of(&parts);
+    let start = std::time::Instant::now();
+    let add = r#"{ "heseb": 1, "tables": { "Orders": { "add": [["a", 1]] } } }"#;
+    edit(&file, add, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}

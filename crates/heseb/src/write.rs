@@ -284,6 +284,35 @@ fn run_format(theme: &PlanTheme, r: &Run, base: &StyleProps) -> xl::Format {
     )
 }
 
+/// Stands before results the writer would take for something else, until
+/// [`post::finish`] takes it away.
+const MARK: char = '\u{10FFFD}';
+
+/// Whether the result of a formula needs the mark: it has none, or it is a
+/// text that looks like another value.
+fn marked(v: Option<&Value>) -> bool {
+    match v {
+        None => true,
+        Some(Value::Text(t)) => {
+            t.starts_with(MARK)
+                || t.starts_with('#')
+                || matches!(&**t, "TRUE" | "FALSE")
+                || t.parse::<f64>().is_ok()
+        }
+        Some(_) => false,
+    }
+}
+
+/// The result of a formula as it is handed to the writer.
+fn result_of(v: Option<&Value>) -> String {
+    let mut out = String::new();
+    if marked(v) {
+        out.push(MARK);
+    }
+    out.push_str(&v.map(result_text).unwrap_or_default());
+    out
+}
+
 /// A value as the cached result of a formula.
 fn result_text(v: &Value) -> String {
     match v {
@@ -965,9 +994,7 @@ impl Writer<'_> {
                         c2: c,
                     });
                     let mut formula = xl::Formula::new(&f.text);
-                    if let Some(v) = &f.result {
-                        formula = formula.set_result(result_text(v));
-                    }
+                    formula = formula.set_result(result_of(f.result.as_ref()));
                     let fmt = self.formats.get(cell.style);
                     ws.write_dynamic_array_formula_with_format(
                         r,
@@ -1055,9 +1082,7 @@ impl Writer<'_> {
                 Content::Formula(f) => {
                     if !f.dynamic {
                         let mut formula = xl::Formula::new(&f.text);
-                        if let Some(v) = &f.result {
-                            formula = formula.set_result(result_text(v));
-                        }
+                        formula = formula.set_result(result_of(f.result.as_ref()));
                         ws.write_formula_with_format(
                             r,
                             c16,

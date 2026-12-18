@@ -543,11 +543,15 @@ Heseb works out the numbers and puts them into the cells, so that programs
 that do not calculate pivot tables show them too. **Excel works them out again
 when it opens the file** and may lay out details its own way; it then asks to
 save the file on closing. Labels stand in order: numbers, texts, then
-`(blank)` for empty cells. The words around them, such as `Grand Total` and
-`Sum of Volume`, are English, or German with `"lang": "de"`.
+`(blank)` for empty cells. Texts are in the order of the alphabet; Excel puts
+names of months and weekdays in the order of the year and the week. The words around them, such as `Grand Total` and
+`Sum of Volume`, are English, or German with `"lang": "de"`. If a column of
+the source is headed `Sum of Volume` already, the heading is numbered, as
+`Sum of Volume2`.
 
 Formulas that read cells of a pivot table have no result in the file; Excel
-calculates them, and a warning says so. To have the number in the file, read
+calculates them, and a warning says so. A filter that asks for such a result
+shows the row. One pivot table cannot sum up the cells of another. To have the number in the file, read
 the source with `SUMIFS` and the like. A pivot table stays empty until Excel
 opens the file, also with a warning, if its source holds formulas Heseb does
 not calculate.

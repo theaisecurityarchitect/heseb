@@ -650,6 +650,18 @@ impl Engine {
         need.map_or(Ok(()), |f| Err(Stop::Need(f)))
     }
 
+    /// The value of a cell after the calculation. `None` if it is not
+    /// known.
+    pub fn result(&self, sheet: u32, row: u32, col: u32) -> Option<Value> {
+        let Some(slot) = self.sheets[sheet as usize].slot(row, col) else {
+            return Some(Value::Empty);
+        };
+        let by = slot.formula.or(slot.spill_of);
+        let known =
+            by.is_none_or(|f| matches!(self.formulas[f as usize].outcome, Outcome::Value(_)));
+        known.then(|| slot.value.clone())
+    }
+
     /// The value of a cell during a calculation.
     pub fn cell(&self, sheet: u32, row: u32, col: u32) -> R<Value> {
         self.tick(1)?;
@@ -1041,55 +1053,108 @@ impl Engine {
         self.calculate();
     }
 
-    /// The formulas a formula names outright.
-    /// The formulas that read any of these cells, directly or through other
-    /// formulas, in rising order. In doubt a formula is among them.
-    pub fn readers_of(&mut self, cells: &[(u32, Range)]) -> Vec<u32> {
+    /// Makes unknown every formula that reads any of these cells, directly or
+    /// through other formulas, and keeps it so. Returns them in rising
+    /// order. In doubt a formula is among them.
+    pub fn forget_readers(&mut self, cells: &[(u32, Range)], why: &str) -> Vec<u32> {
+        let readers = self.readers_of(cells);
+        for &f in &readers {
+            let fm = &mut self.formulas[f as usize];
+            fm.outcome = Outcome::Unknown(why.into());
+            fm.state = State::Done;
+            fm.opaque = true;
+            fm.spill = None;
+        }
+        if !readers.is_empty() {
+            for s in &mut self.sheets {
+                for rows in s.cols.values_mut() {
+                    rows.retain(|_, slot| {
+                        slot.spill_of
+                            .is_none_or(|f| readers.binary_search(&f).is_err())
+                    });
+                }
+            }
+        }
+        readers
+    }
+
+    fn readers_of(&self, cells: &[(u32, Range)]) -> Vec<u32> {
+        let all = || (0..self.formulas.len() as u32).collect();
         self.steps.set(0);
         let mut found: Vec<bool> = vec![false; self.formulas.len()];
         let mut todo: Vec<u32> = Vec::new();
         let mut areas = Vec::new();
+        // What each formula reads, in a tree over the rows of its sheet: a
+        // node stands for its part of the rows, the leaves for one each.
+        let mut tree: HashMap<(u32, u32), Vec<(u32, u32, u32)>> = HashMap::new();
         for (i, fm) in self.formulas.iter().enumerate() {
             areas.clear();
             let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
-            let all = cx.static_areas(&fm.expr, &mut areas).is_ok();
+            let known = cx.static_areas(&fm.expr, &mut areas).is_ok();
             let reads = |a: &AreaRef| {
                 cells
                     .iter()
                     .any(|(s, r)| *s == a.sheet && r.overlaps(&a.range))
             };
-            if self.tick((areas.len() * cells.len()) as u64).is_err()
-                || !all
-                || areas.iter().any(reads)
-            {
+            if self.tick((areas.len() * cells.len()) as u64).is_err() {
+                return all();
+            }
+            if !known || areas.iter().any(reads) {
                 found[i] = true;
                 todo.push(i as u32);
+                continue;
             }
-        }
-        if todo.is_empty() {
-            return todo;
-        }
-        // Who reads whom.
-        let mut readers: HashMap<u32, Vec<u32>> = HashMap::new();
-        for i in 0..self.formulas.len() as u32 {
-            match self.precedents(i) {
-                Ok(from) => {
-                    for p in from {
-                        readers.entry(p).or_default().push(i);
+            for a in &areas {
+                let mut lo = a.range.r1 + MAX_ROWS;
+                let mut hi = a.range.r2 + MAX_ROWS + 1;
+                while lo < hi {
+                    let mut put = |node| {
+                        let here = tree.entry((a.sheet, node)).or_default();
+                        here.push((a.range.c1, a.range.c2, i as u32));
+                    };
+                    if lo % 2 == 1 {
+                        put(lo);
+                        lo += 1;
                     }
+                    if hi % 2 == 1 {
+                        hi -= 1;
+                        put(hi);
+                    }
+                    lo /= 2;
+                    hi /= 2;
                 }
-                Err(_) if !found[i as usize] => {
-                    found[i as usize] = true;
-                    todo.push(i);
-                }
-                Err(_) => {}
             }
         }
         while let Some(f) = todo.pop() {
-            for &r in readers.get(&f).into_iter().flatten() {
-                if !found[r as usize] {
-                    found[r as usize] = true;
-                    todo.push(r);
+            let fm = &self.formulas[f as usize];
+            let own = Range {
+                r1: fm.cell.row,
+                c1: fm.cell.col,
+                r2: fm.cell.row,
+                c2: fm.cell.col,
+            };
+            let fills = fm.spill.or(fm.fills).unwrap_or(own);
+            for row in fills.r1..=fills.r2 {
+                let mut node = row + MAX_ROWS;
+                while node > 0 {
+                    if let Some(here) = tree.get_mut(&(fm.sheet, node)) {
+                        if self.tick(here.len() as u64).is_err() {
+                            return all();
+                        }
+                        // Whoever is found is not looked for again.
+                        here.retain(|&(c1, c2, r)| {
+                            let hit = c1 <= fills.c2 && c2 >= fills.c1;
+                            if hit && !found[r as usize] {
+                                found[r as usize] = true;
+                                todo.push(r);
+                            }
+                            !found[r as usize]
+                        });
+                    }
+                    node /= 2;
+                }
+                if self.tick(1).is_err() {
+                    return all();
                 }
             }
         }
@@ -1098,6 +1163,7 @@ impl Engine {
             .collect()
     }
 
+    /// The formulas a formula names outright.
     fn precedents(&self, f: u32) -> R<Vec<u32>> {
         let fm = &self.formulas[f as usize];
         let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
