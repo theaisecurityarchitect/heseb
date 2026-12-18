@@ -200,7 +200,24 @@ sheets and names, and formulas that need their own result are errors.
   its totals row has a note, or takes the inputs of a data table.
 - Files with a sheet whose rows or cells are out of order, files in which
   one part is two things, and files that are not well-formed. Heseb does not repair files.
-- Files protected with a password to open them.
+- Files protected with a password, unless it is handed over: see
+  [Passwords](#passwords).
+
+## Passwords
+
+`heseb render`, `edit` and `inspect` take `--password-file <file>`, a text file
+with the password in its first and only line. `render` and `edit` encrypt what
+they write with it, `edit` and `inspect` open what is encrypted with it. The
+password is not part of the JSON, and not an argument others could see in a
+list of running programs. To give a file another password or none, open and
+save it in Excel.
+
+The form is that of a current Office: AES with 256 bits, the password hashed
+100,000 times with SHA-512, and a seal that shows changes. Files that hash with
+SHA-256 or SHA-384 are opened as well; those of Office 2007 and 2010, which
+hash with SHA-1, are not. A lost password cannot be recovered. This
+is done by the crate `office-lock`, which programs that use Heseb as a library
+call themselves, before or after Heseb.
 
 ## What is not done yet
 

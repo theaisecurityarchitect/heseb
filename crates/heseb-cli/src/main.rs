@@ -13,6 +13,8 @@ Usage:
   heseb inspect <workbook.xlsx>
   heseb schema [edit]
 
+render, edit and inspect also take --password-file <file>.
+
 <input.json> may be - to read standard input; -o - writes to standard output.
 check reads the workbook, checks every formula and calculates it, and
 writes nothing.
@@ -23,6 +25,9 @@ edit changes an existing workbook or template: the cells the changes name
 get new content, formulas are calculated again, and everything else stays
 as it is. inspect prints what a workbook holds: sheets, names and tables.
 schema edit prints the schema of the changes.
+--password-file names a file with a password. render and edit encrypt the
+workbook they write with it; edit and inspect open one that is encrypted
+with it.
 --json prints problems and warnings as JSON for programs that correct
 their own workbooks.
 
@@ -99,6 +104,7 @@ struct Args {
     output: Option<String>,
     json: bool,
     files: Vec<String>,
+    password_file: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -111,6 +117,7 @@ fn parse_args() -> Result<Args, String> {
         output: None,
         json: false,
         files: Vec::new(),
+        password_file: None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -119,6 +126,9 @@ fn parse_args() -> Result<Args, String> {
             "--file" => out
                 .files
                 .push(args.next().ok_or("--file needs a file name")?),
+            "--password-file" => {
+                out.password_file = Some(args.next().ok_or("--password-file needs a file name")?);
+            }
             "-" if out.input.is_none() => out.input = Some(a),
             "-" if out.second.is_none() => out.second = Some(a),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
@@ -159,6 +169,51 @@ fn load_files(specs: &[String]) -> Result<heseb::Files, String> {
     Ok(files)
 }
 
+/// Reads a password from a file, where other users of the computer do not
+/// see it as they would see an argument. A line end after it does not count.
+fn read_password(path: Option<&String>) -> Result<Option<String>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let mut text = read_input(path)?;
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    match text.encode_utf16().count() {
+        1..=office_lock::MAX_PASSWORD => Ok(Some(text)),
+        _ => Err(format!(
+            "the password in {path} has to have 1 to {} characters",
+            office_lock::MAX_PASSWORD
+        )),
+    }
+}
+
+/// Reads a workbook, also one that is encrypted.
+fn read_workbook(path: &str, password: Option<&String>) -> Result<Vec<u8>, String> {
+    let bytes = read_bytes(path)?;
+    match (office_lock::is_locked(&bytes), password) {
+        (false, _) => Ok(bytes),
+        (true, Some(p)) => office_lock::unlock(&bytes, p).map_err(|e| format!("{path}: {e}")),
+        (true, None) => Err(format!(
+            "{path} is protected with a password; hand it over with --password-file"
+        )),
+    }
+}
+
+/// Writes a workbook, encrypted if there is a password.
+fn write_workbook(output: &str, xlsx: &[u8], password: Option<&String>) -> Result<(), String> {
+    match password {
+        Some(p) => {
+            let locked = office_lock::lock(xlsx, p).map_err(|e| e.to_string())?;
+            write_output(output, &locked)
+        }
+        None => write_output(output, xlsx),
+    }
+}
+
 fn print_warnings(warnings: &[heseb::Problem]) {
     for w in warnings {
         err!("warning: {w}");
@@ -171,6 +226,13 @@ fn run() -> Result<ExitCode, String> {
     if let (Some(extra), false) = (&args.second, args.command == "edit") {
         return Err(format!("unexpected argument {extra}"));
     }
+    if args.password_file.is_some()
+        && !matches!(args.command.as_str(), "render" | "edit" | "inspect")
+    {
+        return Err(format!("{} takes no password", args.command));
+    }
+    let password = read_password(args.password_file.as_ref())?;
+    let password = password.as_ref();
     match args.command.as_str() {
         "schema" => {
             let schema = match args.input.as_deref() {
@@ -203,7 +265,7 @@ fn run() -> Result<ExitCode, String> {
             match result {
                 Ok((plan, bytes)) => {
                     if let (Some(bytes), Some(output)) = (bytes, output) {
-                        write_output(&output, &bytes)?;
+                        write_workbook(&output, &bytes, password)?;
                     }
                     if args.json {
                         let report = serde_json::json!({
@@ -227,11 +289,11 @@ fn run() -> Result<ExitCode, String> {
             if workbook == "-" && changes == "-" {
                 return Err("only one of the two inputs can be standard input".into());
             }
-            let xlsx = read_bytes(&workbook)?;
+            let xlsx = read_workbook(&workbook, password)?;
             let json = read_input(&changes)?;
             match heseb::edit::edit(&xlsx, &json, &limits) {
                 Ok(done) => {
-                    write_output(&output, &done.xlsx)?;
+                    write_workbook(&output, &done.xlsx, password)?;
                     if args.json {
                         let report = serde_json::json!({
                             "ok": true,
@@ -254,7 +316,7 @@ fn run() -> Result<ExitCode, String> {
         }
         "inspect" => {
             let workbook = args.input.ok_or("no workbook given")?;
-            let xlsx = read_bytes(&workbook)?;
+            let xlsx = read_workbook(&workbook, password)?;
             match heseb::edit::inspect(&xlsx, &limits) {
                 Ok(seen) => {
                     out(&serde_json::to_string_pretty(&seen).map_err(|e| e.to_string())?);

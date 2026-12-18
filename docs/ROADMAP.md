@@ -58,7 +58,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Page setup, print areas, repeated titles, headers and footers, page breaks
 - [x] Notes, protected sheets and cells
 - [x] Comments with authors, dates, answers and "resolved"
-- [ ] Encryption with a password
+- [x] Encryption with a password (AES-256, opened again by an independent script; not yet seen opened in Excel)
 - [x] Defined names, document properties
 
 ## 7. Templates and existing files

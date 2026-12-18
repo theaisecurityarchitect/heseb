@@ -262,3 +262,65 @@ fn an_existing_workbook_is_inspected_and_changed() {
         .expect("the command runs");
     assert_eq!(extra.status.code(), Some(2));
 }
+
+#[test]
+fn workbooks_with_a_password() {
+    let dir = scratch("password");
+    let file = |name: &str, content: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, content).expect("a file");
+        path
+    };
+    let book = file(
+        "in.json",
+        r#"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [[1, { "formula": "=A1*2" }]] }] }"#,
+    );
+    let changes = file(
+        "edit.json",
+        r#"{ "heseb": 1, "cells": { "S": { "A1": 5 } } }"#,
+    );
+    let (right, wrong) = (file("right", "Grün 7\r\n"), file("wrong", "Grün 8"));
+    let (one, two) = (dir.join("one.xlsx"), dir.join("two.xlsx"));
+    let run = |args: &[&dyn AsRef<std::ffi::OsStr>]| {
+        let mut c = heseb();
+        for a in args {
+            c.arg(a.as_ref());
+        }
+        let o = c.output().expect("the command runs");
+        (o.status.code(), text(&o.stdout), text(&o.stderr))
+    };
+    let p = "--password-file";
+    assert_eq!(run(&[&"render", &book, &"-o", &one, &p, &right]).0, Some(0));
+    assert!(
+        std::fs::read(&one)
+            .expect("a file")
+            .starts_with(&[0xd0, 0xcf])
+    );
+    let (code, _, said) = run(&[&"inspect", &one]);
+    assert!(
+        code == Some(2) && said.contains("--password-file"),
+        "{said}"
+    );
+    let (code, _, said) = run(&[&"inspect", &one, &p, &wrong]);
+    assert!(code == Some(2) && said.contains("does not open"), "{said}");
+    assert!(
+        run(&[&"inspect", &one, &p, &right])
+            .1
+            .contains("\"used\": \"A1:B1\"")
+    );
+    // What is changed stays encrypted.
+    assert_eq!(
+        run(&[&"edit", &one, &changes, &"-o", &two, &p, &right]).0,
+        Some(0)
+    );
+    assert_eq!(run(&[&"inspect", &two]).0, Some(2));
+    assert_eq!(run(&[&"inspect", &two, &p, &right]).0, Some(0));
+    let (code, _, said) = run(&[&"check", &book, &p, &right]);
+    assert!(
+        code == Some(2) && said.contains("takes no password"),
+        "{said}"
+    );
+    let empty = file("empty", "\n");
+    let (code, _, said) = run(&[&"render", &book, &"-o", &two, &p, &empty]);
+    assert!(code == Some(2) && said.contains("1 to 255"), "{said}");
+}

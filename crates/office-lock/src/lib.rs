@@ -1,0 +1,622 @@
+//! Office files encrypted with a password.
+//!
+//! Word, Excel and PowerPoint encrypt a file as a whole: the ZIP archive
+//! becomes one stream of an older container, with the key beside it, locked
+//! with the password. [MS-OFFCRYPTO] describes the form. This crate writes
+//! what a current Office writes, AES-256 with SHA-512 ("agile encryption"),
+//! and opens files in that form.
+//!
+//! It knows nothing of what the file holds, so it serves documents,
+//! workbooks and presentations alike.
+
+mod cfb;
+
+use aes::cipher::block_padding::NoPadding;
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+
+/// How often the password is hashed, as Office does it.
+const SPINS: u32 = 100_000;
+/// The most a file may ask for. It costs whoever opens the file.
+const MAX_SPINS: u32 = 1_000_000;
+/// The longest password Office takes.
+pub const MAX_PASSWORD: usize = 255;
+/// The content is encrypted in pieces of this size.
+const PIECE: usize = 4096;
+
+const FOR_INPUT: [u8; 8] = [0xfe, 0xa7, 0xd2, 0x76, 0x3b, 0x4b, 0x9e, 0x79];
+const FOR_HASH: [u8; 8] = [0xd7, 0xaa, 0x0f, 0x6d, 0x30, 0x61, 0x34, 0x4e];
+const FOR_KEY: [u8; 8] = [0x14, 0x6e, 0x0b, 0xe7, 0xab, 0xac, 0xd0, 0xd6];
+const FOR_SEAL_KEY: [u8; 8] = [0x5f, 0xb2, 0xad, 0x01, 0x0c, 0xb9, 0xe1, 0xf6];
+const FOR_SEAL: [u8; 8] = [0xa0, 0x67, 0x7f, 0x02, 0xb2, 0x2c, 0x84, 0x33];
+
+/// Why a file was not encrypted or opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The file is not encrypted.
+    NotLocked,
+    /// The password does not open the file.
+    WrongPassword,
+    /// The password is empty or too long.
+    BadPassword,
+    /// The file is encrypted in a way this crate does not know.
+    Unknown(String),
+    /// The file is damaged, or was changed without the password.
+    Damaged(String),
+    /// The file is too large for the container.
+    TooLarge,
+    /// The system gave no random numbers.
+    NoRandom,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotLocked => f.write_str("the file is not protected with a password"),
+            Self::WrongPassword => f.write_str("the password does not open the file"),
+            Self::BadPassword => write!(f, "a password has 1 to {MAX_PASSWORD} characters"),
+            Self::Unknown(what) => write!(
+                f,
+                "the file is encrypted in a way that is not known here: {what}"
+            ),
+            Self::Damaged(what) => write!(f, "the encrypted file is damaged: {what}"),
+            Self::TooLarge => f.write_str("the file is too large to be encrypted"),
+            Self::NoRandom => f.write_str("the system gave no random numbers"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The ways to hash a file may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Hash {
+    fn of(self, parts: &[&[u8]]) -> Vec<u8> {
+        fn run<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
+            let mut d = D::new();
+            for p in parts {
+                d.update(p);
+            }
+            d.finalize().to_vec()
+        }
+        match self {
+            Self::Sha256 => run::<Sha256>(parts),
+            Self::Sha384 => run::<Sha384>(parts),
+            Self::Sha512 => run::<Sha512>(parts),
+        }
+    }
+
+    /// The seal over some bytes.
+    fn seal(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        macro_rules! run {
+            ($d:ty) => {{
+                let mut m = <Hmac<$d> as KeyInit>::new_from_slice(key).expect("takes any key");
+                m.update(data);
+                m.finalize().into_bytes().to_vec()
+            }};
+        }
+        match self {
+            Self::Sha256 => run!(Sha256),
+            Self::Sha384 => run!(Sha384),
+            Self::Sha512 => run!(Sha512),
+        }
+    }
+
+    const fn size(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+}
+
+/// Bytes brought to a length: cut, or filled up as the form says.
+fn fit(mut b: Vec<u8>, length: usize) -> Vec<u8> {
+    b.resize(length, 0x36);
+    b
+}
+
+/// Encrypts whole blocks.
+fn encrypt(key: &[u8], iv: &[u8], data: &mut [u8]) {
+    let n = data.len();
+    debug_assert_eq!(n % 16, 0);
+    cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
+        .expect("a key of 32 and a start of 16 bytes")
+        .encrypt_padded::<NoPadding>(data, n)
+        .expect("whole blocks");
+}
+
+/// Decrypts whole blocks with a key of any length AES knows.
+fn decrypt(key: &[u8], iv: &[u8], data: &mut [u8]) -> Result<(), Error> {
+    let bad = || Error::Damaged("a key or a part of it has an odd length".into());
+    macro_rules! run {
+        ($c:ty) => {
+            cbc::Decryptor::<$c>::new_from_slices(key, iv)
+                .map_err(|_| bad())?
+                .decrypt_padded::<NoPadding>(data)
+                .map_err(|_| bad())
+                .map(|_| ())
+        };
+    }
+    match key.len() {
+        16 => run!(aes::Aes128),
+        24 => run!(aes::Aes192),
+        32 => run!(aes::Aes256),
+        _ => Err(bad()),
+    }
+}
+
+/// The hash of a password, made slow by going round many times.
+fn stretch(hash: Hash, password: &str, salt: &[u8], spins: u32) -> Vec<u8> {
+    let letters: Vec<u8> = password
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let mut h = hash.of(&[salt, &letters]);
+    for i in 0..spins {
+        h = hash.of(&[&i.to_le_bytes(), &h]);
+    }
+    h
+}
+
+fn check(password: &str) -> Result<(), Error> {
+    match password.encode_utf16().count() {
+        1..=MAX_PASSWORD => Ok(()),
+        _ => Err(Error::BadPassword),
+    }
+}
+
+/// Whether a file is in the container encrypted files have.
+pub fn is_locked(file: &[u8]) -> bool {
+    cfb::Container::open(file)
+        .is_ok_and(|c| matches!(c.stream("EncryptedPackage"), Ok(Some(_)) | Err(_)))
+}
+
+/// Encrypts a file with a password.
+pub fn lock(file: &[u8], password: &str) -> Result<Vec<u8>, Error> {
+    let mut random = [0u8; 160];
+    getrandom::fill(&mut random).map_err(|_| Error::NoRandom)?;
+    lock_with(file, password, &random, SPINS)
+}
+
+/// The same with given random bytes, so that it can be tested.
+fn lock_with(
+    file: &[u8],
+    password: &str,
+    random: &[u8; 160],
+    spins: u32,
+) -> Result<Vec<u8>, Error> {
+    check(password)?;
+    if file.len() > 2_000_000_000 {
+        return Err(Error::TooLarge);
+    }
+    let hash = Hash::Sha512;
+    let (key, rest) = random.split_at(32);
+    let (salt, rest) = rest.split_at(16);
+    let (door_salt, rest) = rest.split_at(16);
+    let (input, seal_key) = rest.split_at(16);
+    let seal_key = &seal_key[..64];
+
+    // The content, piece by piece, after its length.
+    let mut content = Vec::with_capacity(file.len() + 64);
+    content.extend_from_slice(&(file.len() as u64).to_le_bytes());
+    content.extend_from_slice(file);
+    content.resize(8 + file.len().next_multiple_of(16), 0);
+    for (i, piece) in content[8..].chunks_mut(PIECE).enumerate() {
+        let iv = hash.of(&[salt, &(i as u32).to_le_bytes()]);
+        encrypt(key, &iv[..16], piece);
+    }
+    // The seal shows whether somebody changed it.
+    let sealed = |what: &[u8], purpose: &[u8; 8]| {
+        let mut out = what.to_vec();
+        encrypt(key, &hash.of(&[salt, purpose])[..16], &mut out);
+        base64(&out)
+    };
+    let seal = hash.seal(seal_key, &content);
+    let (seal_key, seal) = (sealed(seal_key, &FOR_SEAL_KEY), sealed(&seal, &FOR_SEAL));
+    // The key, locked with the password.
+    let door = stretch(hash, password, door_salt, spins);
+    let locked = |what: &[u8], purpose: &[u8; 8]| {
+        let mut out = what.to_vec();
+        encrypt(&hash.of(&[&door, purpose])[..32], door_salt, &mut out);
+        base64(&out)
+    };
+    let (input, proof, key) = (
+        locked(input, &FOR_INPUT),
+        locked(&hash.of(&[input]), &FOR_HASH),
+        locked(key, &FOR_KEY),
+    );
+    let kind = "blockSize=\"16\" keyBits=\"256\" hashSize=\"64\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA512\"";
+    let (salt, door_salt) = (base64(salt), base64(door_salt));
+    let space = "http://schemas.microsoft.com/office/2006";
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<encryption xmlns=\"{space}/encryption\" xmlns:p=\"{space}/keyEncryptor/password\" xmlns:c=\"{space}/keyEncryptor/certificate\"><keyData saltSize=\"16\" {kind} saltValue=\"{salt}\"/><dataIntegrity encryptedHmacKey=\"{seal_key}\" encryptedHmacValue=\"{seal}\"/><keyEncryptors><keyEncryptor uri=\"{space}/keyEncryptor/password\"><p:encryptedKey spinCount=\"{spins}\" saltSize=\"16\" {kind} saltValue=\"{door_salt}\" encryptedVerifierHashInput=\"{input}\" encryptedVerifierHashValue=\"{proof}\" encryptedKeyValue=\"{key}\"/></keyEncryptor></keyEncryptors></encryption>"
+    );
+    let mut info = vec![4, 0, 4, 0, 0x40, 0, 0, 0];
+    info.extend_from_slice(xml.as_bytes());
+    container(&info, &content)
+}
+
+/// A text with its length in front, filled up to whole words of 4 bytes.
+fn counted(out: &mut Vec<u8>, text: &str) {
+    let b: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(&b);
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+
+/// The container with the parts Office expects beside the content: they say
+/// that the content is encrypted, and by what.
+fn container(info: &[u8], content: &[u8]) -> Result<Vec<u8>, Error> {
+    let words = |list: &[u32]| -> Vec<u8> { list.iter().flat_map(|n| n.to_le_bytes()).collect() };
+    let mut version = Vec::new();
+    counted(&mut version, "Microsoft.Container.DataSpaces");
+    version.extend(words(&[1, 1, 1]));
+    let mut entry = words(&[1, 0]);
+    counted(&mut entry, "EncryptedPackage");
+    counted(&mut entry, "StrongEncryptionDataSpace");
+    let mut map = words(&[8, 1, entry.len() as u32 + 4]);
+    map.extend(entry);
+    let mut space = words(&[8, 1]);
+    counted(&mut space, "StrongEncryptionTransform");
+    let mut primary = words(&[0x58, 1]);
+    counted(&mut primary, "{FF9A3F03-56EF-4613-BDD5-5A41C1D07246}");
+    counted(&mut primary, "Microsoft.Container.EncryptionTransform");
+    primary.extend(words(&[1, 1, 1, 0, 0, 0, 4]));
+    let e = |name, data, left, right, child, red| cfb::Entry {
+        name,
+        data,
+        left,
+        right,
+        child,
+        red,
+    };
+    // Within a folder shorter names come first.
+    let entries = [
+        e("\u{6}DataSpaces", None, None, None, Some(5), true),
+        e("EncryptionInfo", Some(info), Some(1), Some(3), None, false),
+        e("EncryptedPackage", Some(content), None, None, None, true),
+        e("Version", Some(&version[..]), None, None, None, false),
+        e(
+            "DataSpaceMap",
+            Some(&map[..]),
+            Some(4),
+            Some(6),
+            None,
+            false,
+        ),
+        e("DataSpaceInfo", None, None, Some(7), Some(8), false),
+        e("TransformInfo", None, None, None, Some(9), true),
+        e(
+            "StrongEncryptionDataSpace",
+            Some(&space[..]),
+            None,
+            None,
+            None,
+            false,
+        ),
+        e(
+            "StrongEncryptionTransform",
+            None,
+            None,
+            None,
+            Some(10),
+            false,
+        ),
+        e("\u{6}Primary", Some(&primary[..]), None, None, None, false),
+    ];
+    cfb::write(&entries, 2)
+}
+
+/// What an encrypted file says of one of its keys.
+struct Way<'a> {
+    attrs: &'a str,
+    hash: Hash,
+    /// The length of the key in bytes.
+    key: usize,
+    salt: Vec<u8>,
+}
+
+fn damaged(what: &str) -> Error {
+    Error::Damaged(what.to_owned())
+}
+
+/// The attributes of the first element with a name, without its prefix.
+fn element<'a>(xml: &'a str, name: &str) -> Result<&'a str, Error> {
+    for (i, _) in xml.match_indices('<') {
+        let rest = &xml[i + 1..];
+        let end = rest.find('>').unwrap_or(rest.len());
+        let tag = &rest[..end];
+        let full = tag.split([' ', '\t', '\r', '\n', '/']).next().unwrap_or("");
+        if full.rsplit(':').next() == Some(name) {
+            return Ok(&tag[full.len()..]);
+        }
+        // What encrypts a file is said at its beginning.
+        if i > 100_000 {
+            break;
+        }
+    }
+    Err(damaged("it does not say how it is encrypted"))
+}
+
+fn attr<'a>(attrs: &'a str, name: &str) -> Result<&'a str, Error> {
+    let mut rest = attrs;
+    while let Some((key, more)) = rest.split_once('=') {
+        let more = more.trim_start();
+        let Some(quote) = more.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            break;
+        };
+        let Some((value, after)) = more[1..].split_once(quote) else {
+            break;
+        };
+        if key.trim() == name {
+            return Ok(value);
+        }
+        rest = after;
+    }
+    Err(damaged("it does not say how it is encrypted"))
+}
+
+impl<'a> Way<'a> {
+    fn read(attrs: &'a str) -> Result<Self, Error> {
+        let hash = match attr(attrs, "hashAlgorithm")? {
+            "SHA256" | "SHA-256" => Hash::Sha256,
+            "SHA384" | "SHA-384" => Hash::Sha384,
+            "SHA512" | "SHA-512" => Hash::Sha512,
+            other => {
+                let name: String = other.chars().take(20).collect();
+                return Err(Error::Unknown(format!(
+                    "it hashes with {name}; saving it again in a current Office helps"
+                )));
+            }
+        };
+        let cipher = attr(attrs, "cipherAlgorithm")?;
+        let chaining = attr(attrs, "cipherChaining")?;
+        if cipher != "AES" || chaining != "ChainingModeCBC" {
+            return Err(Error::Unknown("its cipher is not AES in CBC mode".into()));
+        }
+        let key = match attr(attrs, "keyBits")?.trim() {
+            "128" => 16,
+            "192" => 24,
+            "256" => 32,
+            _ => return Err(damaged("the length of its key is none AES knows")),
+        };
+        let salt = bytes(attr(attrs, "saltValue")?)?;
+        if salt.is_empty() || salt.len() > 65_536 {
+            return Err(damaged("its salt has an odd length"));
+        }
+        Ok(Self {
+            attrs,
+            hash,
+            key,
+            salt,
+        })
+    }
+
+    /// A value decrypted with a key and a start.
+    fn value(&self, attrs: &str, name: &str, key: &[u8], iv: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut b = bytes(attr(attrs, name)?)?;
+        decrypt(key, iv, &mut b)?;
+        Ok(b)
+    }
+}
+
+/// Opens a file that is encrypted with a password.
+pub fn unlock(file: &[u8], password: &str) -> Result<Vec<u8>, Error> {
+    let box_ = cfb::Container::open(file)?;
+    let Some(info) = box_.stream("EncryptionInfo")? else {
+        return Err(Error::NotLocked);
+    };
+    if info.len() < 8 || info[..4] != [4, 0, 4, 0] {
+        return Err(Error::Unknown(
+            "it has the form of Office 2007; saving it again in a current Office helps".into(),
+        ));
+    }
+    let xml = std::str::from_utf8(&info[8..])
+        .map_err(|_| damaged("it does not say how it is encrypted"))?;
+    let data = Way::read(element(xml, "keyData")?)?;
+    let door = Way::read(element(xml, "encryptedKey")?)?;
+    let spins: u32 = attr(door.attrs, "spinCount")?
+        .trim()
+        .parse()
+        .map_err(|_| damaged("it does not say how it is encrypted"))?;
+    if spins > MAX_SPINS {
+        return Err(Error::Unknown(format!(
+            "it hashes the password {spins} times; up to {MAX_SPINS} are followed"
+        )));
+    }
+    // No such file has an empty password or a longer one.
+    check(password).map_err(|_| Error::WrongPassword)?;
+
+    let stretched = stretch(door.hash, password, &door.salt, spins);
+    let door_iv = fit(door.salt.clone(), 16);
+    let behind = |name: &str, purpose: &[u8; 8]| {
+        let key = fit(door.hash.of(&[&stretched, purpose]), door.key);
+        door.value(door.attrs, name, &key, &door_iv)
+    };
+    let mut input = behind("encryptedVerifierHashInput", &FOR_INPUT)?;
+    input.truncate(door.salt.len());
+    let mut proof = behind("encryptedVerifierHashValue", &FOR_HASH)?;
+    proof.truncate(door.hash.size());
+    if proof != door.hash.of(&[&input]) {
+        return Err(Error::WrongPassword);
+    }
+    let mut key = behind("encryptedKeyValue", &FOR_KEY)?;
+    if key.len() < data.key {
+        return Err(damaged("its key is too short"));
+    }
+    key.truncate(data.key);
+
+    let mut content = box_
+        .stream("EncryptedPackage")?
+        .ok_or_else(|| damaged("it has no content"))?;
+    // Changed without the password, the seal does not fit any more.
+    let seal = element(xml, "dataIntegrity")?;
+    let sealed = |name: &str, purpose: &[u8; 8]| {
+        let iv = fit(data.hash.of(&[&data.salt, purpose]), 16);
+        let mut b = data.value(seal, name, &key, &iv)?;
+        b.truncate(data.hash.size());
+        Ok::<_, Error>(b)
+    };
+    let seal_key = sealed("encryptedHmacKey", &FOR_SEAL_KEY)?;
+    if sealed("encryptedHmacValue", &FOR_SEAL)? != data.hash.seal(&seal_key, &content) {
+        return Err(damaged("its content is not what was encrypted"));
+    }
+    let Some((head, body)) = content.split_at_mut_checked(8) else {
+        return Err(damaged("it has no content"));
+    };
+    let size = u64::from_le_bytes(head.try_into().expect("eight bytes"));
+    let whole = body.len() / 16 * 16;
+    let body = &mut body[..whole];
+    if size > whole as u64 {
+        return Err(damaged("its content is cut off"));
+    }
+    for (i, piece) in body.chunks_mut(PIECE).enumerate() {
+        let iv = fit(data.hash.of(&[&data.salt, &(i as u32).to_le_bytes()]), 16);
+        decrypt(&key, &iv, piece)?;
+    }
+    content.drain(..8);
+    content.truncate(size as usize);
+    Ok(content)
+}
+
+const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (0..3).fold(0u32, |n, i| {
+            n << 8 | u32::from(c.get(i).copied().unwrap_or(0))
+        });
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(char::from(LETTERS[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn bytes(text: &str) -> Result<Vec<u8>, Error> {
+    let bad = || damaged("a value in it cannot be read");
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut n, mut bits) = (0u32, 0);
+    for b in text.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        if b == b'=' {
+            break;
+        }
+        let v = LETTERS.iter().position(|l| *l == b).ok_or_else(bad)?;
+        n = n << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((n >> bits) as u8);
+            n &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RANDOM: [u8; 160] = {
+        let mut r = [0u8; 160];
+        let mut i = 0;
+        while i < 160 {
+            r[i] = (i * 37 % 256) as u8;
+            i += 1;
+        }
+        r
+    };
+
+    #[test]
+    fn a_file_is_opened_again() {
+        for size in [0, 1, 15, 16, 17, 4095, 4096, 4097, 100_000] {
+            let file: Vec<u8> = (0..size).map(|i| (i % 253) as u8).collect();
+            let locked = lock_with(&file, "Grüße 🔒", &RANDOM, 10).expect("locked");
+            assert!(is_locked(&locked) && !is_locked(&file));
+            assert!(
+                unlock(&locked, "Grüße 🔒").expect("opened") == file,
+                "{size}"
+            );
+            assert_eq!(unlock(&locked, "grüße 🔒"), Err(Error::WrongPassword));
+            assert_eq!(unlock(&locked, ""), Err(Error::WrongPassword));
+        }
+        assert_eq!(unlock(b"PK\x03\x04", "x"), Err(Error::NotLocked));
+        assert_eq!(lock(b"x", ""), Err(Error::BadPassword));
+        assert_eq!(lock(b"x", &"x".repeat(256)), Err(Error::BadPassword));
+        // The same file never gives the same bytes.
+        let twice = [lock(b"x", "a"), lock(b"x", "a")].map(|l| l.expect("locked"));
+        assert_ne!(twice[0], twice[1]);
+        assert_eq!(unlock(&twice[0], "a").expect("opened"), b"x");
+    }
+
+    #[test]
+    fn what_was_changed_is_not_opened() {
+        let file = vec![5u8; 50_000];
+        let locked = lock_with(&file, "a", &RANDOM, 10).expect("locked");
+        let at = locked
+            .windows(8)
+            .position(|w| w == 50_000u64.to_le_bytes())
+            .expect("the content");
+        for (i, bit) in [(at, 1), (at + 8, 1), (at + 40_000, 0x80)] {
+            let mut bad = locked.clone();
+            bad[i] ^= bit;
+            assert!(matches!(unlock(&bad, "a"), Err(Error::Damaged(_))), "{i}");
+        }
+        // Whatever is broken, nothing panics.
+        let mut seed = 7u32;
+        for _ in 0..5000 {
+            let mut bad = locked.clone();
+            for _ in 0..2 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let i = (seed >> 4) as usize % (bad.len() - 50_000);
+                let i = if i < at { i } else { i + 50_000 };
+                bad[i] = (seed >> 24) as u8;
+            }
+            if let Ok(open) = unlock(&bad, "a") {
+                assert!(open == file);
+            }
+        }
+    }
+
+    #[test]
+    fn letters_for_bytes() {
+        for (b, t) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+        ] {
+            assert_eq!(base64(b.as_bytes()), t);
+            assert_eq!(bytes(t).expect("bytes"), b.as_bytes());
+        }
+        assert!(bytes("Zm9*").is_err());
+    }
+
+    #[test]
+    fn a_file_cannot_ask_for_endless_work() {
+        let locked = lock_with(b"x", "a", &RANDOM, 10).expect("locked");
+        let text = b"spinCount=\"10\" saltSize=\"16\"";
+        let at = locked
+            .windows(text.len())
+            .position(|w| w == text)
+            .expect("the count");
+        let mut slow = locked.clone();
+        slow[at..at + text.len()].copy_from_slice(b"spinCount=\"4000000000\"      ");
+        assert!(matches!(unlock(&slow, "a"), Err(Error::Unknown(_))));
+    }
+}
