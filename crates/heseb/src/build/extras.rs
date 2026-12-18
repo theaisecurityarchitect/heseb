@@ -1069,28 +1069,7 @@ impl Builder<'_> {
                 self.sheets[si].sparklines.push(p);
             }
         }
-        if let Some(f) = &sheet.filter {
-            let path = format!("/sheets/{si}/filter");
-            match Range::parse(f.trim()).filter(|r| r.rows() < MAX_ROWS && r.cols() < MAX_COLS) {
-                Some(r) => {
-                    if let Some(t) = self.sheets[si].tables.iter().find(|t| t.range.overlaps(&r)) {
-                        let name = t.name.clone();
-                        self.err(
-                            &path,
-                            format!("the filter overlaps the table \"{name}\", which has its own"),
-                            None,
-                        );
-                    } else {
-                        self.sheets[si].filter = Some(r);
-                    }
-                }
-                None => self.err(
-                    &path,
-                    format!("\"{f}\" is not a range"),
-                    Some("write the range with its header row, such as \"A1:F200\"".into()),
-                ),
-            }
-        }
+        self.sheet_filter(si);
         self.sheets[si].print = self.print(si);
         if let Some(crate::model::ProtectSpec(Some(p))) = &sheet.protect {
             let path = format!("/sheets/{si}/protect");

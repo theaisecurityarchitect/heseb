@@ -360,7 +360,33 @@ then has a row or a column for each of them. `type` is `line`, `column` or
 ## Filters
 
 `"filter": "A1:F200"` puts filter buttons on the first row of a range that
-is not a table.
+is not a table. An object also says what the filter lets through:
+
+```json
+"filter": { "range": "A1:F200", "columns": {
+  "Region": { "only": ["East", "West"] },
+  "Amount": { "when": ">=", "value": 1000 },
+  "Day":    { "when": "between", "min": { "date": "2026-01-01" }, "max": { "date": "2026-03-31" } }
+} }
+```
+
+A column is named by its header in the first row of the range, or by its
+letter. It has either `only` or `when`:
+
+- `only` lists what is shown: texts as the cells show them, and numbers;
+  `null` stands for empty cells. Upper and lower case count as the same.
+- `when` is one of `=`, `<>`, `>`, `>=`, `<`, `<=` (with `value`: a number, a
+  text, or a date as `{ "date": "2026-03-01" }`), `between` and `not-between`
+  (with `min` and `max`), `contains`, `not-contains`, `begins-with`,
+  `not-begins-with`, `ends-with`, `not-ends-with` (with a text as `value`),
+  `blank` and `not-blank`. In a text, `*` and `?` mean themselves.
+
+A row is shown if it passes in every column. Heseb hides the other rows
+itself, also where the values come from formulas, so the file opens already
+filtered; in Excel the filter can be changed or cleared as usual. Let the
+range end with the last row of the content.
+
+Filters of tables are always open, and rows cannot be sorted yet.
 
 ## Printing
 

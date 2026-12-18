@@ -34,11 +34,13 @@ use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpe
 
 mod drawings;
 mod extras;
+mod filter;
 pub use drawings::{PlanImage, PlanTextBox};
 pub use extras::{
     Compare, CondRule, ICON_SETS, PROTECT_WORDS, PlanConditional, PlanPrint, PlanProtect,
     PlanSparkline, PlanValidation, ValidationRule,
 };
+pub use filter::{FilterOp, FilterRule, FilterValue, PlanFilter};
 
 /// The bounds a workbook has to stay within.
 #[derive(Debug, Clone)]
@@ -379,8 +381,9 @@ pub struct PlanSheet {
     pub conditional: Vec<PlanConditional>,
     /// Small charts in cells.
     pub sparklines: Vec<PlanSparkline>,
-    /// A range with filter buttons.
-    pub filter: Option<Range>,
+    /// A range with filter buttons, and what they let through. The rows
+    /// they hide are marked hidden in `rows`.
+    pub filter: Option<PlanFilter>,
     /// How the sheet is printed.
     pub print: PlanPrint,
     /// The protection of the sheet.
@@ -505,6 +508,7 @@ struct Builder<'a> {
     charts: usize,
     drawings: usize,
     picture_bytes: usize,
+    row_work: u64,
     files: &'a crate::files::Files,
     stripped: bool,
     link_style: u32,
@@ -563,6 +567,7 @@ pub fn build(
         charts: 0,
         drawings: 0,
         picture_bytes: 0,
+        row_work: 0,
         files,
         stripped: false,
         link_style: 0,
@@ -1653,10 +1658,32 @@ impl Builder<'_> {
                 );
                 continue;
             }
+            if !self.spend_rows(u64::from(b - a) + 1, &p) {
+                return;
+            }
             for r in a..=b {
                 self.sheets[si].rows.entry(r).or_default().height = Some(*h);
             }
         }
+    }
+
+    /// Counts work that goes row by row, such as heights for a span of
+    /// rows or a filter. All of it together is bounded by the limit for
+    /// cells, so that a short input cannot ask for endless work.
+    fn spend_rows(&mut self, n: u64, path: &str) -> bool {
+        self.row_work = self.row_work.saturating_add(n);
+        if self.row_work > self.limits.cells {
+            self.err(
+                path,
+                format!(
+                    "row heights and filters together touch more than {} rows",
+                    self.limits.cells
+                ),
+                Some("give heights and filters only for the rows that hold something".into()),
+            );
+            return false;
+        }
+        true
     }
 
     fn origin(&mut self, at: Option<&str>, path: &str) -> Option<CellRef> {

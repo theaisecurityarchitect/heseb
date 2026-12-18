@@ -13,8 +13,8 @@ use crate::model::{ErrorStyle, SparkKind, When};
 
 use crate::addr::Range;
 use crate::build::{
-    ChartRange, Content, Plan, PlanChart, PlanLink, PlanSeries, PlanSheet, PlanTable, PlanTextBox,
-    SeriesName,
+    ChartRange, Content, FilterOp, FilterRule, FilterValue, Plan, PlanChart, PlanLink, PlanSeries,
+    PlanSheet, PlanTable, PlanTextBox, SeriesName,
 };
 use crate::color::Color;
 use crate::formula::Value;
@@ -1061,6 +1061,42 @@ impl Writer<'_> {
     }
 }
 
+fn custom_filter(
+    cond: xl::FilterCondition,
+    (op, value): &(FilterOp, FilterValue),
+) -> xl::FilterCondition {
+    use xl::FilterCriteria as C;
+    let criteria = match op {
+        FilterOp::Equal => C::EqualTo,
+        FilterOp::NotEqual => C::NotEqualTo,
+        FilterOp::Greater => C::GreaterThan,
+        FilterOp::GreaterEqual => C::GreaterThanOrEqualTo,
+        FilterOp::Less => C::LessThan,
+        FilterOp::LessEqual => C::LessThanOrEqualTo,
+        FilterOp::Contains => C::Contains,
+        FilterOp::NotContains => C::DoesNotContain,
+        FilterOp::Begins => C::BeginsWith,
+        FilterOp::NotBegins => C::DoesNotBeginWith,
+        FilterOp::Ends => C::EndsWith,
+        FilterOp::NotEnds => C::DoesNotEndWith,
+    };
+    match value {
+        FilterValue::Number(n) => cond.add_custom_filter(criteria, *n),
+        FilterValue::Text(t) => {
+            // In a filter * and ? stand for any text; here they are meant
+            // as they are written.
+            let mut literal = String::with_capacity(t.len());
+            for ch in t.chars() {
+                if matches!(ch, '*' | '?' | '~') {
+                    literal.push('~');
+                }
+                literal.push(ch);
+            }
+            cond.add_custom_filter(criteria, literal.as_str())
+        }
+    }
+}
+
 fn text_box(t: &PlanTextBox) -> xl::Shape {
     let mut shape = xl::Shape::textbox()
         .set_text(&t.text)
@@ -1520,8 +1556,37 @@ impl Writer<'_> {
                 )?;
             }
         }
-        if let Some(f) = s.filter {
+        if let Some(filter) = &s.filter {
+            let f = filter.range;
             ws.autofilter(f.r1, f.c1 as u16, f.r2, f.c2 as u16)?;
+            // The plan has already hidden the rows that do not pass.
+            ws.filter_automatic_off();
+            for (col, rule) in &filter.columns {
+                let mut cond = xl::FilterCondition::new();
+                match rule {
+                    FilterRule::List { values, blanks } => {
+                        for v in values {
+                            cond = cond.add_list_filter(v.as_str());
+                        }
+                        if *blanks {
+                            cond = cond.add_list_blanks_filter();
+                        }
+                    }
+                    FilterRule::NotBlank => {
+                        cond = cond.add_custom_filter(xl::FilterCriteria::NotEqualTo, " ");
+                    }
+                    FilterRule::Custom { first, second, or } => {
+                        cond = custom_filter(cond, first);
+                        if let Some(second) = second {
+                            cond = custom_filter(cond, second);
+                            if *or {
+                                cond = cond.add_custom_boolean_or();
+                            }
+                        }
+                    }
+                }
+                ws.filter_column(*col as u16, &cond)?;
+            }
         }
         let p = &s.print;
         match p.landscape {

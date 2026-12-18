@@ -31,7 +31,8 @@ An item is ticked when it works, is tested and is documented.
 
 ## 4. Working with data
 - [x] Tables with filters, totals, striping; filter buttons on ranges
-- [ ] Filters with their conditions set, and sorting
+- [x] Filters on ranges with their conditions set, and the rows hidden
+- [ ] Filters of tables with conditions; sorting
 - [x] Frozen panes, zoom
 - [ ] Split views
 - [x] Data validation: lists, ranges, messages

@@ -680,3 +680,64 @@ fn pictures_and_text_boxes_are_bounded() {
     assert!(!d.contains('\u{0}') && !d.contains('\u{7}'));
     assert!(d.contains("descr=\"&quot;&gt;&lt;x\""), "{d}");
 }
+
+#[test]
+fn work_by_rows_is_bounded() {
+    // A few bytes that ask for a height on every row of many sheets, or
+    // for a filter over a million rows in many columns.
+    let limits = Limits {
+        cells: 200_000,
+        ..Limits::default()
+    };
+    let start = Instant::now();
+    let spans: Vec<String> = (0..50)
+        .map(|i| format!(r#""{}:{}": 20"#, i * 10 + 1, i * 10 + 100_000))
+        .collect();
+    let p = problems(
+        &sheet(&format!(r#""row_heights": {{ {} }}"#, spans.join(","))),
+        &limits,
+    );
+    assert!(p.contains("touch more than 200000 rows"), "{p}");
+
+    let columns: Vec<String> = (0..200)
+        .map(|i| {
+            let mut n = i;
+            let mut name = String::new();
+            loop {
+                name.insert(0, (b'A' + (n % 26) as u8) as char);
+                if n < 26 {
+                    break;
+                }
+                n = n / 26 - 1;
+            }
+            format!(r#""{name}": {{ "when": "blank" }}"#)
+        })
+        .collect();
+    let p = problems(
+        &sheet(&format!(
+            r#""cells": {{ "A1": "h", "A1048576": 1 }}, "filter": {{ "range": "A1:GR1048576", "columns": {{ {} }} }}"#,
+            columns.join(",")
+        )),
+        &limits,
+    );
+    assert!(p.contains("touch more than 200000 rows"), "{p}");
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+
+    // A filter far beyond the content is fine and quick: rows without
+    // content are not walked.
+    let r = heseb::render(
+        &sheet(r#""rows": [["h"], [1], [2]], "filter": { "range": "A1:A1048576", "columns": { "h": { "when": ">", "value": 1 } } }"#),
+        &Limits::default(),
+    )
+    .expect("a workbook");
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(
+        r.warnings[0]
+            .message
+            .contains("empty rows below are not hidden")
+    );
+}

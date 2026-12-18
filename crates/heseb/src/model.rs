@@ -891,6 +891,57 @@ object! {
     required(kind)
 }
 
+object! {
+    /// What a filter lets through in one column. Give "only", or "when".
+    pub struct FilterColumn {
+        /// The values to show: texts as the cells show them, and numbers. null stands for empty cells.
+        pub only: Option<Vec<Value>>,
+        /// A condition: "=", "<>", ">", ">=", "<", "<=" (with "value"), "between", "not-between" (with "min" and "max"), "contains", "not-contains", "begins-with", "not-begins-with", "ends-with", "not-ends-with" (with a text as "value"), "blank", "not-blank".
+        pub when: Option<String>,
+        /// The value of the condition: a number, a text, or a date as { "date": "2026-03-01" }.
+        pub value: Option<Value>,
+        /// The lower bound of "between" and "not-between".
+        pub min: Option<Value>,
+        /// The upper bound of "between" and "not-between".
+        pub max: Option<Value>,
+    }
+}
+
+object! {
+    /// A filter on a range, with what it lets through.
+    pub struct Filter {
+        /// The range with its header row, such as "A1:F200".
+        pub range: String,
+        /// What is shown, by column: the header of the column or its letter, and the condition.
+        pub columns: BTreeMap<String, FilterColumn>,
+    }
+    required(range)
+}
+
+/// A filter: a range, or an object with conditions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterSpec(pub Filter);
+
+impl Decode for FilterSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self(Filter {
+                range: s.clone(),
+                columns: BTreeMap::new(),
+            })),
+            Value::Object(_) => Filter::decode(v, cx).map(Self),
+            _ => {
+                cx.expected("a range or an object", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "string" }, Filter::schema(defs)] })
+    }
+}
+
 /// A colour, or `false` for none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paint {
@@ -1036,7 +1087,7 @@ object! {
         /// Small charts inside cells.
         pub sparklines: Vec<Sparkline>,
         /// A range with filter buttons in its first row, such as "A1:F200". Tables have their own.
-        pub filter: Option<String>,
+        pub filter: Option<FilterSpec>,
         /// How the sheet is printed.
         pub print: Print,
         /// Whether the sheet is protected: true, or { password, allow }. Cells with "locked": false stay open.

@@ -698,3 +698,157 @@ fn a_chart_workbook_for_other_documents() {
     assert!(strings.contains("Sales &amp; more") && strings.contains("&lt;Mar&gt;"));
     assert!(strings.contains("<t>007</t>"));
 }
+
+/// A sheet of five rows under a header, with a filter, and the rows the
+/// filter hides.
+fn filtered(columns: &str) -> (String, Vec<u32>) {
+    let json = format!(
+        r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [
+            ["Region", "Item", "Amount", "Day", "Note"],
+            ["East", "Apple", 100, {{ "date": "2026-03-01" }}, "50% off*"],
+            ["West", "Pear", {{ "value": 250.5, "format": "#,##0.00" }}, {{ "date": "2026-03-10" }}, "none"],
+            ["north", "Plum", {{ "formula": "=C2*3" }}, {{ "date": "2026-04-02" }}, "50% offer"],
+            [" EAST ", null, 20, {{ "date": "2026-04-20" }}, null],
+            [null, "Fig", "n/a", null, "x"]
+        ], "filter": {{ "range": "A1:E6", "columns": {columns} }} }}] }}"##
+    );
+    let r = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{columns}: {e}"));
+    assert!(r.warnings.is_empty(), "{columns}: {:?}", r.warnings);
+    let p = parts(&r.xlsx);
+    let s = p["xl/worksheets/sheet1.xml"].clone();
+    let hidden = (1..=6)
+        .filter(|n| {
+            let open = format!("<row r=\"{n}\"");
+            let at = s.find(&open).unwrap_or_else(|| panic!("row {n}"));
+            let tag = &s[at..at + s[at..].find('>').expect("a tag end")];
+            tag.contains("hidden=\"1\"")
+        })
+        .collect();
+    assert!(p["xl/workbook.xml"].contains("_xlnm._FilterDatabase"));
+    let from = s.find("<autoFilter").expect("a filter");
+    let to = s.find("</autoFilter>").expect("a filter with rules") + 13;
+    (s[from..to].to_owned(), hidden)
+}
+
+#[test]
+fn filters_with_conditions() {
+    // A list: case and spaces around do not count; null is the empty cell.
+    let (f, hidden) = filtered(r#"{ "Region": { "only": ["east", null] } }"#);
+    assert_eq!(hidden, [3, 4]);
+    assert!(f.starts_with("<autoFilter ref=\"A1:E6\">"), "{f}");
+    assert!(
+        f.contains(
+            "<filterColumn colId=\"0\"><filters blank=\"1\"><filter val=\"east\"/></filters>"
+        ),
+        "{f}"
+    );
+    // Numbers: also the result of a formula counts; a text is no number.
+    let (f, hidden) = filtered(r#"{ "amount": { "when": ">=", "value": 100 } }"#);
+    assert_eq!(hidden, [5, 6]);
+    assert!(
+        f.contains("<filterColumn colId=\"2\"><customFilters><customFilter operator=\"greaterThanOrEqual\" val=\"100\"/>"),
+        "{f}"
+    );
+    // A number in a list is kept as the cell shows it.
+    let (f, hidden) = filtered(r#"{ "C": { "only": [250.5, 300] } }"#);
+    assert_eq!(hidden, [2, 5, 6]);
+    assert!(
+        f.contains("<filter val=\"250.50\"/><filter val=\"300\"/>"),
+        "{f}"
+    );
+    // Dates are numbers.
+    let (f, hidden) = filtered(
+        r#"{ "Day": { "when": "between", "min": { "date": "2026-03-05" }, "max": { "date": "2026-04-02" } } }"#,
+    );
+    assert_eq!(hidden, [2, 5, 6]);
+    assert!(
+        f.contains("<customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"46086\"/><customFilter operator=\"lessThanOrEqual\" val=\"46114\"/>"),
+        "{f}"
+    );
+    let (f, hidden) = filtered(r#"{ "Amount": { "when": "not-between", "min": 50, "max": 260 } }"#);
+    assert_eq!(hidden, [2, 3, 6]);
+    assert!(
+        f.contains("<customFilters><customFilter operator=\"lessThan\" val=\"50\"/><customFilter operator=\"greaterThan\" val=\"260\"/>"),
+        "{f}"
+    );
+    // Texts: * and ? are meant as written.
+    let (f, hidden) = filtered(r#"{ "Note": { "when": "contains", "value": "% OFF*" } }"#);
+    assert_eq!(hidden, [3, 4, 5, 6]);
+    assert!(f.contains("<customFilter val=\"*% off~**\"/>"), "{f}");
+    let (_, hidden) = filtered(r#"{ "Note": { "when": "begins-with", "value": "50" } }"#);
+    assert_eq!(hidden, [3, 5, 6]);
+    let (_, hidden) = filtered(r#"{ "B": { "when": "not-ends-with", "value": "m" } }"#);
+    assert_eq!(hidden, [4]);
+    let (_, hidden) = filtered(r#"{ "Region": { "when": "<>", "value": "east" } }"#);
+    assert_eq!(hidden, [2, 5]);
+    // Empty cells.
+    let (f, hidden) = filtered(r#"{ "Item": { "when": "not-blank" } }"#);
+    assert_eq!(hidden, [5]);
+    assert!(
+        f.contains("<customFilter operator=\"notEqual\" val=\" \"/>"),
+        "{f}"
+    );
+    let (f, hidden) = filtered(r#"{ "Item": { "when": "blank" } }"#);
+    assert_eq!(hidden, [2, 3, 4, 6]);
+    assert!(f.contains("<filters blank=\"1\"/>"), "{f}");
+    // Several columns: a row has to pass all of them.
+    let (f, hidden) =
+        filtered(r#"{ "Region": { "only": ["East"] }, "Amount": { "when": "<", "value": 50 } }"#);
+    assert_eq!(hidden, [2, 3, 4, 6]);
+    assert!(f.find("colId=\"0\"").expect("first") < f.find("colId=\"2\"").expect("second"));
+}
+
+#[test]
+fn filters_that_are_turned_down() {
+    let problems = |filter: &str| -> String {
+        let json = format!(
+            r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [["Region", "Amount", "Amount"], ["East", 1, 2]],
+                "filter": {filter} }}] }}"##
+        );
+        match heseb::render(&json, &Limits::default()) {
+            Ok(_) => panic!("expected problems for {filter}"),
+            Err(e) => e.to_string(),
+        }
+    };
+    let col = |c: &str| problems(&format!(r#"{{ "range": "A1:C2", "columns": {c} }}"#));
+    let p = col(r#"{ "Regoin": { "only": ["East"] } }"#);
+    assert!(
+        p.contains("/sheets/0/filter/columns/Regoin") && p.contains("region"),
+        "{p}"
+    );
+    let p = col(r#"{ "Amount": { "only": [1] } }"#);
+    assert!(p.contains("several columns") && p.contains("letter"), "{p}");
+    let p = col(r#"{ "D": { "only": [1] } }"#);
+    assert!(p.contains("no column \"D\""), "{p}");
+    let p = col(r#"{ "A": { "only": ["East"] }, "Region": { "when": "blank" } }"#);
+    assert!(p.contains("named twice"), "{p}");
+    let p = col(r#"{ "A": { "only": ["East"], "when": "blank" } }"#);
+    assert!(p.contains("one of the two"), "{p}");
+    let p = col(r#"{ "A": {} }"#);
+    assert!(p.contains("one of the two"), "{p}");
+    let p = col(r#"{ "A": { "only": [] } }"#);
+    assert!(p.contains("from 1 to 10000 values"), "{p}");
+    let p = col(r#"{ "A": { "when": "contain", "value": "x" } }"#);
+    assert!(
+        p.contains("is not a condition") && p.contains("contains"),
+        "{p}"
+    );
+    let p = col(r#"{ "B": { "when": "between", "min": 1 } }"#);
+    assert!(p.contains("\"min\" and \"max\""), "{p}");
+    let p = col(r#"{ "B": { "when": "between", "min": 5, "max": 1 } }"#);
+    assert!(p.contains("greater than"), "{p}");
+    let p = col(r#"{ "B": { "when": ">" } }"#);
+    assert!(p.contains("needs a \"value\""), "{p}");
+    let p = col(r#"{ "B": { "when": "blank", "value": 1 } }"#);
+    assert!(p.contains("takes no \"value\""), "{p}");
+    let p = col(r#"{ "B": { "when": "contains", "value": 5 } }"#);
+    assert!(p.contains("compares with a text"), "{p}");
+    let p = col(r#"{ "B": { "when": "=", "value": [1] } }"#);
+    assert!(p.contains("a number, a text or a date"), "{p}");
+    let p = problems(r#"{ "range": "nowhere" }"#);
+    assert!(p.contains("is not a range"), "{p}");
+    let p = problems(r#"{ "columns": {} }"#);
+    assert!(p.contains("range"), "{p}");
+    let p = problems("7");
+    assert!(p.contains("a range or an object"), "{p}");
+}
