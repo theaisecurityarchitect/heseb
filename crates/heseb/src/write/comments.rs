@@ -22,7 +22,10 @@ fn id(words: &[&str]) -> String {
                 *half = (*half ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
-        *half ^= *half >> 29;
+        // Words that differ in one letter give numbers that differ all over.
+        *half = (*half ^ (*half >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        *half = (*half ^ (*half >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        *half ^= *half >> 33;
     }
     let [a, b] = halves;
     format!(
@@ -227,4 +230,21 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
     let xml = before_end(&pkg.read_text(part)?, &types)?;
     pkg.write(part, xml.into_bytes());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_made_once() {
+        let mut seen = std::collections::HashSet::new();
+        for row in 0..20_000 {
+            let new = comment_id(0, CellRef::new(row, 0), 0);
+            assert_eq!(new.len(), 38);
+            assert!(seen.insert(new));
+        }
+        assert_eq!(id(&["a", "b"]), id(&["a", "b"]));
+        assert_ne!(id(&["a", "b"]), id(&["ab", ""]));
+    }
 }
