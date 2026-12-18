@@ -1,0 +1,1170 @@
+//! The workbook model: what a workbook written in JSON may contain.
+//!
+//! This is the JSON as it was written, checked for shape only. Where things
+//! stand on the sheets, what styles come out and what formulas give is worked
+//! out in [`crate::build`].
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::color::Color;
+use crate::decode::{Cx, Decode, Defs, OneOrMany, decode_object, suggest};
+use crate::style::StyleProps;
+use crate::{keyword, object};
+
+/// The version of the format this build reads.
+pub const FORMAT_VERSION: u32 = 1;
+
+object! {
+    /// Information about the workbook, stored in the file.
+    pub struct Info {
+        /// The title.
+        pub title: Option<String>,
+        /// The authors.
+        pub author: OneOrMany<String>,
+        /// What the workbook is about.
+        pub subject: Option<String>,
+        /// Keywords.
+        pub keywords: OneOrMany<String>,
+        /// A comment.
+        pub comment: Option<String>,
+        /// The company.
+        pub company: Option<String>,
+        /// The manager.
+        pub manager: Option<String>,
+        /// The category.
+        pub category: Option<String>,
+        /// The status, such as "Draft".
+        pub status: Option<String>,
+        /// The date the workbook was made, as "2026-01-31" or "2026-01-31T12:00:00Z". Without it a fixed date is stored, so that the same input gives the same file.
+        pub date: Option<String>,
+        /// Further properties by name: texts, numbers, booleans.
+        pub custom: BTreeMap<String, Value>,
+    }
+}
+
+/// A link from a cell.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Link {
+    /// Where it leads: an address starting with https://, http:// or mailto:, or a place in the workbook such as "#Budget!A1".
+    pub to: String,
+    /// The text shown when the pointer rests on the cell.
+    pub tip: Option<String>,
+}
+
+impl Decode for Link {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self {
+                to: s.clone(),
+                tip: None,
+            }),
+            Value::Object(map) => {
+                let mut out = Self::default();
+                let mut has_to = false;
+                for (k, fv) in map {
+                    match k.as_str() {
+                        "to" => {
+                            if let Some(s) = cx.key(k, |cx| String::decode(fv, cx)) {
+                                out.to = s;
+                                has_to = true;
+                            }
+                        }
+                        "tip" => out.tip = cx.key(k, |cx| String::decode(fv, cx)),
+                        _ => cx.key(k, |cx| {
+                            cx.error(
+                                format!("unknown property \"{k}\" in a link"),
+                                suggest(k, &["to", "tip"]),
+                            );
+                        }),
+                    }
+                }
+                if !has_to {
+                    cx.error("a link needs the property \"to\"", None);
+                    return None;
+                }
+                Some(out)
+            }
+            _ => {
+                cx.expected("a link", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "A link: an address such as \"https://example.org\" or \"mailto:a@example.org\", a place in the workbook such as \"#Budget!A1\", or { to, tip }.",
+            "anyOf": [
+                { "type": "string" },
+                { "type": "object", "properties": { "to": { "type": "string" }, "tip": { "type": "string" } }, "required": ["to"] }
+            ]
+        })
+    }
+}
+
+object! {
+    /// A piece of text with its own font inside a cell.
+    pub struct Run {
+        /// The text.
+        pub text: String,
+        /// The font family.
+        pub font: Option<String>,
+        /// The font size in points.
+        pub size: Option<crate::style::Points>,
+        /// Whether the text is bold.
+        pub bold: Option<bool>,
+        /// Whether the text is italic.
+        pub italic: Option<bool>,
+        /// A line under the text.
+        pub underline: Option<crate::style::UnderlineSpec>,
+        /// Whether the text is struck through.
+        pub strike: Option<bool>,
+        /// Text set above or below the line.
+        pub script: Option<crate::style::Script>,
+        /// The colour of the text.
+        pub color: Option<Color>,
+    }
+    required(text)
+}
+
+/// A piece of rich text: a plain text or a run with its own font.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunSpec(pub Run);
+
+impl Decode for RunSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self(Run {
+                text: s.clone(),
+                ..Run::default()
+            })),
+            _ => Run::decode(v, cx).map(Self),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "string" }, Run::schema(defs)] })
+    }
+}
+
+object! {
+    /// A cell written as an object. It has at most one content: a value, a
+    /// formula, a date, a time, a duration, an error or rich text.
+    pub struct Cell {
+        /// The value: a text, a number or true or false. A text that starts with = stays text.
+        pub value: Option<Value>,
+        /// A formula as in Excel in English, such as "=SUM(B2:B9)". Arguments are separated by commas and numbers use a point. The leading = may be left out.
+        pub formula: Option<String>,
+        /// A date as "2026-01-31".
+        pub date: Option<String>,
+        /// A time of day as "14:30" or "14:30:15".
+        pub time: Option<String>,
+        /// A date with a time as "2026-01-31T14:30".
+        pub datetime: Option<String>,
+        /// A length of time as "1:30" (hours and minutes), "36:00:00", "90m", "1.5h" or "PT1H30M".
+        pub duration: Option<String>,
+        /// An error value such as "#N/A".
+        pub error: Option<String>,
+        /// Text in pieces with their own fonts.
+        pub rich: Option<Vec<RunSpec>>,
+        /// A link that opens when the cell is clicked.
+        pub link: Option<Link>,
+        /// A note attached to the cell.
+        pub note: Option<String>,
+        /// A named style, or several; later ones win.
+        pub style: OneOrMany<String>,
+        /// How many columns the cell spans; the cells are merged.
+        pub colspan: u32 = 1,
+        /// How many rows the cell spans; the cells are merged.
+        pub rowspan: u32 = 1,
+    }
+    flatten(props: StyleProps)
+}
+
+/// A cell: nothing, a plain value, or an object.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum CellSpec {
+    /// No content and no style: the cell is left alone.
+    #[default]
+    Empty,
+    /// A plain value.
+    Value(Value),
+    /// An object.
+    Full(Box<Cell>),
+}
+
+impl Decode for CellSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Null => Some(Self::Empty),
+            Value::String(_) | Value::Bool(_) => Some(Self::Value(v.clone())),
+            Value::Number(n) => {
+                if n.as_f64().is_some_and(f64::is_finite) {
+                    Some(Self::Value(v.clone()))
+                } else {
+                    cx.expected("a number a cell can hold", v);
+                    None
+                }
+            }
+            Value::Object(_) => decode_object::<Cell>(v, cx).map(|c| Self::Full(Box::new(c))),
+            Value::Array(_) => {
+                cx.error(
+                    "a cell cannot be an array",
+                    Some("a row is an array of cells; a cell is a value or an object".into()),
+                );
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({
+            "description": "A cell: null for none, a text, a number, true or false, or an object with a value or a formula and its looks.",
+            "anyOf": [{ "type": "null" }, { "type": "string" }, { "type": "number" }, { "type": "boolean" }, Cell::schema(defs)]
+        })
+    }
+}
+
+object! {
+    /// A row written as an object.
+    pub struct Row {
+        /// The cells, from the left.
+        pub cells: Vec<CellSpec>,
+        /// The height in points.
+        pub height: Option<f64>,
+        /// Whether the row is hidden.
+        pub hidden: bool,
+        /// The outline level, from 0 to 7, for grouping.
+        pub level: u8,
+        /// Whether the group the row belongs to is closed.
+        pub collapsed: bool,
+        /// A named style for the whole row, or several.
+        pub style: OneOrMany<String>,
+    }
+    flatten(props: StyleProps)
+}
+
+/// A row: an array of cells, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowSpec {
+    /// The row.
+    pub row: Row,
+    /// Whether it was written as a plain array of cells.
+    pub short: bool,
+}
+
+impl Decode for RowSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Array(_) => Vec::<CellSpec>::decode(v, cx).map(|cells| Self {
+                row: Row {
+                    cells,
+                    ..Row::default()
+                },
+                short: true,
+            }),
+            Value::Null => Some(Self {
+                row: Row::default(),
+                short: true,
+            }),
+            _ => Row::decode(v, cx).map(|row| Self { row, short: false }),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({
+            "description": "A row: an array of cells, null for an empty row, or an object with cells, height and style.",
+            "anyOf": [{ "type": "array", "items": CellSpec::schema(defs) }, { "type": "null" }, Row::schema(defs)]
+        })
+    }
+}
+
+/// The width of a column.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Width {
+    /// As wide as the content needs.
+    #[default]
+    Auto,
+    /// In characters of the default font, as Excel counts widths.
+    Chars(f64),
+}
+
+impl Decode for Width {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) if s == "auto" => Some(Self::Auto),
+            Value::Number(n) => match n.as_f64() {
+                Some(w) if (0.0..=255.0).contains(&w) => Some(Self::Chars(w)),
+                _ => {
+                    cx.error("a column width is from 0 to 255 characters", None);
+                    None
+                }
+            },
+            _ => {
+                cx.expected("a width in characters, or \"auto\"", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "A column width in characters of the default font, from 0 to 255, or \"auto\" to fit the content.",
+            "anyOf": [{ "type": "number", "minimum": 0, "maximum": 255 }, { "const": "auto" }]
+        })
+    }
+}
+
+object! {
+    /// A column written as an object.
+    pub struct Column {
+        /// The width in characters, or "auto" to fit the content.
+        pub width: Option<Width>,
+        /// Whether the column is hidden.
+        pub hidden: bool,
+        /// The outline level, from 0 to 7, for grouping.
+        pub level: u8,
+        /// Whether the group the column belongs to is closed.
+        pub collapsed: bool,
+        /// A named style for the whole column, or several.
+        pub style: OneOrMany<String>,
+    }
+    flatten(props: StyleProps)
+}
+
+/// A column: a width, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnSpec(pub Column);
+
+impl Decode for ColumnSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Null => Some(Self(Column::default())),
+            Value::Number(_) | Value::String(_) => Width::decode(v, cx).map(|w| {
+                Self(Column {
+                    width: Some(w),
+                    ..Column::default()
+                })
+            }),
+            _ => Column::decode(v, cx).map(Self),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [Width::schema(defs), { "type": "null" }, Column::schema(defs)] })
+    }
+}
+
+/// The columns of a sheet: a list from the first column on, or an object by
+/// column letters such as "A" and "C:E".
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Columns {
+    /// Nothing said.
+    #[default]
+    None,
+    /// From the first column on.
+    List(Vec<ColumnSpec>),
+    /// By letters.
+    Map(BTreeMap<String, ColumnSpec>),
+}
+
+impl Decode for Columns {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Array(_) => Vec::<ColumnSpec>::decode(v, cx).map(Self::List),
+            Value::Object(_) => BTreeMap::<String, ColumnSpec>::decode(v, cx).map(Self::Map),
+            _ => {
+                cx.expected("a list of columns, or an object by column letters", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let c = ColumnSpec::schema(defs);
+        json!({
+            "description": "The columns: a list from the first column on, or an object by column letters such as \"A\" and \"C:E\".",
+            "anyOf": [{ "type": "array", "items": c }, { "type": "object", "additionalProperties": c }]
+        })
+    }
+}
+
+/// Rows and columns that stay in place while the rest scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Freeze {
+    /// How many rows at the top stay.
+    pub rows: u32,
+    /// How many columns at the left stay.
+    pub columns: u32,
+}
+
+impl Decode for Freeze {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => match crate::addr::CellRef::parse(s) {
+                Some(c) => Some(Self {
+                    rows: c.row,
+                    columns: c.col,
+                }),
+                None => {
+                    cx.error(
+                        format!("\"{s}\" is not a cell"),
+                        Some("name the first cell that scrolls: \"A2\" keeps the first row, \"B2\" the first row and the first column".into()),
+                    );
+                    None
+                }
+            },
+            Value::Object(map) => {
+                let mut out = Self::default();
+                for (k, fv) in map {
+                    match k.as_str() {
+                        "rows" => out.rows = cx.key(k, |cx| u32::decode(fv, cx)).unwrap_or(0),
+                        "columns" => out.columns = cx.key(k, |cx| u32::decode(fv, cx)).unwrap_or(0),
+                        _ => cx.key(k, |cx| {
+                            cx.error(
+                                format!("unknown property \"{k}\" in freeze"),
+                                suggest(k, &["rows", "columns"]),
+                            );
+                        }),
+                    }
+                }
+                Some(out)
+            }
+            _ => {
+                cx.expected("a cell such as \"A2\", or { rows, columns }", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "What stays in place while the rest scrolls: the first cell that scrolls, such as \"A2\" for a fixed first row, or { rows, columns }.",
+            "anyOf": [
+                { "type": "string" },
+                { "type": "object", "properties": { "rows": { "type": "integer", "minimum": 0 }, "columns": { "type": "integer", "minimum": 0 } } }
+            ]
+        })
+    }
+}
+
+keyword! {
+    /// What a totals row calculates for a column.
+    pub enum TotalFn {
+        Sum = "sum",
+        Average = "average",
+        Count = "count",
+        CountNumbers = "count-numbers",
+        Min = "min",
+        Max = "max",
+        StdDev = "stddev",
+        Var = "var",
+    }
+}
+
+impl TotalFn {
+    /// The number of the function in `SUBTOTAL`, leaving out hidden rows.
+    pub const fn subtotal_code(self) -> u32 {
+        match self {
+            Self::Average => 101,
+            Self::CountNumbers => 102,
+            Self::Count => 103,
+            Self::Max => 104,
+            Self::Min => 105,
+            Self::StdDev => 107,
+            Self::Sum => 109,
+            Self::Var => 110,
+        }
+    }
+}
+
+object! {
+    /// A column of a table.
+    pub struct TableColumn {
+        /// The header of the column. Formulas use it: Sales[Amount].
+        pub name: String,
+        /// The key of the value in rows written as objects, or in supplied data. By default the name.
+        pub field: Option<String>,
+        /// A formula for every row of the column, such as "=[@Qty]*[@Price]".
+        pub formula: Option<String>,
+        /// What the totals row shows: "sum", "average", "count", "count-numbers", "min", "max", "stddev", "var".
+        pub total: Option<TotalFn>,
+        /// A text in the totals row, such as "Total".
+        pub total_label: Option<String>,
+        /// A formula of your own in the totals row.
+        pub total_formula: Option<String>,
+        /// The width of the column in characters, or "auto".
+        pub width: Option<Width>,
+        /// A named style for the cells of the column, or several.
+        pub style: OneOrMany<String>,
+        /// A named style for the header cell, or several.
+        pub header_style: OneOrMany<String>,
+    }
+    flatten(props: StyleProps)
+    required(name)
+}
+
+/// A column of a table: its name, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableColumnSpec(pub TableColumn);
+
+impl Decode for TableColumnSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self(TableColumn {
+                name: s.clone(),
+                ..TableColumn::default()
+            })),
+            _ => TableColumn::decode(v, cx).map(Self),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "string" }, TableColumn::schema(defs)] })
+    }
+}
+
+/// A row of a table: cells in the order of the columns, or an object by
+/// column name.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableRow {
+    /// In the order of the columns.
+    List(Vec<CellSpec>),
+    /// By the name of the column, or by its field.
+    Map(BTreeMap<String, CellSpec>),
+}
+
+impl Decode for TableRow {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Array(_) => Vec::<CellSpec>::decode(v, cx).map(Self::List),
+            Value::Object(_) => BTreeMap::<String, CellSpec>::decode(v, cx).map(Self::Map),
+            _ => {
+                cx.expected("a row: an array of cells, or an object by column name", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        let c = CellSpec::schema(defs);
+        json!({
+            "description": "A row of a table: cells in the order of the columns, or an object by column name.",
+            "anyOf": [{ "type": "array", "items": c }, { "type": "object", "additionalProperties": c }]
+        })
+    }
+}
+
+object! {
+    /// A table: a header, rows of data and, if wanted, totals. Excel shows
+    /// it with filters and stripes, and formulas can name its columns.
+    pub struct Table {
+        /// The name, used in formulas: Sales[Amount]. Letters, digits and underscores; it starts with a letter. By default Table1, Table2 and so on.
+        pub name: Option<String>,
+        /// The top left cell. By default below what the sheet already holds.
+        pub at: Option<String>,
+        /// The columns.
+        pub columns: Vec<TableColumnSpec>,
+        /// The rows of data.
+        pub rows: Vec<TableRow>,
+        /// The name of supplied data to take the rows from, instead of "rows".
+        pub from: Option<String>,
+        /// Whether a totals row is shown. By default it is when a column has a total.
+        pub totals: Option<bool>,
+        /// Whether the header row is shown.
+        pub header: bool = true,
+        /// The look: "light1" to "light21", "medium1" to "medium28", "dark1" to "dark11", or "none".
+        pub style: Option<String>,
+        /// Whether rows are striped.
+        pub banded_rows: bool = true,
+        /// Whether columns are striped.
+        pub banded_columns: bool,
+        /// Whether the first column stands out.
+        pub first_column: bool,
+        /// Whether the last column stands out.
+        pub last_column: bool,
+        /// Whether the header has filter buttons.
+        pub filter: bool = true,
+    }
+    required(columns)
+}
+
+keyword! {
+    /// The kind of a chart.
+    pub enum ChartKind {
+        Column = "column",
+        Bar = "bar",
+        Line = "line",
+        Area = "area",
+        Pie = "pie",
+        Doughnut = "doughnut",
+        Scatter = "scatter",
+        Radar = "radar",
+        Stock = "stock",
+    }
+}
+
+/// How the series of a chart are put on top of each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stacking {
+    /// Side by side.
+    #[default]
+    None,
+    /// On top of each other.
+    Stacked,
+    /// On top of each other, as shares of a hundred per cent.
+    Percent,
+}
+
+impl Decode for Stacking {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) => Some(Self::Stacked),
+            Value::Bool(false) | Value::Null => Some(Self::None),
+            Value::String(s) if s == "percent" => Some(Self::Percent),
+            Value::String(s) if s == "stacked" => Some(Self::Stacked),
+            Value::String(s) if s == "none" => Some(Self::None),
+            _ => {
+                cx.expected("true, false or \"percent\"", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "Whether series are stacked: true, false, or \"percent\" for shares of a hundred per cent.",
+            "anyOf": [{ "type": "boolean" }, { "enum": ["percent", "stacked", "none"] }]
+        })
+    }
+}
+
+keyword! {
+    /// Where the legend of a chart stands.
+    pub enum LegendPosition {
+        Right = "right",
+        Left = "left",
+        Top = "top",
+        Bottom = "bottom",
+        TopRight = "top-right",
+        None = "none",
+    }
+}
+
+/// The legend of a chart: a position, or `false` for none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Legend(pub LegendPosition);
+
+impl Decode for Legend {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(false) | Value::Null => Some(Self(LegendPosition::None)),
+            Value::Bool(true) => Some(Self(LegendPosition::Right)),
+            _ => LegendPosition::decode(v, cx).map(Self),
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "boolean" }, LegendPosition::schema(defs)] })
+    }
+}
+
+object! {
+    /// An axis of a chart.
+    pub struct Axis {
+        /// The title of the axis.
+        pub title: Option<String>,
+        /// The smallest value shown.
+        pub min: Option<f64>,
+        /// The largest value shown.
+        pub max: Option<f64>,
+        /// The distance between the labelled steps.
+        pub step: Option<f64>,
+        /// The number format of the labels: a name or a format code.
+        pub format: Option<String>,
+        /// Whether lines run across the chart at the labelled steps.
+        pub gridlines: Option<bool>,
+        /// Whether the axis runs the other way.
+        pub reverse: bool,
+        /// Whether the axis is logarithmic.
+        pub log: bool,
+        /// Whether the axis is hidden.
+        pub hidden: bool,
+    }
+}
+
+keyword! {
+    /// The line that follows the trend of a series.
+    pub enum TrendKind {
+        Linear = "linear",
+        Exponential = "exponential",
+        Logarithmic = "logarithmic",
+        Polynomial = "polynomial",
+        Power = "power",
+        MovingAverage = "moving-average",
+    }
+}
+
+object! {
+    /// A trend line of a series.
+    pub struct Trendline {
+        /// The kind of line.
+        pub kind: TrendKind,
+        /// The order of a polynomial, from 2 to 6.
+        pub order: Option<u8>,
+        /// The number of points a moving average takes.
+        pub period: Option<u32>,
+        /// The name in the legend.
+        pub name: Option<String>,
+        /// Whether the equation is shown.
+        pub equation: bool,
+        /// Whether R squared is shown.
+        pub r_squared: bool,
+        /// The colour of the line.
+        pub color: Option<Color>,
+    }
+}
+
+keyword! {
+    /// Which axis a series belongs to.
+    pub enum AxisSide { Primary = "primary", Secondary = "secondary" }
+}
+
+/// The labels at the points of a series: `true`, or what they show.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Labels {
+    /// Whether the value is shown.
+    pub value: bool,
+    /// Whether the category is shown.
+    pub category: bool,
+    /// Whether the name of the series is shown.
+    pub series: bool,
+    /// Whether the share is shown, in pie and doughnut charts.
+    pub percent: bool,
+    /// The number format.
+    pub format: Option<String>,
+    /// Where the label stands: "center", "inside-end", "outside-end", "inside-base", "above", "below", "left", "right", "best-fit".
+    pub position: Option<String>,
+}
+
+impl Decode for Labels {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(b) => Some(Self {
+                value: *b,
+                ..Self::default()
+            }),
+            Value::String(s) => {
+                let mut out = Self::default();
+                for word in s.split([' ', ',', '+']).filter(|w| !w.is_empty()) {
+                    match word {
+                        "value" => out.value = true,
+                        "category" => out.category = true,
+                        "series" => out.series = true,
+                        "percent" => out.percent = true,
+                        _ => {
+                            cx.error(
+                                format!("\"{word}\" is not a part of a label"),
+                                suggest(word, &["value", "category", "series", "percent"]),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                Some(out)
+            }
+            Value::Object(map) => {
+                let mut out = Self::default();
+                for (k, fv) in map {
+                    cx.key(k, |cx| match k.as_str() {
+                        "value" => out.value = bool::decode(fv, cx).unwrap_or(false),
+                        "category" => out.category = bool::decode(fv, cx).unwrap_or(false),
+                        "series" => out.series = bool::decode(fv, cx).unwrap_or(false),
+                        "percent" => out.percent = bool::decode(fv, cx).unwrap_or(false),
+                        "format" => out.format = String::decode(fv, cx),
+                        "position" => out.position = String::decode(fv, cx),
+                        _ => cx.error(
+                            format!("unknown property \"{k}\" in labels"),
+                            suggest(
+                                k,
+                                &[
+                                    "value", "category", "series", "percent", "format", "position",
+                                ],
+                            ),
+                        ),
+                    });
+                }
+                Some(out)
+            }
+            _ => {
+                cx.expected("true, a text such as \"value percent\", or an object", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "Labels at the points: true for the values, a text naming the parts (\"value\", \"category\", \"series\", \"percent\"), or { value, category, series, percent, format, position }.",
+            "anyOf": [{ "type": "boolean" }, { "type": "string" }, { "type": "object" }]
+        })
+    }
+}
+
+object! {
+    /// One series of a chart: a row of values, with its name and categories.
+    pub struct Series {
+        /// The name in the legend: a text, or a cell such as "=Budget!B1".
+        pub name: Option<String>,
+        /// The cells with the values, such as "B2:B13", "Budget!B2:B13" or "Sales[Amount]".
+        pub values: String,
+        /// The cells with the categories, or the x values of a scatter chart.
+        pub categories: Option<String>,
+        /// Another kind for this series, in a combined chart: "column", "line", "area".
+        pub kind: Option<ChartKind>,
+        /// The axis the series belongs to: "primary" or "secondary".
+        pub axis: AxisSide,
+        /// The colour.
+        pub color: Option<Color>,
+        /// The width of the line in points.
+        pub line_width: Option<f64>,
+        /// Whether a line is smoothed.
+        pub smooth: Option<bool>,
+        /// Whether the points of a line are marked.
+        pub markers: Option<bool>,
+        /// Labels at the points.
+        pub labels: Option<Labels>,
+        /// A line that follows the trend.
+        pub trendline: Option<Trendline>,
+    }
+    required(values)
+}
+
+object! {
+    /// A chart.
+    pub struct Chart {
+        /// The kind: "column", "bar", "line", "area", "pie", "doughnut", "scatter", "radar", "stock".
+        pub kind: ChartKind,
+        /// The cell its top left corner stands in. By default to the right of what the sheet holds.
+        pub at: Option<String>,
+        /// The width in pixels.
+        pub width: f64 = 480.0,
+        /// The height in pixels.
+        pub height: f64 = 288.0,
+        /// The title.
+        pub title: Option<String>,
+        /// The series. Instead of them, "data" can name a block of cells.
+        pub series: Vec<Series>,
+        /// A block of cells with the categories in the first column, the names of the series in the first row and the values in between, such as "A1:C13" or "Sales[#All]".
+        pub data: Option<String>,
+        /// Whether series are stacked: true, false or "percent".
+        pub stacked: Stacking,
+        /// The axis of the categories; of the x values in a scatter chart.
+        pub x_axis: Axis,
+        /// The axis of the values.
+        pub y_axis: Axis,
+        /// The second axis of values, for series with "axis": "secondary".
+        pub y2_axis: Axis,
+        /// Where the legend stands, or false for none. By default at the right, and none when there is one series.
+        pub legend: Option<Legend>,
+        /// Labels at the points of all series.
+        pub labels: Option<Labels>,
+        /// One of the 48 built-in looks of Excel.
+        pub style: Option<u8>,
+        /// The colours of the series in turn, instead of those of the theme.
+        pub colors: Vec<Color>,
+        /// The size of the hole of a doughnut, from 10 to 90 per cent.
+        pub hole: Option<u8>,
+        /// The gap between groups of columns or bars, in per cent of their width, from 0 to 500.
+        pub gap: Option<u16>,
+        /// How far columns or bars of a group overlap, from -100 to 100 per cent.
+        pub overlap: Option<i32>,
+        /// Whether lines are smoothed.
+        pub smooth: Option<bool>,
+        /// Whether the points of lines are marked.
+        pub markers: Option<bool>,
+        /// A description for people who cannot see the chart.
+        pub alt: Option<String>,
+    }
+    required(kind)
+}
+
+/// Whether and how a sheet is hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hidden {
+    /// Shown.
+    #[default]
+    No,
+    /// Hidden; a person can show it again.
+    Yes,
+    /// Hidden, and not offered in Excel's list of hidden sheets.
+    Very,
+}
+
+impl Decode for Hidden {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) => Some(Self::Yes),
+            Value::Bool(false) | Value::Null => Some(Self::No),
+            Value::String(s) if s == "very" => Some(Self::Very),
+            _ => {
+                cx.expected("true, false or \"very\"", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "boolean" }, { "const": "very" }] })
+    }
+}
+
+object! {
+    /// A sheet.
+    pub struct Sheet {
+        /// The name on the tab: up to 31 characters, without / \ ? * : [ ].
+        pub name: String,
+        /// The cell where "rows" start. By default A1.
+        pub at: Option<String>,
+        /// The content, row after row. A row is an array of cells.
+        pub rows: Vec<RowSpec>,
+        /// Cells by their place, such as "D5". A range such as "D2:D20" puts the same cell in each; a formula is moved along as when it is filled down.
+        pub cells: BTreeMap<String, CellSpec>,
+        /// The columns: widths, styles, hiding.
+        pub columns: Columns,
+        /// Row heights in points by row number, such as { "1": 30, "5:9": 18 }.
+        pub row_heights: BTreeMap<String, f64>,
+        /// Ranges of cells to merge, such as "A1:D1".
+        pub merge: Vec<String>,
+        /// Tables.
+        pub tables: Vec<Table>,
+        /// Charts.
+        pub charts: Vec<Chart>,
+        /// What stays in place while the rest scrolls, such as "A2".
+        pub freeze: Option<Freeze>,
+        /// The zoom in per cent, from 10 to 400.
+        pub zoom: Option<u16>,
+        /// Whether the grid lines are shown on screen.
+        pub gridlines: Option<bool>,
+        /// Whether zeros are shown.
+        pub show_zeros: Option<bool>,
+        /// The colour of the tab.
+        pub tab_color: Option<Color>,
+        /// Whether the sheet is hidden: true, false or "very".
+        pub hidden: Hidden,
+        /// Whether the sheet runs from right to left.
+        pub right_to_left: bool,
+        /// A named style for every cell of the sheet, or several.
+        pub style: OneOrMany<String>,
+    }
+    flatten(props: StyleProps)
+    required(name)
+}
+
+/// A defined name: what it stands for, or an object.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Name {
+    /// A reference or a formula, such as "Settings!$B$1" or "=0.19".
+    pub refers: String,
+    /// The sheet the name belongs to; the whole workbook if left out.
+    pub sheet: Option<String>,
+    /// A comment.
+    pub comment: Option<String>,
+}
+
+impl Decode for Name {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self {
+                refers: s.clone(),
+                ..Self::default()
+            }),
+            Value::Number(n) => Some(Self {
+                refers: n.to_string(),
+                ..Self::default()
+            }),
+            Value::Object(map) => {
+                let mut out = Self::default();
+                let mut has = false;
+                for (k, fv) in map {
+                    cx.key(k, |cx| match k.as_str() {
+                        "refers" => {
+                            if let Some(s) = String::decode(fv, cx) {
+                                out.refers = s;
+                                has = true;
+                            }
+                        }
+                        "sheet" => out.sheet = String::decode(fv, cx),
+                        "comment" => out.comment = String::decode(fv, cx),
+                        _ => cx.error(
+                            format!("unknown property \"{k}\" in a name"),
+                            suggest(k, &["refers", "sheet", "comment"]),
+                        ),
+                    });
+                }
+                if !has {
+                    cx.error("a name needs the property \"refers\"", None);
+                    return None;
+                }
+                Some(out)
+            }
+            _ => {
+                cx.expected(
+                    "a reference, a formula, a number, or { refers, sheet, comment }",
+                    v,
+                );
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "What a name stands for: a reference such as \"Settings!$B$1\", a formula such as \"=0.19\", a number, or { refers, sheet, comment }.",
+            "anyOf": [
+                { "type": "string" },
+                { "type": "number" },
+                { "type": "object", "properties": {
+                    "refers": { "type": "string" }, "sheet": { "type": "string" }, "comment": { "type": "string" }
+                }, "required": ["refers"] }
+            ]
+        })
+    }
+}
+
+/// Data handed over with the workbook: rows as arrays under column names,
+/// or rows as objects.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DataSet {
+    /// The names of the columns.
+    pub columns: Vec<String>,
+    /// The rows, each in the order of the columns.
+    pub rows: Vec<Vec<Value>>,
+}
+
+impl Decode for DataSet {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        let scalar = |v: &Value, cx: &mut Cx| -> Value {
+            match v {
+                Value::Array(_) | Value::Object(_) => {
+                    cx.error(
+                        "a value in data is a text, a number, true, false or null",
+                        None,
+                    );
+                    Value::Null
+                }
+                other => other.clone(),
+            }
+        };
+        match v {
+            // Rows as objects: the columns are the keys in the order they
+            // first appear.
+            Value::Array(items) => {
+                let mut out = Self::default();
+                for (i, item) in items.iter().enumerate() {
+                    let Value::Object(map) = item else {
+                        cx.index(i, |cx| {
+                            cx.expected("an object with a value per column", item)
+                        });
+                        continue;
+                    };
+                    let mut row = vec![Value::Null; out.columns.len()];
+                    for (k, fv) in map {
+                        let col = match out.columns.iter().position(|c| c == k) {
+                            Some(c) => c,
+                            None => {
+                                out.columns.push(k.clone());
+                                row.push(Value::Null);
+                                out.columns.len() - 1
+                            }
+                        };
+                        row[col] = cx.index(i, |cx| cx.key(k, |cx| scalar(fv, cx)));
+                    }
+                    out.rows.push(row);
+                }
+                Some(out)
+            }
+            Value::Object(map) => {
+                let mut out = Self::default();
+                for (k, fv) in map {
+                    cx.key(k, |cx| match k.as_str() {
+                        "columns" => {
+                            out.columns = Vec::<String>::decode(fv, cx).unwrap_or_default()
+                        }
+                        "rows" => {
+                            let Value::Array(rows) = fv else {
+                                cx.expected("an array of rows", fv);
+                                return;
+                            };
+                            for (i, r) in rows.iter().enumerate() {
+                                let Value::Array(cells) = r else {
+                                    cx.index(i, |cx| cx.expected("an array of values", r));
+                                    continue;
+                                };
+                                let row = cells
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(j, c)| cx.index(i, |cx| cx.index(j, |cx| scalar(c, cx))))
+                                    .collect();
+                                out.rows.push(row);
+                            }
+                        }
+                        _ => cx.error(
+                            format!("unknown property \"{k}\" in data"),
+                            suggest(k, &["columns", "rows"]),
+                        ),
+                    });
+                }
+                Some(out)
+            }
+            _ => {
+                cx.expected("data: an array of objects, or { columns, rows }", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "Data for tables: an array of objects with a value per column, or { columns: [names], rows: [[values]] }.",
+            "anyOf": [
+                { "type": "array", "items": { "type": "object" } },
+                { "type": "object", "properties": {
+                    "columns": { "type": "array", "items": { "type": "string" } },
+                    "rows": { "type": "array", "items": { "type": "array" } }
+                } }
+            ]
+        })
+    }
+}
+
+object! {
+    /// A workbook.
+    pub struct Workbook {
+        /// The version of the format. Must be 1.
+        pub heseb: u32,
+        /// Information about the workbook.
+        pub info: Info,
+        /// The language as a code such as "en" or "de". It decides how the named formats "date" and "currency" come out.
+        pub lang: Option<String>,
+        /// The region as a code such as "US", "GB" or "CH".
+        pub region: Option<String>,
+        /// The currency of the named formats "currency" and "accounting": a code such as "EUR" or "USD", or a sign of your own.
+        pub currency: Option<String>,
+        /// The moment TODAY() and NOW() give, as "2026-01-31" or "2026-01-31T14:30". Without it, formulas that ask for the time are left for Excel to calculate.
+        pub now: Option<String>,
+        /// Styles by name. A style is an object of properties and may extend others with "extends". The style named "default" applies to every cell.
+        pub styles: BTreeMap<String, Value>,
+        /// Defined names: a name for a cell, a range, a number or a formula.
+        pub names: BTreeMap<String, Name>,
+        /// Data by name, for tables that take their rows "from" it.
+        pub data: BTreeMap<String, DataSet>,
+        /// The sheets.
+        pub sheets: Vec<Sheet>,
+        /// The name of the sheet shown when the workbook is opened. By default the first.
+        pub active: Option<String>,
+    }
+    required(heseb, sheets)
+}

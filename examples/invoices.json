@@ -1,0 +1,61 @@
+{
+  "heseb": 1,
+  "info": { "title": "Invoice list", "author": "Heseb example" },
+  "lang": "de", "region": "DE", "currency": "EUR",
+  "now": "2026-12-18",
+  "styles": {
+    "title": { "size": 16, "bold": true },
+    "muted": { "color": "#666666", "italic": true },
+    "kpi-label": { "color": "#666666", "align": "right" },
+    "kpi": { "bold": true, "format": "currency", "border": { "bottom": "thin" } }
+  },
+  "names": { "VatRate": "=0.19" },
+  "data": {
+    "invoices": [
+      { "no": "2026-001", "date": "2026-01-12", "customer": "Nordwind GmbH", "net": 1850.00, "due": "2026-02-11", "paid": "2026-02-03" },
+      { "no": "2026-002", "date": "2026-01-28", "customer": "Atelier Lindner", "net": 420.50, "due": "2026-02-27", "paid": "2026-02-20" },
+      { "no": "2026-003", "date": "2026-02-09", "customer": "Bergmann & Söhne KG", "net": 7300.00, "due": "2026-03-11", "paid": "2026-03-15" },
+      { "no": "2026-004", "date": "2026-03-02", "customer": "Nordwind GmbH", "net": 990.00, "due": "2026-04-01", "paid": "2026-03-30" },
+      { "no": "2026-005", "date": "2026-04-17", "customer": "Praxis Dr. Ökten", "net": 2480.00, "due": "2026-05-17", "paid": "2026-05-10" },
+      { "no": "2026-006", "date": "2026-06-05", "customer": "Atelier Lindner", "net": 615.00, "due": "2026-07-05", "paid": "2026-07-01" },
+      { "no": "2026-007", "date": "2026-08-21", "customer": "Bergmann & Söhne KG", "net": 5120.75, "due": "2026-09-20", "paid": "2026-09-18" },
+      { "no": "2026-008", "date": "2026-10-13", "customer": "Stadtwerke Elbtal", "net": 12400.00, "due": "2026-11-12", "paid": null },
+      { "no": "2026-009", "date": "2026-11-24", "customer": "Nordwind GmbH", "net": 1340.00, "due": "2026-12-24", "paid": null },
+      { "no": "2026-010", "date": "2026-12-08", "customer": "Praxis Dr. Ökten", "net": 860.00, "due": "2027-01-07", "paid": null }
+    ]
+  },
+  "sheets": [
+    {
+      "name": "Rechnungen",
+      "freeze": "A8",
+      "rows": [
+        [{ "value": "Rechnungsliste 2026", "style": "title" }],
+        [{ "value": "Stand: 18.12.2026 · Umsatzsteuer 19 %", "style": "muted" }],
+        [],
+        [{ "value": "Netto gesamt", "style": "kpi-label" }, { "formula": "=SUM(Rechnungen[Netto])", "style": "kpi" }, null,
+         { "value": "Offen (brutto)", "style": "kpi-label" }, { "formula": "=SUMIFS(Rechnungen[Brutto],Rechnungen[Status],\"<>bezahlt\")", "style": "kpi" }],
+        [{ "value": "Brutto gesamt", "style": "kpi-label" }, { "formula": "=SUM(Rechnungen[Brutto])", "style": "kpi" }, null,
+         { "value": "Überfällig (Anzahl)", "style": "kpi-label" }, { "formula": "=COUNTIF(Rechnungen[Status],\"überfällig\")", "bold": true, "border": { "bottom": "thin" } }]
+      ],
+      "tables": [
+        {
+          "name": "Rechnungen",
+          "at": "A7",
+          "from": "invoices",
+          "style": "medium9",
+          "columns": [
+            { "name": "Nr.", "field": "no", "total_label": "Summe" },
+            { "name": "Datum", "field": "date", "format": "date" },
+            { "name": "Kunde", "field": "customer" },
+            { "name": "Netto", "field": "net", "format": "currency", "total": "sum" },
+            { "name": "USt", "formula": "=ROUND([@Netto]*VatRate,2)", "format": "currency", "total": "sum" },
+            { "name": "Brutto", "formula": "=[@Netto]+[@USt]", "format": "currency", "total": "sum" },
+            { "name": "Fällig", "field": "due", "format": "date" },
+            { "name": "Bezahlt", "field": "paid", "format": "date" },
+            { "name": "Status", "formula": "=IF([@Bezahlt]<>\"\",\"bezahlt\",IF([@Fällig]<TODAY(),\"überfällig\",\"offen\"))", "align": "center", "total": "count" }
+          ]
+        }
+      ]
+    }
+  ]
+}

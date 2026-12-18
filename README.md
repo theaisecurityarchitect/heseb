@@ -16,5 +16,22 @@ with in Excel.
 - **Safe with hostile input.** Nothing in the input is executed. No network, no
   files beyond those handed over, and limits everywhere.
 
-Heseb is at its very beginning. What works is ticked in the
-[roadmap](docs/ROADMAP.md).
+```sh
+heseb render budget.json -o budget.xlsx   # write the workbook
+heseb check budget.json                   # only check and calculate it
+heseb schema                              # the JSON Schema of the format
+```
+
+```json
+{ "heseb": 1, "sheets": [{ "name": "Budget", "rows": [
+  ["Item", "Cost"],
+  ["Rent", 1200],
+  ["Food", 450.5],
+  ["Total", { "formula": "=SUM(B2:B3)", "format": "currency" }]
+] }] }
+```
+
+The format is described in [docs/FORMAT.md](docs/FORMAT.md); there are
+workbooks to start from in [examples](examples).
+
+Heseb is young. What works is ticked in the [roadmap](docs/ROADMAP.md).

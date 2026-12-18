@@ -108,6 +108,24 @@ impl Cx {
         });
     }
 
+    /// Records a problem at a path given as a JSON Pointer.
+    pub fn error_at(&mut self, path: &str, message: impl Into<String>, hint: Option<String>) {
+        if self.problems.len() >= MAX_PROBLEMS {
+            self.dropped += 1;
+            return;
+        }
+        self.problems.push(Problem {
+            path: path.to_owned(),
+            message: message.into(),
+            hint,
+        });
+    }
+
+    /// How many problems were recorded so far.
+    pub fn count(&self) -> usize {
+        self.problems.len() + self.dropped
+    }
+
     /// Records that a value has the wrong JSON type.
     pub fn expected(&mut self, what: &str, got: &Value) {
         self.error(format!("expected {what}, found {}", describe(got)), None);
@@ -296,7 +314,10 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
     let mut out = T::default();
     for (key, fv) in map {
         let norm;
-        let k: &str = if key.contains('-') {
+        let k: &str = if key == "type" {
+            // `type` is a keyword in Rust; the field is called `kind`.
+            "kind"
+        } else if key.contains('-') {
             norm = key.replace('-', "_");
             &norm
         } else {
@@ -306,6 +327,11 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
         if !known {
             let mut names = Vec::new();
             T::field_names(&mut names);
+            for n in &mut names {
+                if *n == "kind" {
+                    *n = "type";
+                }
+            }
             let hint = suggest(k, &names);
             cx.key(key, |cx| {
                 cx.error(format!("unknown property \"{key}\" in {}", T::NAME), hint);
@@ -313,6 +339,7 @@ pub fn decode_map<T: Object>(map: &Map<String, Value>, cx: &mut Cx) -> T {
         }
     }
     for req in T::required() {
+        let req = if *req == "kind" { &"type" } else { req };
         if !map.contains_key(*req) && !map.contains_key(&req.replace('_', "-")) {
             cx.error(format!("{} needs the property \"{req}\"", T::NAME), None);
         }
@@ -325,16 +352,23 @@ pub fn object_schema<T: Object>(defs: &mut Defs, doc: &str) -> Value {
     defs.named(T::NAME, |defs| {
         let mut props = Map::new();
         T::field_schemas(defs, &mut props);
+        if let Some(kind) = props.remove("kind") {
+            props.insert("type".into(), kind);
+        }
         let mut schema = Map::new();
         schema.insert("type".into(), "object".into());
         if !doc.is_empty() {
             schema.insert("description".into(), doc.trim().into());
         }
         schema.insert("properties".into(), Value::Object(props));
-        let req = T::required();
+        let req: Vec<&str> = T::required()
+            .iter()
+            .map(|r| if *r == "kind" { "type" } else { r })
+            .collect();
         if !req.is_empty() {
-            schema.insert("required".into(), req.to_vec().into());
+            schema.insert("required".into(), req.into());
         }
+        schema.insert("additionalProperties".into(), false.into());
         Value::Object(schema)
     })
 }

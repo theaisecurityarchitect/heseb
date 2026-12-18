@@ -1,0 +1,59 @@
+{
+  "heseb": 1,
+  "info": { "title": "Household budget 2026", "author": "Heseb example" },
+  "lang": "en", "region": "US", "currency": "USD",
+  "styles": {
+    "default": { "font": "Aptos", "size": 11 },
+    "title": { "size": 18, "bold": true, "color": "#1F3864" },
+    "head": { "bold": true, "color": "white", "fill": "#1F3864", "align": "center", "border": { "bottom": "medium" } },
+    "money": { "format": "#,##0.00;[Red]-#,##0.00" },
+    "sum": { "extends": "money", "bold": true, "fill": "#DDEBF7", "border": { "top": "thin", "bottom": "double" } },
+    "label": { "bold": true, "fill": "#DDEBF7", "border": { "top": "thin", "bottom": "double" } },
+    "section": { "bold": true, "italic": true, "color": "#1F3864" }
+  },
+  "names": { "Months": "=12" },
+  "sheets": [
+    {
+      "name": "Budget",
+      "freeze": "B4",
+      "columns": { "A": { "width": 22 }, "B:M": { "width": 11, "style": "money" }, "N": { "width": 13, "style": "money" }, "O": { "width": 13, "style": "money" } },
+      "rows": [
+        [{ "value": "Household budget 2026", "style": "title", "colspan": 6 }],
+        [],
+        { "style": "head", "cells": ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Year", "Average"] },
+        [{ "value": "Income", "style": "section" }],
+        ["Salary", 4200, 4200, 4200, 4200, 4200, 4200, 4350, 4350, 4350, 4350, 4350, 6500],
+        ["Side work", 300, 0, 450, 200, 0, 380, 0, 0, 520, 310, 150, 0],
+        { "style": "label", "cells": ["Total income"] },
+        [],
+        [{ "value": "Expenses", "style": "section" }],
+        ["Rent", 1450, 1450, 1450, 1450, 1450, 1450, 1450, 1450, 1450, 1450, 1450, 1450],
+        ["Utilities", 210, 225, 190, 160, 140, 130, 135, 130, 150, 180, 215, 240],
+        ["Food", 620, 580, 640, 610, 650, 600, 700, 690, 630, 640, 660, 820],
+        ["Transport", 180, 180, 180, 180, 180, 180, 90, 90, 180, 180, 180, 180],
+        ["Insurance", 310, 310, 310, 310, 310, 310, 310, 310, 310, 310, 310, 310],
+        ["Leisure", 250, 190, 300, 280, 320, 450, 900, 600, 260, 240, 280, 520],
+        { "style": "label", "cells": ["Total expenses"] },
+        [],
+        { "style": "label", "cells": ["Savings"] },
+        ["Savings rate"]
+      ],
+      "cells": {
+        "B7:M7": { "formula": "=SUM(B5:B6)", "style": "sum" },
+        "B16:M16": { "formula": "=SUM(B10:B15)", "style": "sum" },
+        "B18:M18": { "formula": "=B7-B16", "style": "sum" },
+        "B19:M19": { "formula": "=IF(B7=0,0,B18/B7)", "format": "percent1" },
+        "N5:N7": { "formula": "=SUM(B5:M5)" },
+        "N10:N16": { "formula": "=SUM(B10:M10)" },
+        "N18": { "formula": "=SUM(B18:M18)" },
+        "N19": { "formula": "=IF(N7=0,0,N18/N7)", "format": "percent1" },
+        "O5:O7": { "formula": "=N5/Months" },
+        "O10:O16": { "formula": "=N10/Months" },
+        "O18": { "formula": "=N18/Months" },
+        "N7:O7": { "style": "sum" },
+        "N16:O16": { "style": "sum" },
+        "N18:O18": { "style": "sum" }
+      }
+    }
+  ]
+}

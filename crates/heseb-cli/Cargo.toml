@@ -1,0 +1,20 @@
+[package]
+name = "heseb-cli"
+description = "Command line program for Heseb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "heseb"
+path = "src/main.rs"
+
+[dependencies]
+heseb = { path = "../heseb", version = "0.0.1" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

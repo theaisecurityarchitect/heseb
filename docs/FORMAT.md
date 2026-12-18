@@ -1,0 +1,244 @@
+# The workbook format
+
+A workbook is one JSON object. This page describes version 1 of the format.
+The exact shape, as a JSON Schema, is printed by `heseb schema`.
+
+```json
+{
+  "heseb": 1,
+  "sheets": [
+    { "name": "Budget", "rows": [
+      ["Item", "Cost"],
+      ["Rent", 1200],
+      ["Food", 450.5],
+      [{ "value": "Total", "bold": true }, { "formula": "=SUM(B2:B3)", "format": "currency" }]
+    ] }
+  ]
+}
+```
+
+Unknown properties are errors, and so is everything else Heseb cannot make
+sense of. An error names the place as a JSON Pointer, says what is wrong and,
+where it can, how to put it right:
+
+```
+/sheets/0/rows/3/1/formula: the formula =SUMM(B2:B3): there is no function SUMM (did you mean SUM?)
+```
+
+## The workbook
+
+| Property | Meaning |
+| --- | --- |
+| `heseb` | The version of the format. Must be `1`. |
+| `sheets` | The sheets, at least one. |
+| `info` | `title`, `author`, `subject`, `keywords`, `comment`, `company`, `manager`, `category`, `status`, `date`, and `custom` properties of your own. |
+| `lang`, `region` | Language and region, such as `"de"` and `"CH"`. They decide how the named formats `date` and `currency` come out. |
+| `currency` | A code such as `"EUR"`, or a sign of your own. |
+| `now` | The moment `TODAY()` and `NOW()` give, such as `"2026-01-31"`. Without it, formulas that ask for the time are left for Excel to calculate. |
+| `styles` | Styles by name; see below. |
+| `names` | Defined names: `"TaxRate": "=0.19"`, `"Input": "Settings!B1"`, or `{ "refers", "sheet", "comment" }`. |
+| `data` | Data by name, for tables that take their rows `from` it. |
+| `active` | The name of the sheet shown first. |
+
+Without `info.date` the file says it was made on 2000-01-01, so that the
+same input always gives the same bytes.
+
+## Sheets
+
+| Property | Meaning |
+| --- | --- |
+| `name` | The name on the tab: up to 31 characters, without `/ \ ? * : [ ]`. |
+| `rows` | The content, row after row, starting at `at` (by default `A1`). |
+| `cells` | Cells by their place: `"D5": 12`, `"D2:D20": { "formula": "=B2*C2" }`. |
+| `columns` | Widths, looks and hiding of columns: a list from column A on, or an object by letters such as `"A"` and `"C:E"`. |
+| `row_heights` | Heights in points by row number: `{ "1": 30, "5:9": 18 }`. |
+| `merge` | Ranges to merge, such as `"A1:D1"`. |
+| `tables`, `charts` | See below. |
+| `freeze` | The first cell that scrolls: `"A2"` keeps the first row in place. |
+| `zoom`, `gridlines`, `show_zeros`, `tab_color`, `hidden`, `right_to_left` | How the sheet is shown. `hidden` is `true`, `false` or `"very"`. |
+| `style` and style properties | The look of every cell of the sheet. |
+
+### Rows
+
+A row is an array of cells; the position in the array is the column. `null`
+leaves a cell alone. A row can also be an object with `cells` and with
+`height`, `hidden`, `level` (for grouping, 0 to 7), `collapsed`, `style` and
+style properties for the whole row.
+
+### Cells
+
+A cell is `null`, a text, a number, `true` or `false`, or an object with one
+content:
+
+| Property | Meaning |
+| --- | --- |
+| `value` | A text, a number, `true` or `false`. |
+| `formula` | A formula; see below. |
+| `date`, `time`, `datetime` | `"2026-01-31"`, `"14:30"`, `"2026-01-31T14:30"`. |
+| `duration` | `"1:30"`, `"36:00:00"`, `"90m"`, `"1.5h"` or `"PT1H30M"`. |
+| `error` | An error value such as `"#N/A"`. |
+| `rich` | Text in pieces: `["plain ", { "text": "bold", "bold": true }]`. |
+
+and with `link`, `note`, `style`, `colspan`, `rowspan` and style properties.
+
+**A text is always text.** `"=1+1"`, `"+49 30 1234"` and `"0042"` are stored
+as they are written; nothing in a text is ever calculated. Only `formula`
+makes a formula. Heseb warns when a text reads like a formula.
+
+A link starts with `https://`, `http://` or `mailto:`, or with `#` for a
+place in the workbook, such as `"#Budget!A1"`. Nothing else is accepted.
+
+Under `cells`, a range puts the same cell into each of its cells. A formula is
+moved along as when it is filled down or across in Excel: `"D2:D20":
+{ "formula": "=B2*C2" }` puts `=B3*C3` into D3. Parts fixed with `$` stay.
+A cell described twice gets both looks; two contents for one cell are an
+error.
+
+A cell with `colspan` or `rowspan` is merged with the cells beside or below
+it. Those cells stay `null`.
+
+Columns are as wide as their content needs, unless a width is given. A text
+alone in its row, such as a title, does not widen its column.
+
+## Styles
+
+A style is a set of properties with a name. A cell, row, column, table
+column or sheet names styles with `style` and can add properties of its own.
+A style may build on others with `extends`. The style named `default`
+applies to every cell.
+
+```json
+"styles": {
+  "default": { "font": "Aptos", "size": 11 },
+  "money": { "format": "#,##0.00" },
+  "total": { "extends": "money", "bold": true, "border": { "top": "thin", "bottom": "double" } }
+}
+```
+
+| Property | Meaning |
+| --- | --- |
+| `font`, `size` | The font family and its size in points. |
+| `bold`, `weight`, `italic`, `strike` | The cut of the font. |
+| `underline` | `true`, `"single"`, `"double"`, `"accounting"`, `"double-accounting"`. |
+| `script` | `"super"` or `"sub"`. |
+| `color` | The colour of the text: `"#1F3864"`, `"rgb(31, 56, 100)"` or a CSS name. |
+| `fill` | The fill: a colour, or `{ "pattern", "color", "background" }`. |
+| `border` | A line style for all sides, or an object with `top`, `bottom`, `left`, `right`, `diagonal_up`, `diagonal_down`; each a style such as `"thin"`, `"medium"`, `"thick"`, `"double"`, `"dashed"`, `"dotted"`, `"hair"`, or `{ "style", "color" }`. |
+| `align`, `valign` | `"left"`, `"center"`, `"right"`, `"justify"`, and `"top"`, `"middle"`, `"bottom"`. |
+| `wrap`, `shrink`, `rotate`, `indent` | How text sits in the cell. |
+| `format` | The number format: a name or a format code. |
+| `locked`, `hide_formula` | For protected sheets. |
+
+Looks lie on top of each other in this order, later ones winning: the
+`default` style, the sheet, the column, the row, the table column, the named
+styles of the cell, the properties of the cell.
+
+### Number formats
+
+A format is a name or a format code as in Excel, such as `"#,##0.00"`,
+`"0.0%"` or `"yyyy-mm-dd"`. Format codes are written the English way, with a
+point for decimals; Excel shows them the way of the reader's language.
+
+The names: `general`, `integer`, `number`, `currency`, `accounting`,
+`percent`, `percent1`, `percent2`, `date`, `date-long`, `time`,
+`time-seconds`, `datetime`, `duration`, `scientific`, `fraction`, `text`,
+`year-month`. `date` and `currency` follow `lang`, `region` and `currency`.
+Dates, times and durations get their format by themselves.
+
+## Formulas
+
+Formulas are written as in Excel in English: function names in English,
+arguments separated by commas, numbers with a point. The leading `=` may be
+left out.
+
+Every formula is checked before anything is written: that it can be read,
+that its functions exist and get the right number of arguments, that the
+sheets, names, tables and columns it refers to exist, and that formulas do
+not need each other in a circle. Any of these is an error.
+
+Every formula is then calculated, and the result is stored with it, so that
+programs that show a workbook without calculating show the right values. A
+result that is an error value, such as `#DIV/0!`, is reported as a warning
+with its cell. What Heseb cannot calculate (a few rarely used functions,
+`RAND()`, and `TODAY()` without `now`) is reported as a warning too and left
+to Excel, which calculates everything again when it opens the file.
+
+Formulas can refer to cells and ranges (`B2`, `$B$2`, `B2:C9`, `B:B`), other
+sheets (`Data!B2`, `'My sheet'!B2`, `Jan:Dec!B2`), names, and tables
+(`Sales[Amount]`, `[@Amount]` in the same row, `Sales[#Totals]`). Formulas
+that give several values, such as `=SORT(A2:A9)`, fill the cells below and
+beside them, as in Excel. References to other workbooks are not accepted.
+
+## Tables
+
+A table is a block of rows under a header. Excel shows it with filter
+buttons and stripes, and formulas can name its columns.
+
+```json
+{ "name": "Orders", "at": "A3",
+  "columns": [
+    { "name": "Item", "total_label": "Total" },
+    { "name": "Net", "format": "currency", "total": "sum" },
+    { "name": "Tax", "formula": "=[@Net]*TaxRate", "format": "currency", "total": "sum" }
+  ],
+  "rows": [["Desk", 320], ["Chair", 140]] }
+```
+
+| Property | Meaning |
+| --- | --- |
+| `name` | The name used in formulas. By default `Table1`, `Table2` and so on. |
+| `at` | The top left cell. By default below what the sheet already holds. |
+| `columns` | The columns: a name, or an object with `name`, `field`, `formula`, `total`, `total_label`, `total_formula`, `width`, `style`, `header_style` and style properties. |
+| `rows` | The rows: arrays in the order of the columns, or objects by column name. |
+| `from` | The name of data under `data` to take the rows from, instead of `rows`. `field` says which key of the data a column shows. |
+| `totals` | Whether there is a totals row. By default there is one when a column has a total. |
+| `style` | `"light1"` to `"light21"`, `"medium1"` to `"medium28"`, `"dark1"` to `"dark11"`, or `"none"`. |
+| `header`, `filter`, `banded_rows`, `banded_columns`, `first_column`, `last_column` | Parts of the look. |
+
+A column with a `formula` is calculated in every row; its cells are left out
+of the rows. `total` is one of `sum`, `average`, `count`, `count-numbers`,
+`min`, `max`, `stddev`, `var`.
+
+In a column with a date format, a text such as `"2026-01-31"` becomes a
+date. That is the one place where a text does not stay text, because JSON
+data has no dates of its own.
+
+## Charts
+
+```json
+{ "type": "column", "at": "E2", "title": "Revenue by month", "data": "A1:C13" }
+```
+
+`data` names a block of cells with the categories in its first column and
+the name of a series at the top of each further column. Instead of it,
+`series` lists them one by one:
+
+```json
+{ "type": "line", "series": [
+  { "name": "Revenue", "values": "Sales[Revenue]", "categories": "Sales[Month]" },
+  { "name": "Margin", "values": "Sales[Margin]", "categories": "Sales[Month]", "axis": "secondary" }
+] }
+```
+
+| Property | Meaning |
+| --- | --- |
+| `type` | `column`, `bar`, `line`, `area`, `pie`, `doughnut`, `scatter`, `radar`, `stock`. |
+| `at`, `width`, `height` | The cell of the top left corner, and the size in pixels. |
+| `title`, `legend`, `labels`, `alt` | The title, the place of the legend (`right`, `left`, `top`, `bottom`, `top-right` or `false`), labels at the points, and a description. |
+| `stacked` | `true`, or `"percent"`. |
+| `x_axis`, `y_axis`, `y2_axis` | `title`, `min`, `max`, `step`, `format`, `gridlines`, `reverse`, `log`, `hidden`. |
+| `colors` | The colours of the series in turn; of the slices in a pie. |
+| `hole`, `gap`, `overlap`, `smooth`, `markers`, `style` | Details of the kind. |
+
+A series has `name` (a text, or a cell as `"=Data!B1"`), `values`,
+`categories` (the x values in a scatter chart), `type` (a `line` on a
+`column` chart makes a combined chart), `axis`, `color`, `line_width`,
+`smooth`, `markers`, `labels` and `trendline`.
+
+## Limits
+
+A workbook may have up to 1000 sheets, 4 million cells with content, 1000
+tables and 500 charts; a cell holds up to 32767 characters and a formula up
+to 8192. The input may be 64 MB. The calculation stops after a fixed number
+of steps; what is left is calculated by Excel. A program that uses the
+library can set its own limits.

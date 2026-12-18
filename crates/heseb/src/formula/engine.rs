@@ -180,6 +180,14 @@ pub struct Formula {
     may_spill: bool,
 }
 
+impl Formula {
+    /// Whether the result may fill more than one cell, so that the formula
+    /// is stored as a dynamic array formula.
+    pub const fn dynamic(&self) -> bool {
+        self.may_spill
+    }
+}
+
 /// A circle of formulas that need each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Circle {

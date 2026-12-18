@@ -1,0 +1,84 @@
+{
+  "heseb": 1,
+  "info": { "title": "Sales dashboard 2026", "author": "Heseb example" },
+  "lang": "en", "region": "GB", "currency": "GBP",
+  "styles": {
+    "title": { "size": 20, "bold": true, "color": "#0B3954" },
+    "sub": { "color": "#5C6B73", "italic": true },
+    "kpi-label": { "color": "#5C6B73", "size": 10, "fill": "#F2F5F7", "border": { "top": { "style": "medium", "color": "#0B3954" } } },
+    "kpi": { "size": 18, "bold": true, "color": "#0B3954", "fill": "#F2F5F7" },
+    "head": { "bold": true, "color": "white", "fill": "#0B3954", "align": "center" }
+  },
+  "sheets": [
+    {
+      "name": "Dashboard",
+      "gridlines": false,
+      "zoom": 90,
+      "tab_color": "#0B3954",
+      "columns": { "A": 3, "B:M": 13 },
+      "row_heights": { "5": 30 },
+      "rows": [
+        [],
+        [null, { "value": "Sales dashboard 2026", "style": "title" }],
+        [null, { "value": "All figures in thousand pounds; data on the sheet \"Data\"", "style": "sub" }],
+        [null, { "value": "Revenue", "style": "kpi-label", "colspan": 2 }, null, null, { "value": "Costs", "style": "kpi-label", "colspan": 2 }, null, null, { "value": "Margin", "style": "kpi-label", "colspan": 2 }, null, null, { "value": "Best month", "style": "kpi-label", "colspan": 2 }],
+        [null, { "formula": "=SUM(Sales[Revenue])", "style": "kpi", "format": "#,##0", "colspan": 2 }, null, null,
+               { "formula": "=SUM(Sales[Costs])", "style": "kpi", "format": "#,##0", "colspan": 2 }, null, null,
+               { "formula": "=1-SUM(Sales[Costs])/SUM(Sales[Revenue])", "style": "kpi", "format": "percent1", "colspan": 2 }, null, null,
+               { "formula": "=INDEX(Sales[Month],MATCH(MAX(Sales[Revenue]),Sales[Revenue],0))", "style": "kpi", "colspan": 2 }]
+      ],
+      "charts": [
+        { "type": "column", "at": "B7", "width": 620, "height": 300, "title": "Revenue and margin by month",
+          "series": [
+            { "name": "Revenue", "values": "Sales[Revenue]", "categories": "Sales[Month]", "color": "#0B3954" },
+            { "name": "Costs", "values": "Sales[Costs]", "categories": "Sales[Month]", "color": "#BFD7EA" },
+            { "name": "Margin", "values": "Sales[Margin]", "categories": "Sales[Month]", "type": "line", "axis": "secondary", "color": "#FF6663", "line_width": 2.25, "markers": true }
+          ],
+          "y_axis": { "title": "£k", "format": "#,##0" },
+          "y2_axis": { "format": "0%", "min": 0, "max": 0.6 },
+          "legend": "bottom",
+          "alt": "Columns of revenue and costs per month with a line for the margin" },
+        { "type": "doughnut", "at": "H7", "width": 400, "height": 300, "title": "Revenue by region", "hole": 55,
+          "data": "Data!H1:I5",
+          "colors": ["#0B3954", "#087E8B", "#BFD7EA", "#FF6663"],
+          "labels": { "percent": true, "format": "0%" },
+          "legend": "right",
+          "alt": "Shares of revenue of four regions" },
+        { "type": "bar", "at": "B23", "width": 500, "height": 280, "title": "Revenue by region (£k)",
+          "series": [{ "name": "Revenue", "values": "Data!I2:I5", "categories": "Data!H2:H5", "color": "#087E8B", "labels": true }],
+          "x_axis": { "reverse": true }, "y_axis": { "gridlines": false, "format": "#,##0" }, "gap": 60 },
+        { "type": "area", "at": "G23", "width": 520, "height": 280, "title": "Revenue, cumulated",
+          "series": [{ "name": "Cumulated", "values": "Sales[Cumulated]", "categories": "Sales[Month]", "color": "#BFD7EA",
+                       "trendline": { "type": "linear", "name": "Trend", "color": "#0B3954" } }],
+          "y_axis": { "format": "#,##0" }, "legend": false }
+      ]
+    },
+    {
+      "name": "Data",
+      "freeze": "A2",
+      "tables": [
+        { "name": "Sales", "at": "A1", "style": "light9",
+          "columns": [
+            "Month",
+            { "name": "Revenue", "format": "#,##0", "total": "sum" },
+            { "name": "Costs", "format": "#,##0", "total": "sum" },
+            { "name": "Margin", "formula": "=IF([@Revenue]=0,0,1-[@Costs]/[@Revenue])", "format": "percent1", "total": "average" },
+            { "name": "Cumulated", "formula": "=SUM(INDEX([Revenue],1):[@Revenue])", "format": "#,##0" }
+          ],
+          "rows": [
+            ["Jan", 412, 301], ["Feb", 388, 295], ["Mar", 455, 310], ["Apr", 470, 322],
+            ["May", 512, 331], ["Jun", 540, 340], ["Jul", 498, 338], ["Aug", 465, 329],
+            ["Sep", 560, 352], ["Oct", 610, 371], ["Nov", 655, 384], ["Dec", 720, 402]
+          ] }
+      ],
+      "cells": {
+        "H1": { "value": "Region", "style": "head" }, "I1": { "value": "Revenue", "style": "head" },
+        "H2": "North", "H3": "South", "H4": "East", "H5": "West",
+        "I2": 2210, "I3": 1540, "I4": 1385, "I5": 1150,
+        "I2:I5": { "format": "#,##0" },
+        "H6": { "value": "Check", "italic": true },
+        "I6": { "formula": "=SUM(I2:I5)-SUM(Sales[Revenue])", "italic": true, "note": "Zero when the regions add up to the months." }
+      }
+    }
+  ]
+}

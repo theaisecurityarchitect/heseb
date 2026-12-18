@@ -921,6 +921,18 @@ impl Engine {
                 Expr::Call(name, args) => match functions::lookup(name) {
                     None => return true,
                     Some(def) => {
+                        // INDEX with a row or a column picked gives one
+                        // cell; only a 0 or a gap asks for a whole line.
+                        if def.name == "INDEX" && args.len() >= 2 {
+                            let whole = args[1..].iter().any(|a| {
+                                matches!(a.unparen(), Expr::Missing)
+                                    || matches!(a.unparen(), Expr::Num(n) if *n == 0.0)
+                            });
+                            if !whole {
+                                stack.extend(args[1..].iter());
+                                continue;
+                            }
+                        }
                         if def.array {
                             return true;
                         }
@@ -932,6 +944,102 @@ impl Engine {
                                     if lift >> i.min(31) & 1 == 1 {
                                         stack.push(a);
                                     }
+                                }
+                            }
+                        }
+                    }
+                },
+                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {}
+            }
+        }
+        false
+    }
+}
+
+impl Engine {
+    /// Whether a formula works on several values at once somewhere inside,
+    /// as `SUM(A1:A3*B1:B3)` does. Such a formula is stored as an array
+    /// formula; stored plainly, Excel would take one cell of each range.
+    pub fn needs_array(&self, e: &Expr, sheet: u32) -> bool {
+        // (expression, whether one value is expected here)
+        let mut stack: Vec<(&Expr, bool)> = vec![(e, false)];
+        let mut budget = 10_000u32;
+        while let Some((e, single)) = stack.pop() {
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                return true;
+            }
+            match e {
+                Expr::Ref(r) => {
+                    if single
+                        && (r.area.kind != AreaKind::Cell
+                            || matches!(r.sheet, Some(SheetRef::Span(..))))
+                    {
+                        return true;
+                    }
+                }
+                Expr::Array(rows) => {
+                    if single && (rows.len() > 1 || rows.first().is_some_and(|r| r.len() > 1)) {
+                        return true;
+                    }
+                }
+                Expr::Table(t) => {
+                    let one = t.items.contains(&TableItem::ThisRow)
+                        && t.columns.as_ref().is_some_and(|(a, b)| a == b);
+                    if single && !one {
+                        return true;
+                    }
+                }
+                Expr::Name(n) => {
+                    if let Some(def) = self.name(n, sheet) {
+                        let plain = matches!(
+                            def.expr.unparen(),
+                            Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_)
+                        ) || matches!(def.expr.unparen(), Expr::Ref(r) if r.area.kind == AreaKind::Cell && !matches!(r.sheet, Some(SheetRef::Span(..))));
+                        if single && !plain {
+                            return true;
+                        }
+                    }
+                }
+                Expr::Unary(UnOp::Implicit, _) => {}
+                Expr::Unary(UnOp::Spill, _) => {
+                    if single {
+                        return true;
+                    }
+                }
+                Expr::Paren(a) => stack.push((a, single)),
+                Expr::Unary(_, a) => stack.push((a, true)),
+                Expr::Binary(op, a, b) => {
+                    if matches!(op, BinOp::Range | BinOp::Union | BinOp::Intersect) {
+                        if single {
+                            return true;
+                        }
+                    } else {
+                        stack.push((a, true));
+                        stack.push((b, true));
+                    }
+                }
+                Expr::Call(name, args) => match functions::lookup(name) {
+                    None => {}
+                    Some(def) => {
+                        if single && def.array {
+                            let picks_one = def.name == "INDEX"
+                                && args.len() >= 2
+                                && !args[1..].iter().any(|a| {
+                                    matches!(a.unparen(), Expr::Missing)
+                                        || matches!(a.unparen(), Expr::Num(n) if *n == 0.0)
+                                });
+                            if !picks_one {
+                                return true;
+                            }
+                        }
+                        match def.kind {
+                            Kind::Unsupported => {}
+                            // IF, LET and their kin hand their values on.
+                            Kind::Special => stack.extend(args.iter().map(|a| (a, single))),
+                            Kind::Fn { lift, .. } => {
+                                for (i, a) in args.iter().enumerate() {
+                                    stack.push((a, lift >> i.min(31) & 1 == 1));
                                 }
                             }
                         }

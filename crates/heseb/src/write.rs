@@ -1,0 +1,1060 @@
+//! Writes a plan as an XLSX file.
+//!
+//! The file format is left to `rust_xlsxwriter`. Nothing here decides
+//! anything: the plan says where every cell stands, how it looks and what
+//! every formula gives.
+
+use std::collections::HashMap;
+
+use rust_xlsxwriter as xl;
+
+use crate::addr::Range;
+use crate::build::{
+    ChartRange, Content, Plan, PlanChart, PlanLink, PlanSeries, PlanSheet, PlanTable, SeriesName,
+};
+use crate::color::Color;
+use crate::formula::Value;
+use crate::model::{
+    Axis, ChartKind, Hidden, Labels, LegendPosition, Run, Stacking, TotalFn, TrendKind,
+};
+use crate::style::{
+    Border, BorderStyle, Fill, HAlign, Pattern, Rotation, Script, StyleProps, Underline, VAlign,
+};
+
+/// The moment stored as the time of creation when none is given, so that
+/// the same input gives the same file: 2000-01-01.
+const FIXED_CREATED: f64 = 36526.0;
+
+type R<T> = Result<T, xl::XlsxError>;
+
+fn color(c: Color) -> xl::Color {
+    xl::Color::RGB((u32::from(c.0) << 16) | (u32::from(c.1) << 8) | u32::from(c.2))
+}
+
+fn border(s: BorderStyle) -> xl::FormatBorder {
+    use xl::FormatBorder as B;
+    match s {
+        BorderStyle::None => B::None,
+        BorderStyle::Thin => B::Thin,
+        BorderStyle::Hair => B::Hair,
+        BorderStyle::Medium => B::Medium,
+        BorderStyle::Thick => B::Thick,
+        BorderStyle::Dashed => B::Dashed,
+        BorderStyle::Dotted => B::Dotted,
+        BorderStyle::Double => B::Double,
+        BorderStyle::MediumDashed => B::MediumDashed,
+        BorderStyle::DashDot => B::DashDot,
+        BorderStyle::MediumDashDot => B::MediumDashDot,
+        BorderStyle::DashDotDot => B::DashDotDot,
+        BorderStyle::MediumDashDotDot => B::MediumDashDotDot,
+        BorderStyle::SlantDashDot => B::SlantDashDot,
+    }
+}
+
+fn pattern(p: Pattern) -> xl::FormatPattern {
+    use xl::FormatPattern as P;
+    match p {
+        Pattern::Solid => P::Solid,
+        Pattern::Gray50 => P::MediumGray,
+        Pattern::Gray75 => P::DarkGray,
+        Pattern::Gray25 => P::LightGray,
+        Pattern::Gray125 => P::Gray125,
+        Pattern::Gray0625 => P::Gray0625,
+        Pattern::HorizontalStripe => P::DarkHorizontal,
+        Pattern::VerticalStripe => P::DarkVertical,
+        Pattern::DiagonalStripe => P::DarkUp,
+        Pattern::ReverseDiagonalStripe => P::DarkDown,
+        Pattern::Crosshatch => P::DarkGrid,
+        Pattern::DiagonalCrosshatch => P::DarkTrellis,
+        Pattern::ThinHorizontal => P::LightHorizontal,
+        Pattern::ThinVertical => P::LightVertical,
+        Pattern::ThinDiagonal => P::LightUp,
+        Pattern::ThinReverseDiagonal => P::LightDown,
+        Pattern::ThinCrosshatch => P::LightGrid,
+        Pattern::ThinDiagonalCrosshatch => P::LightTrellis,
+    }
+}
+
+/// The font of a look or of a run of rich text.
+#[allow(clippy::too_many_arguments)]
+fn font(
+    mut f: xl::Format,
+    name: Option<&str>,
+    size: Option<f64>,
+    bold: bool,
+    italic: Option<bool>,
+    underline: Option<Underline>,
+    strike: Option<bool>,
+    script: Option<Script>,
+    col: Option<Color>,
+) -> xl::Format {
+    if let Some(n) = name {
+        f = f.set_font_name(n);
+    }
+    if let Some(s) = size {
+        f = f.set_font_size(s);
+    }
+    if bold {
+        f = f.set_bold();
+    }
+    if italic == Some(true) {
+        f = f.set_italic();
+    }
+    match underline {
+        Some(Underline::Single) => f = f.set_underline(xl::FormatUnderline::Single),
+        Some(Underline::Double) => f = f.set_underline(xl::FormatUnderline::Double),
+        Some(Underline::Accounting) => f = f.set_underline(xl::FormatUnderline::SingleAccounting),
+        Some(Underline::DoubleAccounting) => {
+            f = f.set_underline(xl::FormatUnderline::DoubleAccounting)
+        }
+        Some(Underline::None) | None => {}
+    }
+    if strike == Some(true) {
+        f = f.set_font_strikethrough();
+    }
+    match script {
+        Some(Script::Super) => f = f.set_font_script(xl::FormatScript::Superscript),
+        Some(Script::Sub) => f = f.set_font_script(xl::FormatScript::Subscript),
+        Some(Script::None) | None => {}
+    }
+    if let Some(c) = col {
+        f = f.set_font_color(color(c));
+    }
+    f
+}
+
+/// A look as the writer wants it.
+fn format(p: &StyleProps) -> xl::Format {
+    let mut f = font(
+        xl::Format::new(),
+        p.font.as_deref(),
+        p.size.map(|s| s.0),
+        p.is_bold(),
+        p.italic,
+        p.underline.map(|u| u.0),
+        p.strike,
+        p.script,
+        p.color,
+    );
+    if let Some(Fill::Pattern {
+        pattern: pat,
+        color: c,
+        background,
+    }) = p.fill
+    {
+        if pat == Pattern::Solid {
+            f = f
+                .set_pattern(xl::FormatPattern::Solid)
+                .set_background_color(color(c));
+        } else {
+            f = f.set_pattern(pattern(pat)).set_foreground_color(color(c));
+            if let Some(b) = background {
+                f = f.set_background_color(color(b));
+            }
+        }
+    }
+    if let Some(b) = p.border {
+        let side = |s: Option<Border>| s.filter(|b| b.style != BorderStyle::None);
+        if let Some(s) = side(b.top) {
+            f = f.set_border_top(border(s.style));
+            if let Some(c) = s.color {
+                f = f.set_border_top_color(color(c));
+            }
+        }
+        if let Some(s) = side(b.bottom) {
+            f = f.set_border_bottom(border(s.style));
+            if let Some(c) = s.color {
+                f = f.set_border_bottom_color(color(c));
+            }
+        }
+        if let Some(s) = side(b.left) {
+            f = f.set_border_left(border(s.style));
+            if let Some(c) = s.color {
+                f = f.set_border_left_color(color(c));
+            }
+        }
+        if let Some(s) = side(b.right) {
+            f = f.set_border_right(border(s.style));
+            if let Some(c) = s.color {
+                f = f.set_border_right_color(color(c));
+            }
+        }
+        let (up, down) = (side(b.diagonal_up), side(b.diagonal_down));
+        if let Some(s) = up.or(down) {
+            f = f
+                .set_border_diagonal(border(s.style))
+                .set_border_diagonal_type(match (up, down) {
+                    (Some(_), Some(_)) => xl::FormatDiagonalBorder::BorderUpDown,
+                    (Some(_), None) => xl::FormatDiagonalBorder::BorderUp,
+                    _ => xl::FormatDiagonalBorder::BorderDown,
+                });
+            if let Some(c) = s.color {
+                f = f.set_border_diagonal_color(color(c));
+            }
+        }
+    }
+    if let Some(h) = p.halign() {
+        f = f.set_align(match h {
+            HAlign::General => xl::FormatAlign::General,
+            HAlign::Left => xl::FormatAlign::Left,
+            HAlign::Center => xl::FormatAlign::Center,
+            HAlign::Right => xl::FormatAlign::Right,
+            HAlign::Justify => xl::FormatAlign::Justify,
+            HAlign::Fill => xl::FormatAlign::Fill,
+            HAlign::Distributed => xl::FormatAlign::Distributed,
+            HAlign::CenterAcross => xl::FormatAlign::CenterAcross,
+        });
+    }
+    if let Some(v) = p.v_align() {
+        f = f.set_align(match v {
+            VAlign::Bottom => xl::FormatAlign::Bottom,
+            VAlign::Middle => xl::FormatAlign::VerticalCenter,
+            VAlign::Top => xl::FormatAlign::Top,
+            VAlign::Justify => xl::FormatAlign::VerticalJustify,
+            VAlign::Distributed => xl::FormatAlign::VerticalDistributed,
+        });
+    }
+    if p.wrap == Some(true) {
+        f = f.set_text_wrap();
+    }
+    if p.shrink == Some(true) {
+        f = f.set_shrink();
+    }
+    match p.rotate {
+        Some(Rotation::Degrees(d)) if d != 0 => f = f.set_rotation(d),
+        Some(Rotation::Stacked) => f = f.set_rotation(270),
+        _ => {}
+    }
+    if let Some(i) = p.indent.filter(|i| *i > 0) {
+        f = f.set_indent(i);
+    }
+    if let Some(code) = p
+        .format
+        .as_deref()
+        .filter(|c| !c.eq_ignore_ascii_case("General"))
+    {
+        f = f.set_num_format(code);
+    }
+    if p.locked == Some(false) {
+        f = f.set_unlocked();
+    }
+    if p.hide_formula == Some(true) {
+        f = f.set_hidden();
+    }
+    f
+}
+
+fn run_format(r: &Run, base: &StyleProps) -> xl::Format {
+    font(
+        xl::Format::new(),
+        r.font.as_deref().or(base.font.as_deref()),
+        r.size.or(base.size).map(|s| s.0),
+        r.bold.unwrap_or_else(|| base.is_bold()),
+        r.italic.or(base.italic),
+        r.underline.or(base.underline).map(|u| u.0),
+        r.strike.or(base.strike),
+        r.script.or(base.script),
+        r.color.or(base.color),
+    )
+}
+
+/// A value as the cached result of a formula.
+fn result_text(v: &Value) -> String {
+    match v {
+        Value::Num(n) => {
+            if *n == 0.0 {
+                "0".into()
+            } else {
+                format!("{n}")
+            }
+        }
+        Value::Text(s) => s.to_string(),
+        Value::Bool(true) => "TRUE".into(),
+        Value::Bool(false) => "FALSE".into(),
+        Value::Err(k) => k.as_str().to_owned(),
+        _ => String::new(),
+    }
+}
+
+struct Formats<'a> {
+    plan: &'a Plan,
+    made: HashMap<u32, xl::Format>,
+}
+
+impl Formats<'_> {
+    fn get(&mut self, id: u32) -> &xl::Format {
+        let plan = self.plan;
+        self.made
+            .entry(id)
+            .or_insert_with(|| format(&plan.styles[id as usize]))
+    }
+}
+
+const LIGHT: [xl::TableStyle; 21] = {
+    use xl::TableStyle::*;
+    [
+        Light1, Light2, Light3, Light4, Light5, Light6, Light7, Light8, Light9, Light10, Light11,
+        Light12, Light13, Light14, Light15, Light16, Light17, Light18, Light19, Light20, Light21,
+    ]
+};
+const MEDIUM: [xl::TableStyle; 28] = {
+    use xl::TableStyle::*;
+    [
+        Medium1, Medium2, Medium3, Medium4, Medium5, Medium6, Medium7, Medium8, Medium9, Medium10,
+        Medium11, Medium12, Medium13, Medium14, Medium15, Medium16, Medium17, Medium18, Medium19,
+        Medium20, Medium21, Medium22, Medium23, Medium24, Medium25, Medium26, Medium27, Medium28,
+    ]
+};
+const DARK: [xl::TableStyle; 11] = {
+    use xl::TableStyle::*;
+    [
+        Dark1, Dark2, Dark3, Dark4, Dark5, Dark6, Dark7, Dark8, Dark9, Dark10, Dark11,
+    ]
+};
+
+fn table_style(name: Option<&str>) -> xl::TableStyle {
+    let Some(name) = name.and_then(|n| n.strip_prefix("TableStyle")) else {
+        return xl::TableStyle::None;
+    };
+    let pick = |prefix: &str, list: &[xl::TableStyle]| -> Option<xl::TableStyle> {
+        let n: usize = name.strip_prefix(prefix)?.parse().ok()?;
+        list.get(n.checked_sub(1)?).copied()
+    };
+    pick("Light", &LIGHT)
+        .or_else(|| pick("Medium", &MEDIUM))
+        .or_else(|| pick("Dark", &DARK))
+        .unwrap_or(xl::TableStyle::Medium2)
+}
+
+fn table(t: &PlanTable) -> xl::Table {
+    let columns: Vec<xl::TableColumn> = t
+        .columns
+        .iter()
+        .map(|c| {
+            let mut col = xl::TableColumn::new().set_header(&c.name);
+            if let Some(f) = &c.formula {
+                col = col.set_formula(xl::Formula::new(f));
+            }
+            if let Some(l) = &c.total_label {
+                col = col.set_total_label(l);
+            } else if let Some(f) = c.total {
+                col = col.set_total_function(match f {
+                    TotalFn::Sum => xl::TableFunction::Sum,
+                    TotalFn::Average => xl::TableFunction::Average,
+                    TotalFn::Count => xl::TableFunction::Count,
+                    TotalFn::CountNumbers => xl::TableFunction::CountNumbers,
+                    TotalFn::Min => xl::TableFunction::Min,
+                    TotalFn::Max => xl::TableFunction::Max,
+                    TotalFn::StdDev => xl::TableFunction::StdDev,
+                    TotalFn::Var => xl::TableFunction::Var,
+                });
+            } else if let Some(f) = &c.total_formula {
+                col = col.set_total_function(xl::TableFunction::Custom(xl::Formula::new(f)));
+            }
+            col
+        })
+        .collect();
+    xl::Table::new()
+        .set_name(&t.name)
+        .set_style(table_style(t.style.as_deref()))
+        .set_header_row(t.header)
+        .set_total_row(t.totals)
+        .set_banded_rows(t.banded_rows)
+        .set_banded_columns(t.banded_columns)
+        .set_first_column(t.first_column)
+        .set_last_column(t.last_column)
+        .set_autofilter(t.filter)
+        .set_columns(&columns)
+}
+
+fn chart_type(
+    kind: ChartKind,
+    stacked: Stacking,
+    smooth: Option<bool>,
+    markers: Option<bool>,
+) -> xl::ChartType {
+    use xl::ChartType as T;
+    match (kind, stacked) {
+        (ChartKind::Column, Stacking::None) => T::Column,
+        (ChartKind::Column, Stacking::Stacked) => T::ColumnStacked,
+        (ChartKind::Column, Stacking::Percent) => T::ColumnPercentStacked,
+        (ChartKind::Bar, Stacking::None) => T::Bar,
+        (ChartKind::Bar, Stacking::Stacked) => T::BarStacked,
+        (ChartKind::Bar, Stacking::Percent) => T::BarPercentStacked,
+        (ChartKind::Line, Stacking::None) => T::Line,
+        (ChartKind::Line, Stacking::Stacked) => T::LineStacked,
+        (ChartKind::Line, Stacking::Percent) => T::LinePercentStacked,
+        (ChartKind::Area, Stacking::None) => T::Area,
+        (ChartKind::Area, Stacking::Stacked) => T::AreaStacked,
+        (ChartKind::Area, Stacking::Percent) => T::AreaPercentStacked,
+        (ChartKind::Pie, _) => T::Pie,
+        (ChartKind::Doughnut, _) => T::Doughnut,
+        (ChartKind::Scatter, _) => match (smooth, markers) {
+            (None, _) => T::Scatter,
+            (Some(true), Some(false)) => T::ScatterSmooth,
+            (Some(true), _) => T::ScatterSmoothWithMarkers,
+            (Some(false), Some(false)) => T::ScatterStraight,
+            (Some(false), _) => T::ScatterStraightWithMarkers,
+        },
+        (ChartKind::Radar, _) => {
+            if markers == Some(true) {
+                T::RadarWithMarkers
+            } else {
+                T::Radar
+            }
+        }
+        (ChartKind::Stock, _) => T::Stock,
+    }
+}
+
+fn data_label(l: &Labels) -> xl::ChartDataLabel {
+    let mut d = xl::ChartDataLabel::new();
+    if l.value {
+        d.show_value();
+    }
+    if l.category {
+        d.show_category_name();
+    }
+    if l.series {
+        d.show_series_name();
+    }
+    if l.percent {
+        d.show_percentage();
+    }
+    if let Some(f) = &l.format {
+        d.set_num_format(f);
+    }
+    if let Some(p) = &l.position {
+        use xl::ChartDataLabelPosition as P;
+        d.set_position(match p.as_str() {
+            "center" => P::Center,
+            "inside-end" => P::InsideEnd,
+            "outside-end" => P::OutsideEnd,
+            "inside-base" => P::InsideBase,
+            "above" => P::Above,
+            "below" => P::Below,
+            "left" => P::Left,
+            "right" => P::Right,
+            "best-fit" => P::BestFit,
+            _ => P::Default,
+        });
+    }
+    d
+}
+
+fn axis(a: &Axis, out: &mut xl::ChartAxis, value_axis: bool) {
+    if let Some(t) = &a.title {
+        out.set_name(t.as_str());
+    }
+    if let Some(v) = a.min {
+        out.set_min(v);
+    }
+    if let Some(v) = a.max {
+        out.set_max(v);
+    }
+    if let Some(v) = a.step {
+        out.set_major_unit(v);
+    }
+    if let Some(f) = &a.format {
+        out.set_num_format(f);
+    }
+    if let Some(g) = a.gridlines {
+        out.set_major_gridlines(g);
+    } else if !value_axis {
+        out.set_major_gridlines(false);
+    }
+    if a.reverse {
+        out.set_reverse();
+    }
+    if a.log {
+        out.set_log_base(10);
+    }
+    if a.hidden {
+        out.set_hidden(true);
+    }
+}
+
+struct Writer<'a> {
+    plan: &'a Plan,
+    formats: Formats<'a>,
+}
+
+impl Writer<'_> {
+    fn range(&self, r: ChartRange) -> (&str, u32, u16, u32, u16) {
+        (
+            self.plan.sheets[r.sheet].name.as_str(),
+            r.range.r1,
+            r.range.c1 as u16,
+            r.range.r2,
+            r.range.c2 as u16,
+        )
+    }
+
+    fn series(
+        &self,
+        c: &PlanChart,
+        s: &PlanSeries,
+        index: usize,
+        kind: ChartKind,
+        out: &mut xl::ChartSeries,
+    ) {
+        out.set_values(self.range(s.values));
+        if let Some(cats) = s.categories {
+            out.set_categories(self.range(cats));
+        }
+        match &s.name {
+            Some(SeriesName::Text(t)) => {
+                out.set_name(t.as_str());
+            }
+            Some(SeriesName::Cell(r)) => {
+                out.set_name((
+                    self.plan.sheets[r.sheet].name.as_str(),
+                    r.range.r1,
+                    r.range.c1 as u16,
+                ));
+            }
+            None => {}
+        }
+        if s.secondary {
+            out.set_secondary_axis(true);
+        }
+        let lined = matches!(
+            kind,
+            ChartKind::Line | ChartKind::Scatter | ChartKind::Radar | ChartKind::Stock
+        );
+        let col = s.color.or_else(|| {
+            if c.colors.is_empty() || matches!(kind, ChartKind::Pie | ChartKind::Doughnut) {
+                None
+            } else {
+                Some(c.colors[index % c.colors.len()])
+            }
+        });
+        if col.is_some() || s.line_width.is_some() {
+            let mut f = xl::ChartFormat::new();
+            if lined {
+                let mut line = xl::ChartLine::new();
+                if let Some(col) = col {
+                    line.set_color(color(col));
+                }
+                if let Some(w) = s.line_width {
+                    line.set_width(w);
+                }
+                f.set_line(&line);
+            } else if let Some(col) = col {
+                f.set_solid_fill(xl::ChartSolidFill::new().set_color(color(col)));
+            }
+            out.set_format(&mut f);
+        }
+        if matches!(kind, ChartKind::Pie | ChartKind::Doughnut) && !c.colors.is_empty() {
+            let n = s.values.range.area().min(4096) as usize;
+            let points: Vec<xl::Color> = (0..n)
+                .map(|i| color(c.colors[i % c.colors.len()]))
+                .collect();
+            out.set_point_colors(&points);
+        }
+        if matches!(
+            kind,
+            ChartKind::Line | ChartKind::Scatter | ChartKind::Radar
+        ) {
+            match s.markers.or(c.markers) {
+                Some(true) => {
+                    let mut m = xl::ChartMarker::new();
+                    m.set_automatic();
+                    if let (Some(col), ChartKind::Line | ChartKind::Scatter) = (col, kind) {
+                        m.set_format(
+                            xl::ChartFormat::new()
+                                .set_solid_fill(xl::ChartSolidFill::new().set_color(color(col))),
+                        );
+                    }
+                    out.set_marker(&m);
+                }
+                Some(false) if kind == ChartKind::Line => {
+                    out.set_marker(xl::ChartMarker::new().set_none());
+                }
+                _ => {}
+            }
+            if kind == ChartKind::Line {
+                if let Some(sm) = s.smooth.or(c.smooth) {
+                    out.set_smooth(sm);
+                }
+            }
+        }
+        if let Some(l) = s.labels.as_ref().or(c.labels.as_ref()) {
+            out.set_data_label(&data_label(l));
+        }
+        if let Some(t) = &s.trendline {
+            let mut tl = xl::ChartTrendline::new();
+            tl.set_type(match t.kind {
+                TrendKind::Linear => xl::ChartTrendlineType::Linear,
+                TrendKind::Exponential => xl::ChartTrendlineType::Exponential,
+                TrendKind::Logarithmic => xl::ChartTrendlineType::Logarithmic,
+                TrendKind::Polynomial => xl::ChartTrendlineType::Polynomial(t.order.unwrap_or(2)),
+                TrendKind::Power => xl::ChartTrendlineType::Power,
+                TrendKind::MovingAverage => {
+                    xl::ChartTrendlineType::MovingAverage(t.period.unwrap_or(2).min(255) as u8)
+                }
+            });
+            if let Some(n) = &t.name {
+                tl.set_name(n);
+            }
+            tl.display_equation(t.equation);
+            tl.display_r_squared(t.r_squared);
+            if let Some(col) = t.color {
+                tl.set_format(
+                    xl::ChartFormat::new().set_line(xl::ChartLine::new().set_color(color(col))),
+                );
+            }
+            out.set_trendline(&tl);
+        }
+        if index == 0 && matches!(kind, ChartKind::Column | ChartKind::Bar) {
+            if let Some(g) = c.gap {
+                out.set_gap(g);
+            }
+            if let Some(o) = c.overlap {
+                out.set_overlap(o.clamp(-100, 100) as i8);
+            } else if c.stacked != Stacking::None {
+                out.set_overlap(100);
+            }
+        }
+    }
+
+    fn chart(&self, c: &PlanChart) -> xl::Chart {
+        let mut chart = xl::Chart::new(chart_type(c.kind, c.stacked, c.smooth, c.markers));
+        let mut index = 0;
+        for s in c.series.iter().filter(|s| s.kind.is_none()) {
+            self.series(c, s, index, c.kind, chart.add_series());
+            index += 1;
+        }
+        // Series of another kind are charts of their own laid over this one.
+        let mut other: Vec<ChartKind> = Vec::new();
+        for s in &c.series {
+            if let Some(k) = s.kind {
+                if !other.contains(&k) {
+                    other.push(k);
+                }
+            }
+        }
+        for k in other {
+            let mut second = xl::Chart::new(chart_type(k, Stacking::None, c.smooth, c.markers));
+            for s in c.series.iter().filter(|s| s.kind == Some(k)) {
+                self.series(c, s, index, k, second.add_series());
+                index += 1;
+            }
+            chart.combine(&second);
+        }
+        match &c.title {
+            Some(t) => {
+                chart.title().set_name(t.as_str());
+            }
+            None => {
+                chart.title().set_hidden();
+            }
+        }
+        if !matches!(c.kind, ChartKind::Pie | ChartKind::Doughnut) {
+            let bar = c.kind == ChartKind::Bar;
+            let scatter = c.kind == ChartKind::Scatter;
+            axis(&c.x_axis, chart.x_axis(), scatter);
+            axis(&c.y_axis, chart.y_axis(), true);
+            let _ = bar;
+            if c.series.iter().any(|s| s.secondary) {
+                axis(&c.y2_axis, chart.y2_axis(), true);
+                if c.y2_axis.gridlines.is_none() {
+                    chart.y2_axis().set_major_gridlines(false);
+                }
+            }
+        }
+        match c.legend {
+            LegendPosition::None => {
+                chart.legend().set_hidden();
+            }
+            LegendPosition::Right => {
+                chart.legend().set_position(xl::ChartLegendPosition::Right);
+            }
+            LegendPosition::Left => {
+                chart.legend().set_position(xl::ChartLegendPosition::Left);
+            }
+            LegendPosition::Top => {
+                chart.legend().set_position(xl::ChartLegendPosition::Top);
+            }
+            LegendPosition::Bottom => {
+                chart.legend().set_position(xl::ChartLegendPosition::Bottom);
+            }
+            LegendPosition::TopRight => {
+                chart
+                    .legend()
+                    .set_position(xl::ChartLegendPosition::TopRight);
+            }
+        }
+        if let Some(s) = c.style {
+            chart.set_style(s);
+        }
+        if let (Some(h), ChartKind::Doughnut) = (c.hole, c.kind) {
+            chart.set_hole_size(h);
+        }
+        chart.set_width(c.width.round() as u32);
+        chart.set_height(c.height.round() as u32);
+        if let Some(a) = &c.alt {
+            chart.set_alt_text(a);
+        }
+        chart
+    }
+
+    fn sheet(&mut self, si: usize, ws: &mut xl::Worksheet) -> R<()> {
+        let plan = self.plan;
+        let s: &PlanSheet = &plan.sheets[si];
+        ws.set_name(&s.name)?;
+        if si == plan.active {
+            ws.set_active(true);
+        }
+        match s.hidden {
+            Hidden::No => {}
+            Hidden::Yes => {
+                ws.set_hidden(true);
+            }
+            Hidden::Very => {
+                ws.set_very_hidden(true);
+            }
+        }
+        if s.right_to_left {
+            ws.set_right_to_left(true);
+        }
+        if !s.gridlines {
+            ws.set_screen_gridlines(false);
+        }
+        if !s.show_zeros {
+            ws.set_hidden_zeroes(true);
+        }
+        if let Some(c) = s.tab_color {
+            ws.set_tab_color(color(c));
+        }
+        if let Some(z) = s.zoom {
+            ws.set_zoom(z);
+        }
+        if s.freeze.rows > 0 || s.freeze.columns > 0 {
+            ws.set_freeze_panes(s.freeze.rows, s.freeze.columns as u16)?;
+        }
+
+        // Columns.
+        for (&c, col) in &s.columns {
+            let c16 = c as u16;
+            if let Some(w) = col.width {
+                ws.set_column_width(c16, w)?;
+            }
+            if col.style != 0 {
+                ws.set_column_format(c16, self.formats.get(col.style))?;
+            }
+            if col.hidden {
+                ws.set_column_hidden(c16)?;
+            }
+        }
+        for level in 1..=7u8 {
+            let mut run: Option<(u32, u32, bool)> = None;
+            let mut runs = Vec::new();
+            for (&c, col) in &s.columns {
+                if col.level >= level {
+                    run = match run {
+                        Some((a, b, closed)) if b + 1 == c => Some((a, c, closed || col.collapsed)),
+                        Some(r) => {
+                            runs.push(r);
+                            Some((c, c, col.collapsed))
+                        }
+                        None => Some((c, c, col.collapsed)),
+                    };
+                }
+            }
+            runs.extend(run);
+            for (a, b, closed) in runs {
+                if closed {
+                    ws.group_columns_collapsed(a as u16, b as u16)?;
+                } else {
+                    ws.group_columns(a as u16, b as u16)?;
+                }
+            }
+        }
+        // Rows.
+        for (&r, row) in &s.rows {
+            if let Some(h) = row.height {
+                ws.set_row_height(r, h)?;
+            }
+            if row.style != 0 {
+                ws.set_row_format(r, self.formats.get(row.style))?;
+            }
+            if row.hidden {
+                ws.set_row_hidden(r)?;
+            }
+        }
+        for level in 1..=7u8 {
+            let mut run: Option<(u32, u32, bool)> = None;
+            let mut runs = Vec::new();
+            for (&r, row) in &s.rows {
+                if row.level >= level {
+                    run = match run {
+                        Some((a, b, closed)) if b + 1 == r => Some((a, r, closed || row.collapsed)),
+                        Some(x) => {
+                            runs.push(x);
+                            Some((r, r, row.collapsed))
+                        }
+                        None => Some((r, r, row.collapsed)),
+                    };
+                }
+            }
+            runs.extend(run);
+            for (a, b, closed) in runs {
+                if closed {
+                    ws.group_rows_collapsed(a, b)?;
+                } else {
+                    ws.group_rows(a, b)?;
+                }
+            }
+        }
+
+        // Tables and merged ranges come first: the cells written after
+        // them carry the contents and the results.
+        for t in &s.tables {
+            let r: Range = t.range;
+            ws.add_table(r.r1, r.c1 as u16, r.r2, r.c2 as u16, &table(t))?;
+        }
+        for m in &s.merges {
+            let style = s.cells.get(&(m.r1, m.c1)).map_or(0, |c| c.style);
+            ws.merge_range(
+                m.r1,
+                m.c1 as u16,
+                m.r2,
+                m.c2 as u16,
+                "",
+                self.formats.get(style),
+            )?;
+        }
+
+        // Cells. Dynamic array formulas first, because the writer fills
+        // their ranges with zeros, which the values then replace.
+        for (&(r, c), cell) in &s.cells {
+            if let Content::Formula(f) = &cell.content {
+                if f.dynamic {
+                    let c16 = c as u16;
+                    let range = f.spill.unwrap_or(Range {
+                        r1: r,
+                        c1: c,
+                        r2: r,
+                        c2: c,
+                    });
+                    let mut formula = xl::Formula::new(&f.text);
+                    if let Some(v) = &f.result {
+                        formula = formula.set_result(result_text(v));
+                    }
+                    let fmt = self.formats.get(cell.style);
+                    ws.write_dynamic_array_formula_with_format(
+                        r,
+                        c16,
+                        range.r2.max(r),
+                        range.c2.max(c) as u16,
+                        formula,
+                        fmt,
+                    )?;
+                }
+            }
+        }
+        for (&(r, c), cell) in &s.cells {
+            let c16 = c as u16;
+            let link = cell.extra.as_ref().and_then(|e| e.link.as_ref());
+            if let Some(l) = link {
+                let (target, tip) = match l {
+                    PlanLink::Url { url, tip } => (url.clone(), tip.clone()),
+                    PlanLink::Place { to, tip } => (format!("internal:{to}"), tip.clone()),
+                };
+                let text = match &cell.content {
+                    Content::Text(t) => t.clone(),
+                    _ => String::new(),
+                };
+                let fmt = self.formats.get(cell.style);
+                ws.write_url_with_options(
+                    r,
+                    c16,
+                    xl::Url::new(target),
+                    text,
+                    tip.unwrap_or_default(),
+                    Some(fmt),
+                )?;
+            }
+            match &cell.content {
+                Content::Blank => {
+                    if link.is_none() {
+                        ws.write_blank(r, c16, self.formats.get(cell.style))?;
+                    }
+                }
+                Content::Number(n) => {
+                    ws.write_number_with_format(r, c16, *n, self.formats.get(cell.style))?;
+                }
+                Content::Text(t) => {
+                    if link.is_none() {
+                        if t.is_empty() {
+                            ws.write_blank(r, c16, self.formats.get(cell.style))?;
+                        } else {
+                            ws.write_string_with_format(r, c16, t, self.formats.get(cell.style))?;
+                        }
+                    }
+                }
+                Content::Bool(b) => {
+                    ws.write_boolean_with_format(r, c16, *b, self.formats.get(cell.style))?;
+                }
+                Content::Error(k) => {
+                    // An error value is stored as the formula that gives it.
+                    let f = xl::Formula::new(k.as_str()).set_result(k.as_str());
+                    ws.write_formula_with_format(r, c16, f, self.formats.get(cell.style))?;
+                }
+                Content::Rich(runs) => {
+                    let base = &plan.styles[cell.style as usize];
+                    if runs.len() == 1 {
+                        let own = run_format(&runs[0], base);
+                        let merged = own.merge(self.formats.get(cell.style));
+                        ws.write_string_with_format(r, c16, &runs[0].text, &merged)?;
+                    } else {
+                        let made: Vec<xl::Format> =
+                            runs.iter().map(|run| run_format(run, base)).collect();
+                        let parts: Vec<(&xl::Format, &str)> = made
+                            .iter()
+                            .zip(runs)
+                            .map(|(f, run)| (f, run.text.as_str()))
+                            .collect();
+                        ws.write_rich_string_with_format(
+                            r,
+                            c16,
+                            &parts,
+                            self.formats.get(cell.style),
+                        )?;
+                    }
+                }
+                Content::Formula(f) => {
+                    if !f.dynamic {
+                        let mut formula = xl::Formula::new(&f.text);
+                        if let Some(v) = &f.result {
+                            formula = formula.set_result(result_text(v));
+                        }
+                        ws.write_formula_with_format(
+                            r,
+                            c16,
+                            formula,
+                            self.formats.get(cell.style),
+                        )?;
+                    }
+                }
+                Content::Spilled(v) => match v {
+                    Value::Num(n) => {
+                        ws.write_number_with_format(r, c16, *n, self.formats.get(cell.style))?;
+                    }
+                    Value::Text(t) => {
+                        ws.write_string_with_format(
+                            r,
+                            c16,
+                            t.as_ref(),
+                            self.formats.get(cell.style),
+                        )?;
+                    }
+                    Value::Bool(b) => {
+                        ws.write_boolean_with_format(r, c16, *b, self.formats.get(cell.style))?;
+                    }
+                    Value::Err(k) => {
+                        ws.write_string_with_format(
+                            r,
+                            c16,
+                            k.as_str(),
+                            self.formats.get(cell.style),
+                        )?;
+                    }
+                    _ => {}
+                },
+            }
+            if let Some(n) = cell.extra.as_ref().and_then(|e| e.note.as_ref()) {
+                let author = plan.info.author.0.first().map_or("", String::as_str);
+                let note = xl::Note::new(n).add_author_prefix(false).set_author(author);
+                ws.insert_note(r, c16, &note)?;
+            }
+        }
+
+        for c in &s.charts {
+            let chart = self.chart(c);
+            ws.insert_chart(c.at.row, c.at.col as u16, &chart)?;
+        }
+        Ok(())
+    }
+}
+
+/// Writes the plan as the bytes of an XLSX file.
+pub fn write(plan: &Plan) -> Result<Vec<u8>, String> {
+    write_inner(plan).map_err(|e| e.to_string())
+}
+
+fn write_inner(plan: &Plan) -> R<Vec<u8>> {
+    let mut wb = xl::Workbook::new();
+    let info = &plan.info;
+    let serial = plan.created.unwrap_or(FIXED_CREATED);
+    let (y, m, d) = crate::date::ymd_from_serial(serial).unwrap_or((2000, 1, 1));
+    let (h, min, sec, _) = crate::date::hms_from_serial(serial);
+    let created = xl::ExcelDateTime::from_ymd(y.clamp(1900, 9999) as u16, m as u8, d as u8)?
+        .and_hms(h as u16, min as u8, f64::from(sec))?;
+    let mut props = xl::DocProperties::new().set_creation_datetime(&created);
+    if let Some(v) = &info.title {
+        props = props.set_title(v);
+    }
+    if !info.author.0.is_empty() {
+        props = props.set_author(info.author.0.join("; "));
+    }
+    if let Some(v) = &info.subject {
+        props = props.set_subject(v);
+    }
+    if !info.keywords.0.is_empty() {
+        props = props.set_keywords(info.keywords.0.join(", "));
+    }
+    if let Some(v) = &info.comment {
+        props = props.set_comment(v);
+    }
+    if let Some(v) = &info.company {
+        props = props.set_company(v);
+    }
+    if let Some(v) = &info.manager {
+        props = props.set_manager(v);
+    }
+    if let Some(v) = &info.category {
+        props = props.set_category(v);
+    }
+    if let Some(v) = &info.status {
+        props = props.set_status(v);
+    }
+    for (k, v) in &info.custom {
+        props = match v {
+            serde_json::Value::String(s) => props.set_custom_property(k, s),
+            serde_json::Value::Bool(b) => props.set_custom_property(k, *b),
+            serde_json::Value::Number(n) => match n.as_i64().and_then(|i| i32::try_from(i).ok()) {
+                Some(i) => props.set_custom_property(k, i),
+                None => props.set_custom_property(k, n.as_f64().unwrap_or(0.0)),
+            },
+            _ => props,
+        };
+    }
+    wb.set_properties(&props);
+
+    let mut w = Writer {
+        plan,
+        formats: Formats {
+            plan,
+            made: HashMap::new(),
+        },
+    };
+    for si in 0..plan.sheets.len() {
+        let mut ws = xl::Worksheet::new();
+        w.sheet(si, &mut ws)?;
+        wb.push_worksheet(ws);
+    }
+    for n in &plan.names {
+        let name = match n.scope {
+            Some(s) => format!(
+                "{}!{}",
+                crate::addr::quote_sheet(&plan.sheets[s].name),
+                n.name
+            ),
+            None => n.name.clone(),
+        };
+        wb.define_name(name, &format!("={}", n.formula))?;
+    }
+    wb.save_to_buffer()
+}

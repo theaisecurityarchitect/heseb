@@ -1,0 +1,10 @@
+Heseb
+Copyright the Heseb authors. Licensed under MIT or Apache-2.0.
+
+crates/heseb/src/decode.rs, the reading of JSON into Rust types with paths,
+reasons and suggestions, was taken from Medu (same authors, MIT or
+Apache-2.0) and adapted.
+
+XLSX files are written with rust_xlsxwriter (https://github.com/jmcnamara/rust_xlsxwriter),
+Copyright John McNamara, licensed under MIT or Apache-2.0. It is used as a
+library and is not part of this source tree.
