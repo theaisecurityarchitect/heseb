@@ -504,6 +504,12 @@ fn what_is_not_certain_is_said() {
         "XMATCH(\"a\",{\"a\"},3)",
         "ODDFPRICE(39763,44256,39736,39880,0.0785,0.0625,100,2,1)",
         "GROUPBY(A1:A3,B1:B3,SUM)",
+        "GROUPBY({\"a\";\"A\"},{1;2},SUM)",
+        "GROUPBY({\"a\";\"b\"},{1;1},SUM,,,2)",
+        "GROUPBY({\"a\",1;\"b\",2},{1;1},SUM)",
+        "GROUPBY({\"a\";\"b\"},{1;2},HSTACK(SUM,MAX))",
+        "GROUPBY({\"a\";\"b\"},{1;2},PERCENTOF)",
+        "PIVOTBY({\"a\";\"b\"},,{1;2},SUM)",
         "BESSELJ(1E+300,2)",
         "CHISQ.INV(0.5,10000000000)",
     ] {
@@ -934,4 +940,58 @@ fn regular_expressions() {
         r#"REGEXTEST(REPT("a",30000),"["&REPT("bc",8000)&"]*d")"#,
     );
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+/// The order, the totals and the layout as the help pages describe them; the
+/// word "Total" and the empty crossings as their pictures show them.
+#[test]
+fn data_in_groups() {
+    let city = r#"{"City";"Rom";"Bonn";"Rom";"Oslo"}"#;
+    let year = r#"{"Year";2024;2024;2025;2025}"#;
+    let sales = r#"{"Sales";5;7;1;9}"#;
+    for (f, want) in [
+        (
+            format!("GROUPBY({city},{sales},SUM)"),
+            "Bonn|7/Oslo|9/Rom|6/Total|22",
+        ),
+        (
+            format!("GROUPBY({city},{sales},SUM,3,0)"),
+            "City|Sales/Bonn|7/Oslo|9/Rom|6",
+        ),
+        (
+            format!("GROUPBY({city},{sales},AVERAGE,1,-1,-1)"),
+            "Total|5.5/Rom|3/Oslo|9/Bonn|7",
+        ),
+        (
+            format!("GROUPBY({city},{sales},SUM,,0,-2)"),
+            "Oslo|9/Bonn|7/Rom|6",
+        ),
+        (
+            format!("GROUPBY({city},{sales},LAMBDA(x,ROWS(x)),,,,{sales}<>7)"),
+            "Oslo|1/Rom|2/Total|3",
+        ),
+        (
+            format!("GROUPBY(HSTACK({year},{city}),{sales},SUM,,0,{{-1,2}})"),
+            "Year|City|Sales/2025|Oslo|9/2025|Rom|1/2024|Bonn|7/2024|Rom|5",
+        ),
+        (
+            format!("PIVOTBY({city},{year},{sales},SUM)"),
+            "|2024|2025|Total/Bonn|7||7/Oslo||9|9/Rom|5|1|6/Total|12|10|22",
+        ),
+        (
+            format!("PIVOTBY({city},{year},{sales},SUM,,0,-2,0,-1)"),
+            "|2025|2024/Oslo|9|/Bonn||7/Rom|1|5",
+        ),
+    ] {
+        let text = format!(r#"TEXTJOIN("/",FALSE,BYROW({f},LAMBDA(r,TEXTJOIN("|",FALSE,r))))"#);
+        assert_eq!(one(&text), Value::text(want), "{f}");
+    }
+    for f in [
+        format!("GROUPBY({city},{sales},SUM,,2)"),
+        format!("GROUPBY({city},{{1;2}},SUM)"),
+        format!("GROUPBY({city},{sales},SUM,,,3)"),
+        format!("GROUPBY({city},{sales},SUM,,,,{{TRUE}})"),
+    ] {
+        assert_eq!(one(&f), Value::Err(ErrKind::Value), "{f}");
+    }
 }

@@ -221,6 +221,14 @@ fn read_description(
             return Err(filling::too_long(limits.template_bytes));
         }
         for (name, t) in &tables {
+            // Placeholders need names that are told apart.
+            t.check_names().map_err(|e| {
+                Error::Invalid(vec![Problem {
+                    path: format!("/data/{}", decode::segment(name)),
+                    message: format!("{e}, as placeholders would call them"),
+                    hint: Some("give the columns names that differ in letters or digits".into()),
+                }])
+            })?;
             let rows = t.rows.iter().map(|row| {
                 let row = t.names.iter().cloned().zip(row.iter().cloned());
                 serde_json::Value::Object(row.collect())

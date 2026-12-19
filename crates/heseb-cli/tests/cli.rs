@@ -431,9 +431,16 @@ fn a_table_in_csv_is_data() {
     let good = format!("q1.x={}", good.display());
     let o = run(&["--csv", &good, "--csv-text", "q1.x.a"]);
     assert!(o.status.success(), "{}", text(&o.stderr));
+    // Two signs could stand between the cells.
+    let open = file("open.csv", "a, b;c\n1;1,50\n");
+    let open = format!("q2={}", open.display());
+    let o = run(&["--csv", &open]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    let o = run(&["--csv", &open, "--separator", ";"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
     let o = heseb()
         .args(["inspect", "x.xlsx", "--decimal", ","])
         .output()
         .expect("it runs");
-    assert!(text(&o.stderr).contains("goes with --csv"));
+    assert!(text(&o.stderr).contains("go with --csv"));
 }

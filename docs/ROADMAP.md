@@ -33,7 +33,9 @@ An item is ticked when it works, is tested and is documented.
 - [x] Errors in results are reported with the cell
 - [x] The less common functions calculated as well: distributions and tests, regression, databases, securities, number systems, complex numbers, units; checked against values worked out by an independent script and against the documentation of Excel
 - [x] `LAMBDA` called at once, with parameters that may be left out, and functions handed over by name
-- [ ] The functions still left to Excel: `GROUPBY`, `PIVOTBY`, `FORECAST.ETS…`, `GETPIVOTDATA`
+- [x] Regular expressions, and `GROUPBY` and `PIVOTBY` in their plain forms
+- [ ] `GROUPBY` and `PIVOTBY` with subtotals and several functions
+- [ ] The functions still left to Excel: `FORECAST.ETS…`, `GETPIVOTDATA`
 - [ ] Results compared with Excel's own for every function
 
 ## 4. Working with data

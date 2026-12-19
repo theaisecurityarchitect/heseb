@@ -47,7 +47,7 @@ fn from_cols(cols: Vec<Vec<Value>>, rows: usize) -> R<Value> {
 }
 
 /// Orders values for sorting: numbers, texts, booleans, errors, empty last.
-fn sort_cmp(a: &Value, b: &Value) -> Ordering {
+pub fn sort_cmp(a: &Value, b: &Value) -> Ordering {
     let rank = |v: &Value| match v {
         Value::Num(_) => 0,
         Value::Text(_) => 1,
@@ -61,7 +61,7 @@ fn sort_cmp(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn opt_int(cx: &Cx, v: Option<&Value>, default: i64) -> R<i64> {
+pub fn opt_int(cx: &Cx, v: Option<&Value>, default: i64) -> R<i64> {
     match v {
         Some(Value::Empty) | None => Ok(default),
         Some(v) => cx.int(v),
@@ -75,7 +75,7 @@ fn opt_bool(cx: &Cx, v: Option<&Value>, default: bool) -> R<bool> {
     }
 }
 
-fn lambda(v: &Value) -> R<Arc<Lambda>> {
+pub fn lambda(v: &Value) -> R<Arc<Lambda>> {
     match v {
         Value::Lambda(l) => Ok(Arc::clone(l)),
         Value::Err(e) => Err((*e).into()),
@@ -118,7 +118,7 @@ impl Items {
 }
 
 /// A single value from the result of a `LAMBDA`.
-fn single(cx: &Cx, v: Value) -> R<Value> {
+pub fn single(cx: &Cx, v: Value) -> R<Value> {
     match &v {
         Value::Array(a) if a.data.len() > 1 => Ok(Value::Err(ErrKind::Calc)),
         _ => cx.scalar(&v),

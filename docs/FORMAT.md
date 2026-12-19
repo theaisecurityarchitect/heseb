@@ -255,7 +255,7 @@ left to Excel, which calculates everything again when it opens the file:
 - functions that ask a server or read something outside the cells: the
   `CUBE…` functions, `WEBSERVICE`, `IMAGE`, `STOCKHISTORY`, `RTD`,
   `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, `CELL`, `GETPIVOTDATA`
-- `GROUPBY`, `PIVOTBY`, the `FORECAST.ETS…` functions,
+- the `FORECAST.ETS…` functions,
   `FILTERXML`, `EUROCONVERT`, and the functions for
   Japanese and Thai text
 - `VDB` from the middle of a period, `CONVERT` with the units `u` and `eV`,
@@ -270,6 +270,16 @@ characters such as emoji), or a pattern uses something rarer (`\p{L}`,
 recursion), is not valid or searches for too long, the result is left to
 Excel, with the reason. So is the search for regular expressions with
 `XLOOKUP` and `XMATCH`.
+
+`GROUPBY` and `PIVOTBY` are calculated with one function, such as `SUM` or a
+`LAMBDA` of one parameter: over one column of groups with totals above, below
+or left out, over several columns of groups without totals, sorted by groups
+or by results, filtered. The total is labelled "Total", and crossings without
+data are empty texts; this is taken from pictures of Excel and has not been
+compared, and an Excel in another language uses its own word once it
+calculates. Subtotals, several functions at once and cases that Microsoft
+does not describe, such as groups with equal results sorted by these results,
+are left to Excel.
 
 A `LAMBDA` can be called at once, `LAMBDA(x,x+1)(5)`, can have parameters
 that may be left out, `LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))`, and functions
@@ -341,8 +351,10 @@ A table in CSV comes with `--csv orders=orders.csv`, as often as there are
 tables, and becomes the list `orders`; it replaces a list of that name in
 `data`. For a table with `from`, the fields carry the names written in the
 first line. Placeholders name them as `--csv` does in Medu, with `_` for what
-cannot stand in a path: `Unit price` is `{{it.Unit_price}}`. Comma, semicolon,
-tab and bar are told apart by the first line, and the text has to be UTF-8.
+cannot stand in a path: `Unit price` is `{{it.Unit_price}}`. Comma,
+semicolon, tab or bar counts if it gives every line as many cells as the
+first; where two do, `--separator ";"` (or `tab`) decides. The text has to be
+UTF-8. Where placeholders are filled, the names must also differ in this form.
 A column whose cells with digits are all written like numbers holds numbers;
 `007` is always a text, and so is `=1+1`. Where `1.234` could be read in two
 ways and no other cell settles it, reading stops until `--decimal ,` (or `.`)

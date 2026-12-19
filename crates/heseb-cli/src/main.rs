@@ -13,8 +13,8 @@ Usage:
   heseb inspect <workbook.xlsx>
   heseb schema [edit]
 
-<data> is [--data <data.json>] [--csv <name>=<table.csv>]... [--decimal <. or ,>]
-[--csv-text <name>.<column>]...
+<data> is [--data <data.json>] [--csv <name>=<table.csv>]... [--separator <sign or tab>]
+[--decimal <. or ,>] [--csv-text <name>.<column>]...
 render, edit and inspect also take --password-file <file>.
 
 <input.json> may be - to read standard input; -o - writes to standard output.
@@ -23,6 +23,8 @@ writes nothing.
 --data lays the data of a JSON file over that of the input, for tables that
 take their rows \"from\" it and for placeholders.
 --csv hands over a table as data under a name; its first line names the columns.
+--separator says what stands between the cells of these tables; without it, the
+sign counts that gives every line as many cells as the first.
 --decimal says what stands before the decimal places, where a table leaves it
 open whether 1.234 is a little more than one or more than a thousand.
 --csv-text <name>.<column> keeps a column as it is written, such as article numbers.
@@ -123,6 +125,7 @@ struct Args {
     data: Option<String>,
     tables: Vec<String>,
     texts: Vec<String>,
+    separator: Option<char>,
     decimal: Option<char>,
     files: Vec<String>,
     password_file: Option<String>,
@@ -140,6 +143,7 @@ fn parse_args() -> Result<Args, String> {
         data: None,
         tables: Vec::new(),
         texts: Vec::new(),
+        separator: None,
         decimal: None,
         files: Vec::new(),
         password_file: None,
@@ -155,6 +159,15 @@ fn parse_args() -> Result<Args, String> {
             "--csv-text" => out
                 .texts
                 .push(args.next().ok_or("--csv-text needs a table and a column")?),
+            "--separator" => {
+                let given = args.next().unwrap_or_default();
+                let mut chars = given.chars();
+                out.separator = match (given.as_str(), chars.next(), chars.next()) {
+                    ("tab", ..) => Some('\t'),
+                    (_, Some(c), None) => Some(c),
+                    _ => return Err("--separator needs one sign, such as \";\", or tab".into()),
+                };
+            }
             "--decimal" => {
                 out.decimal = match args.next().as_deref() {
                     Some(".") => Some('.'),
@@ -242,7 +255,7 @@ fn load_tables(
         let of_table = texts.iter().filter(|(t, _)| *t == name);
         let options = heseb::csv::CsvOptions {
             decimal: args.decimal,
-            delimiter: None,
+            delimiter: args.separator,
             texts: of_table.map(|(_, column)| (*column).to_owned()).collect(),
         };
         match heseb::csv::table(&read_bytes(path)?, options) {
@@ -335,8 +348,8 @@ fn run() -> Result<ExitCode, String> {
     {
         return Err(format!("{} takes no data", args.command));
     }
-    if args.decimal.is_some() && args.tables.is_empty() {
-        return Err("--decimal goes with --csv".into());
+    if (args.decimal.is_some() || args.separator.is_some()) && args.tables.is_empty() {
+        return Err("--decimal and --separator go with --csv".into());
     }
     let mut inputs: Vec<&str> = args
         .tables

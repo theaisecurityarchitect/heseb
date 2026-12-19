@@ -959,3 +959,20 @@ fn a_total_label_says_what_its_cell_says() {
 fn cells_of(xlsx: &[u8]) -> String {
     cells(xlsx, 0)["A3"].clone()
 }
+
+#[test]
+fn names_of_columns_only_matter_to_placeholders() {
+    let read = |cell: &str| {
+        let csv = heseb::csv::table(b"Net %;Net\n1;2\n", heseb::csv::CsvOptions::default());
+        let doc = json!({ "heseb": 1, "sheets": [{ "name": "S", "cells": { "D1": cell },
+            "tables": [{ "name": "T", "at": "A1", "from": "t", "columns": ["Net %", "Net"] }] }] });
+        let handed = heseb::Handed {
+            json: None,
+            tables: vec![("t".into(), csv.expect("a table"))],
+        };
+        heseb::parse_with(&doc.to_string(), handed, &Limits::default())
+    };
+    read("x").expect("no placeholder asks for a name");
+    let e = wrong(read("{{t.0.Net}}").expect_err("the names are alike"));
+    assert_eq!(e[0].path, "/data/t");
+}
