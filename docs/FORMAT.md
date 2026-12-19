@@ -38,11 +38,49 @@ where it can, how to put it right:
 | `theme` | The colours and fonts of the workbook as a whole; see below. |
 | `styles` | Styles by name; see below. |
 | `names` | Defined names: `"TaxRate": "=0.19"`, `"Input": "Settings!B1"`, or `{ "refers", "sheet", "comment" }`. |
-| `data` | Data by name, for tables that take their rows `from` it. |
+| `data` | Data by name, for tables that take their rows `from` it and for [placeholders](#placeholders-and-repetition). |
+| `let`, `components` | Values calculated from the data, and pieces used many times; see [below](#placeholders-and-repetition). |
 | `active` | The name of the sheet shown first. |
 
 Without `info.date` the file says it was made on 2000-01-01, so that the
 same input always gives the same bytes.
+
+## Placeholders and repetition
+
+With data, a description is a template: the same one serves every customer.
+
+```json
+{ "heseb": 1, "lang": "en",
+  "data": { "customer": "Example Ltd", "items": [{ "text": "Desk", "qty": 2, "price": 320 }] },
+  "let": { "net": "sum(items.*.qty * items.*.price)" },
+  "sheets": [{ "name": "Offer", "rows": [
+    ["Offer for {{customer}}"],
+    { "type": "each", "in": "items", "as": "it", "index": "n",
+      "content": [["{{n}}. {{it.text}}", "{{it.qty}}", "{{it.price}}"]] },
+    { "type": "if", "test": "net > 500", "content": [["Free delivery"]] },
+    ["Net", null, "{{net}}"]
+  ] }] }
+```
+
+The words are those of all sister projects and come from the crate
+`medu-template`; its `docs/TEMPLATES.md` describes them in full: paths,
+calculation, the formats `number`, `currency`, `percent`, `date` and others,
+`default`, `each`, `if`, `let` and `components` with `use`.
+
+- A text that is nothing but one placeholder takes the kind of the value: a
+  number stays a number. With a format, such as `{{net | currency:EUR}}`, it is
+  a text; to calculate with it in Excel, give the cell a number format instead.
+- `each`, `if` and `use` may stand in any list: rows, cells, sheets, charts.
+- Placeholders are looked for only if there is `data`, `let` or `components`,
+  or data is handed over. `\\{{` in JSON stands for two braces meant as text.
+- **Texts from the data never become formulas.** In a formula they may stand
+  between quotation marks, `"=\"Dear {{name}}\""`, or in the name of a sheet
+  between single quotes, and quotes in them are doubled; anywhere else they are
+  an error. Numbers may stand anywhere in a formula. In a cell a text such as
+  `=1+1` from the data stays a text.
+- A template and its data are needed in memory as a whole and may have 32 MB
+  together. Larger data fills tables by `from`, in a description without
+  placeholders.
 
 ## The theme
 
@@ -283,7 +321,8 @@ Data can also come from outside: `heseb render book.json --data data.json -o
 book.xlsx`, or `parse_with_data` in the library. The file holds an object like
 `data`, and is laid over the `data` of the workbook: the same workbook serves
 every month with the numbers of that month. Such a file is read row by row
-and is never in memory as a whole, so large tables belong there; in the
+and is never in memory as a whole, unless the workbook has placeholders, so
+large tables belong there; in the
 library, `parse_with_data_from` takes any reader.
 
 `sort` puts the rows in order when the file is made: numbers, then texts,

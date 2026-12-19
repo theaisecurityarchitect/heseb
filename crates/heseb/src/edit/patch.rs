@@ -38,6 +38,8 @@ pub enum Content {
     Blank,
     /// A value.
     Value(Value),
+    /// A text whose pieces have looks of their own: what stands in `<is>`.
+    Rich(String),
     /// A formula as stored in a file, with its result.
     Formula {
         /// The text, without a leading `=`.
@@ -153,6 +155,9 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
                         " t=\"inlineStr\"><{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is></{p}c>",
                         cell_text(t)
                     ));
+                }
+                Content::Rich(xml) => {
+                    out.push_str(&format!(" t=\"inlineStr\"><{p}is>{xml}</{p}is></{p}c>"));
                 }
                 Content::Value(v) => {
                     let (kind, value) = value_xml(p, v);

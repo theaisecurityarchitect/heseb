@@ -35,6 +35,7 @@ use crate::model::DataSet;
 use crate::object;
 use crate::{Error, Limits, Problem, date};
 
+mod fill;
 mod grow;
 mod insert;
 pub mod patch;
@@ -159,6 +160,12 @@ object! {
         pub tables: BTreeMap<String, EditTable>,
         /// Data by name, for tables that take their new rows "from" it.
         pub data: BTreeMap<String, DataSet>,
+        /// Whether the placeholders in the texts of the cells of the workbook, such as {{customer}}, are filled with the data.
+        pub fill: bool,
+        /// The language of numbers and dates in filled texts, as a code such as "en" or "de".
+        pub lang: Option<String>,
+        /// The region as a code such as "US", "GB" or "CH".
+        pub region: Option<String>,
         /// The moment NOW() and TODAY() give, such as "2026-01-31T14:30:00". Without it formulas that ask for the time are left to Excel.
         pub now: Option<String>,
     }
@@ -169,11 +176,14 @@ object! {
 pub fn schema() -> Json {
     let mut defs = Defs::default();
     let root = Edit::schema(&mut defs);
+    let mut defs = defs.into_map();
+    crate::filling::schema(defs.get_mut("Edit").unwrap_or(&mut Json::Null));
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Heseb: changes to an existing workbook",
+        "description": crate::filling::ABOUT,
         "allOf": [root],
-        "$defs": defs.into_map(),
+        "$defs": defs,
     })
 }
 
@@ -330,6 +340,9 @@ struct Work<'a, 'l> {
     said: HashMap<Key, Arc<Expr>>,
     /// The cells of new rows that were given a formula.
     fresh: BTreeSet<Key>,
+    /// Filled texts with a look for each of their pieces, as the file writes
+    /// them.
+    rich: HashMap<Key, String>,
 }
 
 /// The formulas that groups of cells of a sheet share: where each stands
@@ -1492,7 +1505,11 @@ impl Reach<'_> {
 }
 
 /// Reads the instructions.
-fn read_edit(json: &str, data: Option<&mut dyn Read>, limits: &Limits) -> Result<Edit, Error> {
+fn read_edit(
+    json: &str,
+    data: Option<&mut dyn Read>,
+    limits: &Limits,
+) -> Result<(Edit, Option<Json>), Error> {
     let bytes = json.len();
     if bytes > limits.input_bytes {
         return Err(Error::Invalid(vec![Problem {
@@ -1505,7 +1522,8 @@ fn read_edit(json: &str, data: Option<&mut dyn Read>, limits: &Limits) -> Result
         }]));
     }
     let mut cx = Cx::new(64);
-    let (value, sets) = crate::read_description(json, data, limits, &mut cx)?;
+    let crate::Description { value, sets, words } =
+        crate::read_description(json, data, limits, crate::filling::For::Changes, &mut cx)?;
     let edit = Edit::decode(&value, &mut cx);
     let problems = cx.finish();
     match edit {
@@ -1522,7 +1540,7 @@ fn read_edit(json: &str, data: Option<&mut dyn Read>, limits: &Limits) -> Result
                     hint: Some("write \"heseb\": 1".into()),
                 }]));
             }
-            Ok(e)
+            Ok((e, words))
         }
         _ => Err(Error::Invalid(problems)),
     }
@@ -1563,7 +1581,7 @@ pub fn edit_with_data_from(
     data: Option<&mut dyn Read>,
     limits: &Limits,
 ) -> Result<Edited, Error> {
-    let mut edit = read_edit(json, data, limits)?;
+    let (mut edit, words) = read_edit(json, data, limits)?;
     let book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
     let mut w = Work {
         sheets: Vec::new(),
@@ -1582,6 +1600,7 @@ pub fn edit_with_data_from(
         before: HashMap::new(),
         said: HashMap::new(),
         fresh: BTreeSet::new(),
+        rich: HashMap::new(),
     };
     if let Some(now) = &edit.now {
         match date::parse_iso(now) {
@@ -1836,8 +1855,14 @@ pub fn edit_with_data_from(
             }
         }
     }
-    w.adopt(&follow, false);
     let mut style_book = styles::StyleBook::new();
+    let places = match &words {
+        Some(words) => w
+            .fill_texts(words, &growths, &mut style_book)
+            .map_err(Error::Input)?,
+        None => 0,
+    };
+    w.adopt(&follow, false);
     let mut rows_added = 0usize;
     for g in &growths {
         let change = &edit.tables[&g.key];
@@ -2249,7 +2274,7 @@ pub fn edit_with_data_from(
     }
 
     // ----- the new content itself -----
-    let changed = w.ops.len();
+    let changed = w.ops.len() + places;
     let ops = std::mem::take(&mut w.ops);
     let mut columns: Vec<Option<Vec<Option<u32>>>> = vec![None; w.sheets.len()];
     for (key, op) in ops {
@@ -2274,7 +2299,10 @@ pub fn edit_with_data_from(
         };
         let content = match op.body {
             Body::Blank => Content::Blank,
-            Body::Value(v) => Content::Value(v),
+            Body::Value(v) => match w.rich.remove(&key) {
+                Some(xml) => Content::Rich(xml),
+                None => Content::Value(v),
+            },
             Body::Formula(e) => {
                 let table = w
                     .book

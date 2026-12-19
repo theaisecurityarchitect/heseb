@@ -17,4 +17,6 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false, features = ["std"] }
 rust_xlsxwriter = { version = "0.106", default-features = false }
 # Already part of rust_xlsxwriter; used directly to read existing workbooks.
+# Placeholders and repetition over data, shared with the sister projects.
+medu-template = { path = "../../../medu/crates/medu-template" }
 zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -25,6 +25,8 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The crates of the sister projects are named by their path.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

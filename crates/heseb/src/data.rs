@@ -25,10 +25,18 @@ pub(crate) struct ReadSet {
     problems: (Vec<Problem>, usize),
 }
 
-/// The data that counts in the end; its problems are recorded.
-pub(crate) fn settled(sets: Sets, cx: &mut Cx) -> BTreeMap<String, DataSet> {
+/// The data that counts in the end; its problems are recorded. With `used`,
+/// only these sets are for tables, and the others may look as they like.
+pub(crate) fn settled(
+    sets: Sets,
+    used: Option<&BTreeSet<String>>,
+    cx: &mut Cx,
+) -> BTreeMap<String, DataSet> {
     let mut out = BTreeMap::new();
     for (name, read) in sets {
+        if used.is_some_and(|u| !u.contains(&name)) {
+            continue;
+        }
         cx.put_back(read.problems);
         if let Some(set) = read.set {
             out.insert(name, set);
@@ -573,6 +581,34 @@ pub(crate) fn description(
     let out = Any(Description { cx, room }).deserialize(&mut de)?;
     de.end()?;
     Ok(out)
+}
+
+/// The data of a description as it stands there.
+struct Own;
+
+impl<'de> Shape<'de> for Own {
+    type Out = Option<Value>;
+
+    fn other(self, _: Value) -> Self::Out {
+        None
+    }
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Out, A::Error> {
+        let mut out = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "data" {
+                out = Some(map.next_value()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Reads the data of a description as it stands there, to fill it in.
+pub(crate) fn own(json: &str) -> Result<Option<Value>, serde_json::Error> {
+    Any(Own).deserialize(&mut serde_json::Deserializer::from_str(json))
 }
 
 /// Why data handed over could not be read.

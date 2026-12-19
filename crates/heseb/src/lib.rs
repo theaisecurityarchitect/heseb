@@ -10,6 +10,7 @@ pub mod decode;
 pub mod edit;
 pub mod embedded;
 pub mod files;
+mod filling;
 pub mod formula;
 pub mod model;
 pub mod numfmt;
@@ -109,15 +110,27 @@ pub fn warnings_json(warnings: &[Problem]) -> serde_json::Value {
     problems_json(warnings)
 }
 
+/// A description that was read and filled.
+struct Description {
+    /// The description without its data.
+    value: serde_json::Value,
+    /// The data for tables.
+    sets: BTreeMap<String, model::DataSet>,
+    /// What fills texts outside of the description, if changes ask for it:
+    /// its `data`, `let`, `lang` and `region`.
+    words: Option<serde_json::Value>,
+}
+
 /// Reads a description in JSON, and its data on its own. `more` is data
 /// handed over beside it, as an object in JSON: where both have a name, it
-/// counts.
+/// counts. Placeholders are filled.
 fn read_description(
     json: &str,
     more: Option<&mut dyn std::io::Read>,
     limits: &Limits,
+    kind: filling::For,
     cx: &mut decode::Cx,
-) -> Result<(serde_json::Value, BTreeMap<String, model::DataSet>), Error> {
+) -> Result<Description, Error> {
     use data::Bad;
     let bad = |message: String| {
         Error::Invalid(vec![Problem {
@@ -141,6 +154,26 @@ fn read_description(
         line: e.line(),
         column: e.column(),
     })?;
+    let given = more.is_some()
+        || !sets.is_empty()
+        || ["data", "let", "components"]
+            .iter()
+            .any(|k| value.get(k).is_some());
+    let words =
+        kind == filling::For::Changes && value.get("fill") == Some(&serde_json::Value::Bool(true));
+    let template = words || given && filling::asks(&value);
+    // What fills placeholders is needed as a whole. Tables read it as well.
+    let mut whole = String::new();
+    let mut text: &[u8];
+    let more: Option<&mut dyn std::io::Read> = match more {
+        Some(more) if template => {
+            whole = filling::text_of(more, json.len(), limits)?;
+            text = whole.as_bytes();
+            Some(&mut text)
+        }
+        Some(more) => Some(more),
+        None => None,
+    };
     if let Some(more) = more {
         let read = data::handed_over(more, limits.data_bytes, cx, &room);
         if room.full() {
@@ -165,7 +198,70 @@ fn read_description(
             }
         }
     }
-    Ok((value, data::settled(sets, cx)))
+    if !template {
+        return Ok(Description {
+            value,
+            sets: data::settled(sets, None, cx),
+            words: None,
+        });
+    }
+    let (filled, words) = fill_description(json, value, &whole, words, kind, limits)?;
+    let used = filling::used(&filled);
+    Ok(Description {
+        sets: data::settled(sets, Some(&used), cx),
+        value: filled,
+        words,
+    })
+}
+
+/// Fills a description with its data and that handed over.
+fn fill_description(
+    json: &str,
+    mut value: serde_json::Value,
+    more: &str,
+    words: bool,
+    kind: filling::For,
+    limits: &Limits,
+) -> Result<(serde_json::Value, Option<serde_json::Value>), Error> {
+    use serde_json::Value;
+    let Value::Object(map) = &mut value else {
+        return Ok((value, None));
+    };
+    if json.len() > limits.template_bytes {
+        return Err(filling::too_long(limits.template_bytes));
+    }
+    // Both were read once before, for the tables.
+    let again = |e: serde_json::Error| Error::Input(format!("the data cannot be read: {e}"));
+    if let Some(own) = data::own(json).map_err(again)? {
+        map.insert("data".into(), own);
+    }
+    let more: Option<Value> = match more {
+        "" => None,
+        text => Some(serde_json::from_str(text).map_err(again)?),
+    };
+    let filled =
+        filling::expand(&mut value, more.as_ref(), limits, kind).map_err(Error::Invalid)?;
+    if !words {
+        return Ok((filled, None));
+    }
+    // The data that goes on, with that handed over on top.
+    let mut kept = serde_json::Map::new();
+    if let Value::Object(map) = value {
+        for (k, v) in map {
+            if matches!(k.as_str(), "data" | "let" | "lang" | "region") {
+                kept.insert(k, v);
+            }
+        }
+    }
+    if let Some(Value::Object(more)) = more {
+        match kept.get_mut("data") {
+            Some(Value::Object(data)) => data.extend(more),
+            _ => {
+                kept.insert("data".into(), Value::Object(more));
+            }
+        }
+    }
+    Ok((filled, Some(Value::Object(kept))))
 }
 
 /// The message of an error without the position, which is reported on its own.
@@ -218,7 +314,8 @@ pub fn parse_with_data_from(
         ));
     }
     let mut cx = Cx::new(MAX_DEPTH);
-    let (value, sets) = read_description(json, data, limits, &mut cx)?;
+    let Description { value, sets, .. } =
+        read_description(json, data, limits, filling::For::Workbook, &mut cx)?;
     let serde_json::Value::Object(map) = &value else {
         return Err(invalid(
             "",
@@ -311,11 +408,17 @@ pub fn schema() -> serde_json::Value {
     use decode::{Decode, Defs};
     let mut defs = Defs::default();
     let root = Workbook::schema(&mut defs);
+    let mut defs = defs.into_map();
+    filling::schema(
+        defs.get_mut("Workbook")
+            .unwrap_or(&mut serde_json::Value::Null),
+    );
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Heseb workbook",
+        "description": filling::ABOUT,
         "allOf": [root],
-        "$defs": defs.into_map(),
+        "$defs": defs,
     })
 }
 
