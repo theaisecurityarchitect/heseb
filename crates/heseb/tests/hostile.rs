@@ -1697,3 +1697,104 @@ fn long_labels_of_pivot_tables_are_bounded() {
     let e = e.expect_err("too much").to_string();
     assert!(e.contains("labels of all pivot tables come to more"), "{e}");
 }
+
+#[test]
+fn data_is_read_as_it_comes_in() {
+    let book = r#"{ "heseb": 1, "data": { "d": [{ "a": "own" }] }, "sheets": [{ "name": "S", "tables": [{ "from": "d", "columns": [{ "name": "a" }, { "name": "b" }] }] }] }"#;
+    let read = |data: &str, limits: &Limits| {
+        heseb::parse_with_data(book, Some(data), limits).map(|wb| wb.data["d"].clone())
+    };
+    let all = Limits::default();
+    // Keys in any order, missing, and twice.
+    let d = read(
+        r#"{ "d": [{ "b": 1, "a": "x" }, { "a": null }, {}, { "c": true, "b": 2, "b": 3 }], "e": [] }"#,
+        &all,
+    );
+    let d = d.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(d.columns, ["b", "a", "c"]);
+    assert_eq!(
+        serde_json::json!(d.rows),
+        serde_json::json!([[1, "x"], [null, null], [], [3, null, true]])
+    );
+    let d = read(
+        r#"{ "d": { "rows": [[1, "x"], []], "columns": ["a", "b"] } }"#,
+        &all,
+    );
+    let d = d.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        serde_json::json!([d.columns, d.rows]),
+        serde_json::json!([["a", "b"], [[1, "x"], []]])
+    );
+    for (data, want) in [
+        ("[1]", "/data: the data handed over is an array"),
+        (
+            "{ \"d\": [",
+            "/data: the data handed over is not valid JSON",
+        ),
+        ("{} x", "/data: the data handed over is not valid JSON"),
+        (r#"{ "d": 5 }"#, "/data/d: expected data"),
+        (
+            r#"{ "d": [1] }"#,
+            "/data/d/0: expected an object with a value per column, found the number 1",
+        ),
+        (
+            r#"{ "d": [{}, { "a/b": [1] }] }"#,
+            "/data/d/1/a~1b: a value in data is",
+        ),
+        (
+            r#"{ "d": { "rows": [[1, {}], 2] } }"#,
+            "/data/d/rows/0/1: a value in data is",
+        ),
+        (
+            r#"{ "d": { "rows": 7 } }"#,
+            "/data/d/rows: expected an array of rows",
+        ),
+        (
+            r#"{ "d": { "colums": [] } }"#,
+            "unknown property \"colums\" in data",
+        ),
+    ] {
+        let e = read(data, &all).map(|_| ()).expect_err(data).to_string();
+        assert!(e.contains(want), "{data}: {e}");
+    }
+    let small = Limits {
+        data_bytes: 20,
+        ..Limits::default()
+    };
+    let e = read(r#"{ "d": [{ "a": 1 }, { "a": 2 }] }"#, &small);
+    let e = e.map(|_| ()).expect_err("too long").to_string();
+    assert!(e.contains("more than 20 bytes"), "{e}");
+    let small = Limits {
+        cells: 1,
+        ..Limits::default()
+    };
+    let e = read(r#"{ "d": [{ "a": 1 }, { "a": 2 }] }"#, &small);
+    let e = e.map(|_| ()).expect_err("too many").to_string();
+    assert!(
+        e.contains("/data/d/1: the data has more than 2 values"),
+        "{e}"
+    );
+    // Data in the description that is none.
+    for (data, want) in [
+        ("5", "/data: expected an object"),
+        ("{ \"d\": true }", "/data/d: expected data"),
+    ] {
+        let json = format!(r#"{{ "heseb": 1, "data": {data}, "sheets": [{{ "name": "S" }}] }}"#);
+        let e = heseb::plan(&json, &all)
+            .map(|_| ())
+            .expect_err(data)
+            .to_string();
+        assert!(e.contains(want), "{data}: {e}");
+    }
+    // The gaps of all the data count together.
+    let sets: Vec<String> = (0..40)
+        .map(|s| {
+            let keys: Vec<String> = (0..400).map(|i| format!("\"k{i}\": 1")).collect();
+            let rows = vec![r#"{ "k399": 1 }"#; 400].join(",");
+            format!(r#""s{s}": [{{ {} }}, {rows}]"#, keys.join(","))
+        })
+        .collect();
+    let e = read(&format!("{{ {} }}", sets.join(",")), &all);
+    let e = e.map(|_| ()).expect_err("too many gaps").to_string();
+    assert!(e.contains("leave out too many columns"), "{e}");
+}

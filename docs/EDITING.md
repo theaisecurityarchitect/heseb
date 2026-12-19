@@ -102,7 +102,7 @@ Columns left out, or `null`, stay empty. A calculated column fills itself: its
 cells are left out or `null`.
 
 Rows can also come from data, under `data` or from outside with `--data`
-(`edit_with_data` in the library):
+(`edit_with_data` or, from any reader, `edit_with_data_from` in the library):
 
 ```json
 { "heseb": 1,

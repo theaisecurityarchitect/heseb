@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 serde_json = { version = "1", default-features = false, features = ["std"] }
+# Already part of serde_json; used directly to read data as it comes in.
+serde = { version = "1", default-features = false, features = ["std"] }
 rust_xlsxwriter = { version = "0.106", default-features = false }
 # Already part of rust_xlsxwriter; used directly to read existing workbooks.
 zip = { version = "9", default-features = false, features = ["deflate"] }

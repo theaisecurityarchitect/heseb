@@ -1466,9 +1466,6 @@ impl Decode for Name {
     }
 }
 
-/// The most gaps in rows of data that are objects with different keys.
-const MAX_GAPS: usize = 4_000_000;
-
 /// Data handed over with the workbook: rows as arrays under column names,
 /// or rows as objects.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1481,98 +1478,7 @@ pub struct DataSet {
 
 impl Decode for DataSet {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
-        let scalar = |v: &Value, cx: &mut Cx| -> Value {
-            match v {
-                Value::Array(_) | Value::Object(_) => {
-                    cx.error(
-                        "a value in data is a text, a number, true, false or null",
-                        None,
-                    );
-                    Value::Null
-                }
-                other => other.clone(),
-            }
-        };
-        match v {
-            // Rows as objects: the columns are the keys in the order they
-            // first appear.
-            Value::Array(items) => {
-                let mut out = Self::default();
-                let mut places: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::new();
-                // The gaps in rows that lack a column.
-                let mut gaps = 0usize;
-                for (i, item) in items.iter().enumerate() {
-                    let Value::Object(map) = item else {
-                        cx.index(i, |cx| {
-                            cx.expected("an object with a value per column", item)
-                        });
-                        continue;
-                    };
-                    // A row ends with the last value it has.
-                    let mut row = Vec::with_capacity(map.len());
-                    for (k, fv) in map {
-                        let col = *places.entry(k).or_insert_with(|| {
-                            out.columns.push(k.clone());
-                            out.columns.len() - 1
-                        });
-                        if col >= row.len() {
-                            gaps += col - row.len();
-                            if gaps > MAX_GAPS {
-                                cx.index(i, |cx| {
-                                    cx.error(
-                                        format!("the rows of the data leave out too many columns: up to {MAX_GAPS} values may be missing before the last one of their row"),
-                                        Some("the columns are in the order of the names in the first row, and then as they appear; hand the data over as { columns, rows }, with the columns that every row has first".into()),
-                                    );
-                                });
-                                return None;
-                            }
-                            row.resize(col + 1, Value::Null);
-                        }
-                        row[col] = cx.index(i, |cx| cx.key(k, |cx| scalar(fv, cx)));
-                    }
-                    out.rows.push(row);
-                }
-                Some(out)
-            }
-            Value::Object(map) => {
-                let mut out = Self::default();
-                for (k, fv) in map {
-                    cx.key(k, |cx| match k.as_str() {
-                        "columns" => {
-                            out.columns = Vec::<String>::decode(fv, cx).unwrap_or_default()
-                        }
-                        "rows" => {
-                            let Value::Array(rows) = fv else {
-                                cx.expected("an array of rows", fv);
-                                return;
-                            };
-                            for (i, r) in rows.iter().enumerate() {
-                                let Value::Array(cells) = r else {
-                                    cx.index(i, |cx| cx.expected("an array of values", r));
-                                    continue;
-                                };
-                                let row = cells
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(j, c)| cx.index(i, |cx| cx.index(j, |cx| scalar(c, cx))))
-                                    .collect();
-                                out.rows.push(row);
-                            }
-                        }
-                        _ => cx.error(
-                            format!("unknown property \"{k}\" in data"),
-                            suggest(k, &["columns", "rows"]),
-                        ),
-                    });
-                }
-                Some(out)
-            }
-            _ => {
-                cx.expected("data: an array of objects, or { columns, rows }", v);
-                None
-            }
-        }
+        crate::data::set(v, cx)
     }
 
     fn schema(_: &mut Defs) -> Value {

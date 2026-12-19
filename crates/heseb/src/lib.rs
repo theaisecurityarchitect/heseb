@@ -4,6 +4,7 @@ pub mod addr;
 pub mod book;
 pub mod build;
 pub mod color;
+mod data;
 pub mod date;
 pub mod decode;
 pub mod edit;
@@ -106,9 +107,16 @@ pub fn warnings_json(warnings: &[Problem]) -> serde_json::Value {
     problems_json(warnings)
 }
 
-/// Lays data handed over as JSON over the data of a description.
-fn lay_data_over(value: &mut serde_json::Value, data: &str) -> Result<(), Error> {
-    use serde_json::Value;
+/// Reads a description in JSON, and its data on its own. `more` is data
+/// handed over beside it, as an object in JSON: where both have a name, it
+/// counts.
+fn read_description(
+    json: &str,
+    more: Option<&mut dyn std::io::Read>,
+    limits: &Limits,
+    cx: &mut decode::Cx,
+) -> Result<(serde_json::Value, data::Sets), Error> {
+    use data::Bad;
     let bad = |message: String| {
         Error::Invalid(vec![Problem {
             path: "/data".into(),
@@ -116,23 +124,52 @@ fn lay_data_over(value: &mut serde_json::Value, data: &str) -> Result<(), Error>
             hint: Some("hand over an object with a list of rows by name, such as { \"items\": [{ \"Item\": \"Desk\", \"Net\": 320 }] }".into()),
         }])
     };
-    let more: Value = serde_json::from_str(data)
-        .map_err(|e| bad(format!("the data handed over is not valid JSON: {e}")))?;
-    let Value::Object(more) = more else {
-        let found = decode::describe(&more);
-        return Err(bad(format!(
-            "the data handed over is {found}, not an object"
-        )));
+    let stopped = |cx: &mut decode::Cx| {
+        let cx = std::mem::replace(cx, decode::Cx::new(MAX_DEPTH));
+        Error::Invalid(cx.finish())
     };
-    if let Value::Object(map) = value {
-        match map.entry("data").or_insert(Value::Null) {
-            Value::Object(own) => own.extend(more),
-            own @ Value::Null => *own = Value::Object(more),
-            // Anything else is reported when it is read.
-            _ => {}
+    // Data that no table shows is read as well.
+    let room = data::Room::new(limits.cells.saturating_mul(2));
+    let read = data::description(json, cx, &room);
+    if room.full() {
+        return Err(stopped(cx));
+    }
+    let (mut value, mut sets) = read.map_err(|e| Error::Syntax {
+        message: without_place(&e),
+        line: e.line(),
+        column: e.column(),
+    })?;
+    if let Some(more) = more {
+        let read = data::handed_over(more, limits.data_bytes, cx, &room);
+        if room.full() {
+            return Err(stopped(cx));
+        }
+        let more = read.map_err(|e| match e {
+            Bad::Json(e) if e.is_io() => bad(format!("the data handed over cannot be read: {e}")),
+            Bad::Json(e) => bad(format!("the data handed over is not valid JSON: {e}")),
+            Bad::Shape(v) => bad(format!(
+                "the data handed over is {}, not an object",
+                decode::describe(&v)
+            )),
+        })?;
+        sets.extend(more);
+        // Anything else in its place is reported when it is read.
+        if let serde_json::Value::Object(map) = &mut value {
+            if map.get("data").is_some_and(serde_json::Value::is_null) {
+                map.remove("data");
+            }
         }
     }
-    Ok(())
+    Ok((value, sets))
+}
+
+/// The message of an error without the position, which is reported on its own.
+fn without_place(e: &serde_json::Error) -> String {
+    let s = e.to_string();
+    match s.rfind(" at line ") {
+        Some(i) => s[..i].to_owned(),
+        None => s,
+    }
 }
 
 /// Reads a workbook description and checks its shape.
@@ -144,6 +181,18 @@ pub fn parse(json: &str, limits: &Limits) -> Result<Workbook, Error> {
 /// laid over the data of the workbook: where both have a name, this one
 /// counts.
 pub fn parse_with_data(json: &str, data: Option<&str>, limits: &Limits) -> Result<Workbook, Error> {
+    let mut data = data.map(str::as_bytes);
+    let data = data.as_mut().map(|d| d as &mut dyn std::io::Read);
+    parse_with_data_from(json, data, limits)
+}
+
+/// Like [`parse_with_data`]; the data is read row by row as it comes in, so
+/// that its text is never in memory as a whole.
+pub fn parse_with_data_from(
+    json: &str,
+    data: Option<&mut dyn std::io::Read>,
+    limits: &Limits,
+) -> Result<Workbook, Error> {
     use decode::{Cx, Decode};
     let invalid = |path: &str, message: String, hint: Option<String>| {
         Error::Invalid(vec![Problem {
@@ -152,7 +201,7 @@ pub fn parse_with_data(json: &str, data: Option<&str>, limits: &Limits) -> Resul
             hint,
         }])
     };
-    let bytes = json.len().saturating_add(data.map_or(0, str::len));
+    let bytes = json.len();
     if bytes > limits.input_bytes {
         return Err(invalid(
             "",
@@ -163,18 +212,8 @@ pub fn parse_with_data(json: &str, data: Option<&str>, limits: &Limits) -> Resul
             None,
         ));
     }
-    let mut value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::Syntax {
-        message: {
-            // serde_json appends the position; it is reported separately.
-            let s = e.to_string();
-            match s.rfind(" at line ") {
-                Some(i) => s[..i].to_owned(),
-                None => s,
-            }
-        },
-        line: e.line(),
-        column: e.column(),
-    })?;
+    let mut cx = Cx::new(MAX_DEPTH);
+    let (value, sets) = read_description(json, data, limits, &mut cx)?;
     let serde_json::Value::Object(map) = &value else {
         return Err(invalid(
             "",
@@ -218,15 +257,14 @@ pub fn parse_with_data(json: &str, data: Option<&str>, limits: &Limits) -> Resul
             }
         },
     }
-    if let Some(data) = data {
-        lay_data_over(&mut value, data)?;
-    }
-    let mut cx = Cx::new(MAX_DEPTH);
     let wb = Workbook::decode(&value, &mut cx);
     drop(value);
     let problems = cx.finish();
     match wb {
-        Some(wb) if problems.is_empty() => Ok(wb),
+        Some(mut wb) if problems.is_empty() => {
+            wb.data = sets;
+            Ok(wb)
+        }
         _ => Err(Error::Invalid(problems)),
     }
 }

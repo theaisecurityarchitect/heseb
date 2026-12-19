@@ -52,6 +52,9 @@ pub use pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, Pla
 pub struct Limits {
     /// The largest JSON text, in bytes.
     pub input_bytes: usize,
+    /// The largest JSON text with data handed over beside it, in bytes. The
+    /// data may hold twice as many values as there may be cells.
+    pub data_bytes: u64,
     /// The most sheets.
     pub sheets: usize,
     /// The most cells with content or a look of their own, in all sheets.
@@ -88,6 +91,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             input_bytes: 64 << 20,
+            data_bytes: 512 << 20,
             sheets: 1000,
             cells: 4_000_000,
             merges: 50_000,

@@ -14,6 +14,7 @@
 //! result for cannot be compared; Heseb calculates it and says so.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1493,8 +1494,8 @@ impl Reach<'_> {
 }
 
 /// Reads the instructions.
-fn read_edit(json: &str, data: Option<&str>, limits: &Limits) -> Result<Edit, Error> {
-    let bytes = json.len().saturating_add(data.map_or(0, str::len));
+fn read_edit(json: &str, data: Option<&mut dyn Read>, limits: &Limits) -> Result<Edit, Error> {
+    let bytes = json.len();
     if bytes > limits.input_bytes {
         return Err(Error::Invalid(vec![Problem {
             path: String::new(),
@@ -1505,19 +1506,13 @@ fn read_edit(json: &str, data: Option<&str>, limits: &Limits) -> Result<Edit, Er
             hint: None,
         }]));
     }
-    let mut value: Json = serde_json::from_str(json).map_err(|e| Error::Syntax {
-        message: e.to_string(),
-        line: e.line(),
-        column: e.column(),
-    })?;
-    if let Some(data) = data {
-        crate::lay_data_over(&mut value, data)?;
-    }
     let mut cx = Cx::new(64);
+    let (value, sets) = crate::read_description(json, data, limits, &mut cx)?;
     let edit = Edit::decode(&value, &mut cx);
     let problems = cx.finish();
     match edit {
-        Some(e) if problems.is_empty() => {
+        Some(mut e) if problems.is_empty() => {
+            e.data = sets;
             if e.heseb != crate::model::FORMAT_VERSION {
                 return Err(Error::Invalid(vec![Problem {
                     path: "/heseb".into(),
@@ -1555,6 +1550,19 @@ pub fn edit_with_data(
     xlsx: &[u8],
     json: &str,
     data: Option<&str>,
+    limits: &Limits,
+) -> Result<Edited, Error> {
+    let mut data = data.map(str::as_bytes);
+    let data = data.as_mut().map(|d| d as &mut dyn Read);
+    edit_with_data_from(xlsx, json, data, limits)
+}
+
+/// Like [`edit_with_data`]; the data is read row by row as it comes in, so
+/// that its text is never in memory as a whole.
+pub fn edit_with_data_from(
+    xlsx: &[u8],
+    json: &str,
+    data: Option<&mut dyn Read>,
     limits: &Limits,
 ) -> Result<Edited, Error> {
     let mut edit = read_edit(json, data, limits)?;

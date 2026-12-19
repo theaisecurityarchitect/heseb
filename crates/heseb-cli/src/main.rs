@@ -57,6 +57,15 @@ fn read_input(path: &str) -> Result<String, String> {
     String::from_utf8(read_bytes(path)?).map_err(|_| format!("{path} is not UTF-8 text"))
 }
 
+/// Opens a file that is read as it comes in.
+fn open_data(path: &str) -> Result<Box<dyn Read>, String> {
+    if path == "-" {
+        return Ok(Box::new(std::io::stdin()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    Ok(Box::new(file))
+}
+
 fn read_bytes(path: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     if path == "-" {
@@ -274,12 +283,17 @@ fn run() -> Result<ExitCode, String> {
                 return Err("only one of the two inputs can be standard input".into());
             }
             let json = read_input(&input)?;
-            let data = args.data.as_deref().map(read_input).transpose()?;
+            let mut data = args.data.as_deref().map(open_data).transpose()?;
             let files = load_files(&args.files)?;
-            let result = heseb::parse_with_data(&json, data.as_deref(), &limits)
+            let read = heseb::parse_with_data_from(
+                &json,
+                data.as_mut().map(|d| d as &mut dyn Read),
+                &limits,
+            );
+            let result = read
                 .and_then(|wb| {
                     // The text is not needed beside what was read from it.
-                    drop((json, data));
+                    drop(json);
                     heseb::plan_workbook_with_files(&wb, &files, &limits)
                 })
                 .and_then(|plan| {
@@ -319,8 +333,13 @@ fn run() -> Result<ExitCode, String> {
             }
             let xlsx = read_workbook(&workbook, password)?;
             let json = read_input(&changes)?;
-            let data = args.data.as_deref().map(read_input).transpose()?;
-            match heseb::edit::edit_with_data(&xlsx, &json, data.as_deref(), &limits) {
+            let mut data = args.data.as_deref().map(open_data).transpose()?;
+            match heseb::edit::edit_with_data_from(
+                &xlsx,
+                &json,
+                data.as_mut().map(|d| d as &mut dyn Read),
+                &limits,
+            ) {
                 Ok(done) => {
                     write_workbook(&output, &done.xlsx, password)?;
                     if args.json {

@@ -16,7 +16,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Rows of tables from JSON data handed over by the caller, for new and for existing workbooks
 - [ ] The same from CSV
 - [x] Large sheets written without a second copy of their cells: half a million rows of five columns take 415 MB at the most (about 170 bytes a cell), with a formula in every row 880 MB
-- [ ] Input read in a stream, for tables beyond 64 MB of JSON
+- [x] Data handed over beside the workbook read as it comes in, up to 512 MB: 900,000 rows from 169 MB of JSON take under 1 GB of memory, and were compared with the file value by value
 
 ## 2. Cells
 - [x] Text, numbers, dates, times, durations, booleans, errors, links, rich text
