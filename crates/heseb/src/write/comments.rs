@@ -138,7 +138,16 @@ fn linked(xml: &str, ids: &HashMap<String, String>) -> Result<String, String> {
 /// The moment as the comments store it.
 fn moment(n: f64) -> Option<String> {
     let (h, m, s, next) = crate::date::hms_from_serial(n);
-    let (y, month, d) = crate::date::ymd_from_serial(n.floor() + f64::from(u8::from(next)))?;
+    let day = n.floor();
+    let (y, month, d, h, m, s) = match crate::date::ymd_from_serial(day + f64::from(u8::from(next)))
+    {
+        Some((y, month, d)) => (y, month, d, h, m, s),
+        // Rounded up, the last moment there is would be in the year 10000.
+        None => {
+            let (y, month, d) = crate::date::ymd_from_serial(day)?;
+            (y, month, d, 23, 59, 59)
+        }
+    };
     Some(format!("{y:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}.00"))
 }
 

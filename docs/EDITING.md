@@ -133,7 +133,10 @@ Columns the table does not have are left out without a word.
   where they have gone, in the new rows as well. What is left from a row on,
   as `SUM(B3:B$9)`, reaches to the new end.
 - A list of running totals below the table or on another sheet stays as it
-  is: its last sum ends with the row it ended with, like those above it.
+  is: its last sum ends with the row it ended with, like those before it. It
+  is known by the formula before: up to eight rows above, or eight columns to
+  the left. A list there of what is left from a row on reaches to the new
+  end; one such sum alone stays, with a warning.
 - In a table with one row of data, a chart that shows the one cell of a
   column shows the whole column afterwards, and a sum in the totals row adds
   it up. Other formulas and names that name this one cell stay with it.
@@ -235,7 +238,8 @@ sheets and names, and formulas that need their own result are errors.
 ## Passwords
 
 `heseb render`, `edit` and `inspect` take `--password-file <file>`, a text file
-with the password in its first and only line. `render` and `edit` encrypt what
+with the password in its first and only line, without control characters such
+as a tab. `render` and `edit` encrypt what
 they write with it, `edit` and `inspect` open what is encrypted with it. The
 password is not part of the JSON, and not an argument others could see in a
 list of running programs. To give a file another password or none, open and

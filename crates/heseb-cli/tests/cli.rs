@@ -320,6 +320,13 @@ fn workbooks_with_a_password() {
         code == Some(2) && said.contains("takes no password"),
         "{said}"
     );
+    // Some editors put a mark before the text. More than one line is none.
+    let marked = file("marked", "\u{FEFF}Grün 7\n");
+    assert_eq!(run(&[&"inspect", &two, &p, &marked]).0, Some(0));
+    for (name, content) in [("lines", "Grün 7\n\n"), ("tab", "\tGrün 7")] {
+        let (code, _, said) = run(&[&"inspect", &two, &p, &file(name, content)]);
+        assert!(code == Some(2) && said.contains("on one line"), "{said}");
+    }
     let empty = file("empty", "\n");
     let (code, _, said) = run(&[&"render", &book, &"-o", &two, &p, &empty]);
     assert!(code == Some(2) && said.contains("1 to 255"), "{said}");

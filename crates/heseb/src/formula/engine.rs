@@ -1099,7 +1099,7 @@ impl Engine {
             if self.tick((areas.len() * cells.len()) as u64).is_err() {
                 return all();
             }
-            if !known || areas.iter().any(reads) {
+            if !known || cx.wanders(&fm.expr) || areas.iter().any(reads) {
                 found[i] = true;
                 todo.push(i as u32);
                 continue;

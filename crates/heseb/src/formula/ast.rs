@@ -56,6 +56,16 @@ impl ErrKind {
         }
     }
 
+    /// The text of the error as a file stores it for a result. The form is
+    /// older than `#SPILL!` and `#CALC!`; Excel stores `#VALUE!` for those
+    /// and shows the right one once it has calculated.
+    pub const fn stored(self) -> &'static str {
+        match self {
+            Self::Spill | Self::Calc => Self::Value.as_str(),
+            _ => self.as_str(),
+        }
+    }
+
     /// Reads the text of an error, in any case.
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL

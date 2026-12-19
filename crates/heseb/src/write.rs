@@ -288,26 +288,34 @@ fn run_format(theme: &PlanTheme, r: &Run, base: &StyleProps) -> xl::Format {
 /// [`post::finish`] takes it away.
 const MARK: char = '\u{10FFFD}';
 
-/// Whether the result of a formula needs the mark: it has none, or it is a
-/// text that looks like another value.
-fn marked(v: Option<&Value>) -> bool {
+/// The formula of a cell that another one fills with an error.
+const SPILLED: &str = "\u{10FFFD}";
+/// Stands after the mark if there is no result.
+const NONE: char = '0';
+/// Stands after the mark if the result is the text that follows.
+const TEXT: char = '1';
+
+/// Whether the result of a formula needs the mark, and which one: it has
+/// none, or it is a text that is empty or looks like another value.
+fn marked(v: Option<&Value>) -> Option<char> {
     match v {
-        None => true,
-        Some(Value::Text(t)) => {
-            t.starts_with(MARK)
-                || t.starts_with('#')
-                || matches!(&**t, "TRUE" | "FALSE")
-                || t.parse::<f64>().is_ok()
-        }
-        Some(_) => false,
+        None => Some(NONE),
+        Some(Value::Text(t)) => (t.is_empty()
+            || t.starts_with(MARK)
+            || t.starts_with('#')
+            || matches!(&**t, "TRUE" | "FALSE")
+            || t.parse::<f64>().is_ok())
+        .then_some(TEXT),
+        Some(_) => None,
     }
 }
 
 /// The result of a formula as it is handed to the writer.
 fn result_of(v: Option<&Value>) -> String {
     let mut out = String::new();
-    if marked(v) {
+    if let Some(kind) = marked(v) {
         out.push(MARK);
+        out.push(kind);
     }
     out.push_str(&v.map(result_text).unwrap_or_default());
     out
@@ -326,7 +334,7 @@ fn result_text(v: &Value) -> String {
         Value::Text(s) => s.to_string(),
         Value::Bool(true) => "TRUE".into(),
         Value::Bool(false) => "FALSE".into(),
-        Value::Err(k) => k.as_str().to_owned(),
+        Value::Err(k) => k.stored().to_owned(),
         _ => String::new(),
     }
 }
@@ -1052,7 +1060,7 @@ impl Writer<'_> {
                 }
                 Content::Error(k) => {
                     // An error value is stored as the formula that gives it.
-                    let f = xl::Formula::new(k.as_str()).set_result(k.as_str());
+                    let f = xl::Formula::new(k.as_str()).set_result(k.stored());
                     ws.write_formula_with_format(r, c16, f, self.formats.get(cell.style))?;
                 }
                 Content::Rich(runs) => {
@@ -1107,12 +1115,10 @@ impl Writer<'_> {
                         ws.write_boolean_with_format(r, c16, *b, self.formats.get(cell.style))?;
                     }
                     Value::Err(k) => {
-                        ws.write_string_with_format(
-                            r,
-                            c16,
-                            k.as_str(),
-                            self.formats.get(cell.style),
-                        )?;
+                        // The writer has no way to store an error alone; the
+                        // formula that gives it is taken out afterwards.
+                        let f = xl::Formula::new(SPILLED).set_result(k.stored());
+                        ws.write_formula_with_format(r, c16, f, self.formats.get(cell.style))?;
                     }
                     _ => {}
                 },

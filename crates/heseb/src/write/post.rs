@@ -821,30 +821,50 @@ fn pivot_source(all: &BTreeMap<usize, &[PivotLabel]>, xml: &str) -> Result<Strin
 /// Whether a sheet holds results the writer was given with a mark.
 fn has_marks(s: &PlanSheet) -> bool {
     s.cells.values().any(|c| match &c.content {
-        Content::Formula(f) => super::marked(f.result.as_ref()),
+        Content::Formula(f) => super::marked(f.result.as_ref()).is_some(),
+        Content::Spilled(v) => matches!(v, Value::Err(_)),
         _ => false,
     })
 }
 
 /// Takes the marks of results away, and all of a result that is not known:
-/// the writer would store a 0.
+/// the writer would store a 0. Takes the formula away where only its result
+/// is meant.
 fn results(xml: &str) -> String {
-    let mark = format!("<v>{}", super::MARK);
+    let formula = format!("<f>{}</f>", super::SPILLED);
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
-    while let Some(at) = rest.find(&mark) {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + mark.len()..];
-        match rest.strip_prefix("</v>") {
-            Some(after) => {
-                rest = after;
-                let cell = out.rfind("<c ").unwrap_or(0);
-                let kind = " t=\"str\"";
-                if let Some(k) = out[cell..].find(kind) {
-                    out.replace_range(cell + k..cell + k + kind.len(), "");
-                }
-            }
-            None => out.push_str("<v>"),
+    while let Some(at) = rest.find(super::MARK) {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before);
+        rest = &after[super::MARK.len_utf8()..];
+        if out.ends_with("<f>") && after.starts_with(&formula[3..]) {
+            out.truncate(out.len() - 3);
+            rest = &after[formula.len() - 3..];
+            continue;
+        }
+        if !out.ends_with("<v>") {
+            // It belongs to the text.
+            out.push(super::MARK);
+            continue;
+        }
+        if let Some(known) = rest.strip_prefix(super::TEXT) {
+            rest = known;
+            // What follows is the text, with whatever is in it.
+            let end = rest.find('<').unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        rest = rest
+            .strip_prefix(super::NONE)
+            .and_then(|r| r.strip_prefix("</v>"))
+            .unwrap_or(rest);
+        out.truncate(out.len() - 3);
+        let cell = out.rfind("<c ").unwrap_or(0);
+        let kind = " t=\"str\"";
+        if let Some(k) = out[cell..].find(kind) {
+            out.replace_range(cell + k..cell + k + kind.len(), "");
         }
     }
     out.push_str(rest);

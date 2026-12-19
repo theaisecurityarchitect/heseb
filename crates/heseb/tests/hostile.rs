@@ -1568,3 +1568,62 @@ fn putting_rows_in_is_bounded() {
         let _ = edit(&drawing(row), add, &Limits::default());
     }
 }
+
+#[test]
+fn long_texts_over_ranges_are_bounded() {
+    let start = std::time::Instant::now();
+    let long = "x".repeat(32_000);
+    for cell in [
+        format!(r#"{{ "comment": "{long}" }}"#),
+        format!(r#"{{ "note": "{long}" }}"#),
+        format!(r#"{{ "value": "{long}" }}"#),
+        format!(r#"{{ "formula": "=LEN(\"{}\")" }}"#, &long[..200]),
+    ] {
+        let json = format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "cells": {{ "A1:Z150000": {cell} }} }}] }}"#
+        );
+        let limits = Limits {
+            text_bytes: 4 << 20,
+            ..Limits::default()
+        };
+        let e = heseb::plan(&json, &limits).map(|_| ());
+        let e = e.expect_err("too much").to_string();
+        assert!(e.contains("more than 4 MB of texts"), "{e}");
+    }
+    // One text as the result of many formulas.
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [["{long}"]], "cells": {{ "B1:B200": {{ "formula": "=$A$1" }} }} }}] }}"#
+    );
+    let limits = Limits {
+        text_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let p = heseb::plan(&json, &limits).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.message.contains("are left out")),
+        "{:?}",
+        p.warnings
+    );
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn pivot_tables_over_many_columns() {
+    let start = std::time::Instant::now();
+    let cells = |f: &dyn Fn(usize) -> String| (0..16_000).map(f).collect::<Vec<_>>().join(",");
+    let heads = cells(&|i| format!("\"h{i}\""));
+    let pivots = (0..40)
+        .map(|i| format!(r#"{{ "source": "S!A1:WQJ2", "at": "A{}", "rows": ["h{i}"], "values": ["h15999"] }}"#, 1 + i * 10))
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [[{heads}], [{}]] }}, {{ "name": "P", "pivots": [{pivots}] }}] }}"#,
+        cells(&|i| i.to_string())
+    );
+    if let Err(e) = heseb::plan(&json, &Limits::default()) {
+        panic!("{e}");
+    }
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}

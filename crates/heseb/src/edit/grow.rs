@@ -259,6 +259,46 @@ fn next_to(a: &Area, other: Option<&Area>, by: i64) -> NextTo {
     }
 }
 
+/// Where a formula stands that another one is compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// In the next row of the table, by the distance.
+    Next(i64),
+    /// The nearest one above.
+    Above,
+    /// The nearest one on the left.
+    Left,
+}
+
+/// How far a formula looks for another one of the same list.
+const REACH: u32 = 8;
+
+/// The nearest formula before a cell, in steps of rows and columns.
+fn formula_before<'a>(
+    sheet: &'a SheetIndex,
+    c: &CellIx,
+    (rows, cols): (u32, u32),
+) -> Option<&'a CellIx> {
+    (1..=REACH)
+        .map_while(|n| Some((c.row.checked_sub(n * rows)?, c.col.checked_sub(n * cols)?)))
+        .filter_map(|(row, col)| sheet.cell(row, col))
+        .find(|o| o.formula.is_some())
+}
+
+/// Whether the range of a formula outside the table ends farther down than
+/// the one of the formula before it, as in a list of running totals. `None`
+/// if the two have nothing to do with each other.
+fn goes_along(a: &Area, before: &Area) -> Option<bool> {
+    let (r, o) = (&a.range, &before.range);
+    if o == r {
+        return Some(false);
+    }
+    let down = i64::from(r.r2) - i64::from(o.r2);
+    let begins = if a.abs[1] { 0 } else { down };
+    (down != 0 && i64::from(r.r1) - i64::from(o.r1) == begins && a.abs == before.abs)
+        .then_some(true)
+}
+
 /// The references of a formula that is the same as another but for its rows
 /// and its values, in the order of the references of the other.
 fn alike(a: &Expr, b: &Expr) -> Option<Vec<Area>> {
@@ -2218,7 +2258,7 @@ fn sheet_writes(
         };
         // The same formula one row farther, by the distance. It is read only
         // if a reference asks for it.
-        let next: RefCell<Vec<(i64, Option<Vec<Area>>)>> = RefCell::new(Vec::new());
+        let next: RefCell<Vec<(Way, Option<Vec<Area>>)>> = RefCell::new(Vec::new());
         let failed: RefCell<Option<String>> = RefCell::new(None);
         let spot = |g: &Growth, i: usize, a: &Area| {
             let mut spot = Spot::FREE;
@@ -2234,38 +2274,53 @@ fn sheet_writes(
             // Elsewhere a list may go along with the table as well, such as
             // one of running totals. A copy of its totals follows them.
             let list = a.kind == AreaKind::Range && !a.abs[3] && a.range.r1 <= g.last;
-            if fixed || !(within || list && c.row > 0) {
+            if fixed || !(within || list || g.tail(a)) {
                 return spot;
             }
-            let Some(by) = (if within {
-                neighbour(g, c.row)
-            } else {
-                Some(-1)
-            }) else {
+            let mut next = next.borrow_mut();
+            let mut look = |way: Way, o: Option<&CellIx>| {
+                if !next.iter().any(|n| n.0 == way) {
+                    let other = o.and_then(|o| {
+                        read(o).unwrap_or_else(|e| {
+                            *failed.borrow_mut() = Some(e);
+                            None
+                        })
+                    });
+                    next.push((way, other.and_then(|o| alike(&e, &o))));
+                }
+                let found = next.iter().find(|n| n.0 == way);
+                found.and_then(|n| n.1.as_ref()?.get(i).copied())
+            };
+            if !within {
+                let beside = [(Way::Above, (1, 0)), (Way::Left, (0, 1))];
+                let others = beside.map(|(way, step)| look(way, formula_before(sheet, c, step)));
+                if g.tail(a) {
+                    spot.tail = others
+                        .iter()
+                        .flatten()
+                        .any(|o| o.abs[3] && o.range.r2 == a.range.r2 && o.range.r1 != a.range.r1);
+                    if !spot.tail {
+                        follow.count(|c| c.loose += 1);
+                    }
+                    return spot;
+                }
+                let known = others.iter().flatten().find_map(|o| goes_along(a, o));
+                spot.free = !known.unwrap_or(false);
+                spot.say = !spot.free;
+                return spot;
+            }
+            let Some(by) = neighbour(g, c.row) else {
                 spot.free = !up_to(a, c.row);
                 return spot;
             };
-            let mut next = next.borrow_mut();
-            if !next.iter().any(|n| n.0 == by) {
-                let other = match sheet.cell((i64::from(c.row) + by) as u32, c.col) {
-                    Some(o) => read(o).unwrap_or_else(|e| {
-                        *failed.borrow_mut() = Some(e);
-                        None
-                    }),
-                    None => None,
-                };
-                next.push((by, other.and_then(|o| alike(&e, &o))));
-            }
-            let other = next.iter().find(|n| n.0 == by).and_then(|n| n.1.as_ref());
-            let other = other.and_then(|o| o.get(i));
-            spot.free = match next_to(a, other, by) {
+            let row = (i64::from(c.row) + by) as u32;
+            let other = look(Way::Next(by), sheet.cell(row, c.col));
+            spot.free = match next_to(a, other.as_ref(), by) {
                 NextTo::Same => true,
                 NextTo::Along => false,
-                NextTo::Unknown => !(within && up_to(a, c.row)),
+                NextTo::Unknown => !up_to(a, c.row),
             };
-            if !within {
-                spot.say = !spot.free;
-            } else if g.tail(a) {
+            if g.tail(a) {
                 spot.tail = other.is_some_and(|o| o.abs[3] && o.range.r2 == a.range.r2);
                 if !spot.tail {
                     follow.count(|c| c.loose += 1);

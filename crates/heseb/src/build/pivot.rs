@@ -144,9 +144,14 @@ impl Builder<'_> {
         used.max(self.eng.sheets[sheet].used_rows).max(1)
     }
 
-    fn pivot_field(&mut self, name: &str, fields: &[String], path: &str) -> Option<usize> {
-        let wanted = name.trim().to_lowercase();
-        let found = fields.iter().position(|f| f.to_lowercase() == wanted);
+    fn pivot_field(
+        &mut self,
+        name: &str,
+        fields: &[String],
+        headers: &HashMap<String, usize>,
+        path: &str,
+    ) -> Option<usize> {
+        let found = headers.get(&name.trim().to_lowercase()).copied();
         if found.is_none() {
             let names: Vec<&str> = fields.iter().map(String::as_str).collect();
             let hint = suggest(name, &names)
@@ -174,6 +179,7 @@ impl Builder<'_> {
         }
         // The headers: every column needs one, and no two the same.
         let mut fields: Vec<String> = Vec::with_capacity(r.cols() as usize);
+        let mut headers: HashMap<String, usize> = HashMap::with_capacity(fields.capacity());
         for col in r.c1..=r.c2 {
             let text = self.shown(source.sheet, r.r1, col);
             let text = text.trim().to_owned();
@@ -207,10 +213,7 @@ impl Builder<'_> {
                 );
                 return None;
             }
-            if fields
-                .iter()
-                .any(|f| f.to_lowercase() == text.to_lowercase())
-            {
+            if headers.insert(text.to_lowercase(), fields.len()).is_some() {
                 self.err(
                     &sp,
                     format!("two columns of the source are headed \"{text}\""),
@@ -258,7 +261,7 @@ impl Builder<'_> {
         {
             for (i, name) in list.iter().enumerate() {
                 let fp = format!("{path}/{key}/{i}");
-                let Some(f) = self.pivot_field(name, &fields, &fp) else {
+                let Some(f) = self.pivot_field(name, &fields, &headers, &fp) else {
                     ok = false;
                     continue;
                 };
@@ -283,7 +286,8 @@ impl Builder<'_> {
         for (i, v) in p.values.iter().enumerate() {
             let v = &v.0;
             let vp = format!("{path}/values/{i}");
-            let Some(f) = self.pivot_field(&v.field, &fields, &format!("{vp}/field")) else {
+            let Some(f) = self.pivot_field(&v.field, &fields, &headers, &format!("{vp}/field"))
+            else {
                 ok = false;
                 continue;
             };
@@ -296,10 +300,7 @@ impl Builder<'_> {
                         ok = false;
                         continue;
                     }
-                    if fields
-                        .iter()
-                        .any(|f| f.to_lowercase() == n.trim().to_lowercase())
-                    {
+                    if headers.contains_key(&n.trim().to_lowercase()) {
                         self.err(
                             &np,
                             format!("\"{n}\" is already the header of a column of the source"),
@@ -320,10 +321,7 @@ impl Builder<'_> {
                     // A heading cannot be that of a column of the source:
                     // then it is numbered.
                     let plain = pivot_fill::caption(lang, v.function, &fields[f]);
-                    let taken = |c: &str| {
-                        let c = c.to_lowercase();
-                        fields.iter().any(|f| f.to_lowercase() == c)
-                    };
+                    let taken = |c: &str| headers.contains_key(&c.to_lowercase());
                     let mut caption = plain.clone();
                     let mut n = 2;
                     while taken(&caption) {
@@ -406,52 +404,7 @@ impl Builder<'_> {
         if !self.spend_rows(data_rows.saturating_mul(keyed.max(1)), &sp) {
             return None;
         }
-        let groups = |b: &Self, cols: &[usize]| -> u64 {
-            // The different labels at every depth, counted together: a
-            // line for each group and each group within it. A group is
-            // known by the one around it and its own label.
-            let mut labels: HashMap<Option<pivot_fill::Label>, u32> = HashMap::new();
-            let mut seen: HashMap<(u32, u32), u32> = HashMap::new();
-            for row in r.r1 + 1..=last {
-                let mut group = 0;
-                for &c in cols {
-                    let n = labels.len() as u32;
-                    let label = b.label(source.sheet, row, r.c1 + c as u32);
-                    let label = *labels.entry(label).or_insert(n);
-                    let n = seen.len() as u32 + 1;
-                    group = *seen.entry((group, label)).or_insert(n);
-                }
-            }
-            // Rows of the source below its content count as one empty label.
-            seen.len() as u64 + cols.len() as u64
-        };
-        let row_lines = groups(self, &placed[0]);
-        let col_groups = groups(self, &placed[1]);
-        let n_values = values.len() as u64;
-        // Tabular and outline layouts repeat a line for totals of groups.
-        let height = (p.filters.len() as u64 + u64::from(!p.filters.is_empty()))
-            + 2
-            + placed[1].len() as u64
-            + row_lines.max(1)
-                * if p.layout == PivotLayout::Compact {
-                    1
-                } else {
-                    2
-                }
-            + 1;
-        let label_cols = if p.layout == PivotLayout::Compact {
-            1
-        } else {
-            placed[0].len().max(1) as u64
-        };
-        let width = (label_cols + (col_groups.max(1) + 1) * n_values.max(1)).max(2);
-        let room = Range {
-            r1: at.row,
-            c1: at.col,
-            r2: (u64::from(at.row) + height - 1).min(u64::from(MAX_ROWS - 1)) as u32,
-            c2: (u64::from(at.col) + width - 1).min(u64::from(MAX_COLS - 1)) as u32,
-        };
-        Some(PlanPivot {
+        let mut pivot = PlanPivot {
             name,
             at,
             source,
@@ -464,10 +417,17 @@ impl Builder<'_> {
             layout: p.layout,
             row_totals: p.row_totals,
             column_totals: p.column_totals,
-            room,
+            room: Range {
+                r1: at.row,
+                c1: at.col,
+                r2: at.row,
+                c2: at.col,
+            },
             body: None,
             shape: None,
-        })
+        };
+        pivot.room = self.pivot_room(&pivot, [&placed[0], &placed[1]], last);
+        Some(pivot)
     }
 }
 
@@ -475,10 +435,61 @@ impl Builder<'_> {
 type Planned = Vec<(usize, PlanPivot)>;
 
 impl Builder<'_> {
+    /// The cells a pivot table may come to fill, at the most.
+    fn pivot_room(&self, p: &PlanPivot, fields: [&[usize]; 2], last: u32) -> Range {
+        let groups = |b: &Self, cols: &[usize]| -> u64 {
+            // The different labels at every depth, counted together: a
+            // line for each group and each group within it. A group is
+            // known by the one around it and its own label.
+            let mut labels: HashMap<Option<pivot_fill::Label>, u32> = HashMap::new();
+            let mut seen: HashMap<(u32, u32), u32> = HashMap::new();
+            for row in p.source.range.r1 + 1..=last {
+                let mut group = 0;
+                for &c in cols {
+                    let n = labels.len() as u32;
+                    let label = b.label(p.source.sheet, row, p.source.range.c1 + c as u32);
+                    let label = *labels.entry(label).or_insert(n);
+                    let n = seen.len() as u32 + 1;
+                    group = *seen.entry((group, label)).or_insert(n);
+                }
+            }
+            // Rows of the source below its content count as one empty label.
+            seen.len() as u64 + cols.len() as u64
+        };
+        let row_lines = groups(self, fields[0]);
+        let col_groups = groups(self, fields[1]);
+        let n_values = p.values.len() as u64;
+        // Tabular and outline layouts repeat a line for totals of groups.
+        let height = (p.filters.len() as u64 + u64::from(!p.filters.is_empty()))
+            + 2
+            + p.columns.len() as u64
+            + row_lines.max(1)
+                * if p.layout == PivotLayout::Compact {
+                    1
+                } else {
+                    2
+                }
+            + 1;
+        let label_cols = if p.layout == PivotLayout::Compact {
+            1
+        } else {
+            p.rows.len().max(1) as u64
+        };
+        let width = (label_cols + (col_groups.max(1) + 1) * n_values.max(1)).max(2);
+        Range {
+            r1: p.at.row,
+            c1: p.at.col,
+            r2: (u64::from(p.at.row) + height - 1).min(u64::from(MAX_ROWS - 1)) as u32,
+            c2: (u64::from(p.at.col) + width - 1).min(u64::from(MAX_COLS - 1)) as u32,
+        }
+    }
+
     /// Checks all the pivot tables, after the calculation and before
-    /// anything is decided by its results.
+    /// anything is decided by its results. It is done again when filters
+    /// have changed the results.
     pub(super) fn plan_pivots(&mut self) {
         let wb = self.wb;
+        self.pivots = 0;
         let mut all: Vec<Planned> = Vec::new();
         'sheets: for (si, s) in wb.sheets.iter().enumerate() {
             let mut here = Vec::new();

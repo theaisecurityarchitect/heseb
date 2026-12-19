@@ -565,7 +565,9 @@ the source is headed `Sum of Volume` already, the heading is numbered, as
 `Sum of Volume2`.
 
 Formulas that read cells of a pivot table have no result in the file; Excel
-calculates them, and a warning says so. A filter that asks for such a result
+calculates them, and a warning says so. In a workbook with pivot tables the
+same holds for those that find their cells only while they are calculated, with
+`INDIRECT`, `OFFSET` or a range such as `INDEX(…):C9`. A filter that asks for such a result
 shows the row. One pivot table cannot sum up the cells of another. To have the number in the file, read
 the source with `SUMIFS` and the like. A pivot table stays empty until Excel
 opens the file, also with a warning, if its source holds formulas Heseb does
@@ -619,5 +621,7 @@ A workbook may have up to 1000 sheets, 4 million cells with content, 1000
 tables, 500 charts, 200 pivot tables and 2000 pictures and text boxes; pictures may come to
 256 MB together; a cell holds up to 32767 characters and a formula up
 to 8192. The input may be 64 MB. The calculation stops after a fixed number
-of steps; what is left is calculated by Excel. A program that uses the
+of steps; what is left is calculated by Excel. All texts, comments, notes and
+formulas in the cells may come to 512 MB, where a range counts the text in
+each of its cells. A program that uses the
 library can set its own limits.

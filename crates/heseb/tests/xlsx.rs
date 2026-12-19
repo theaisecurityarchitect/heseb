@@ -2209,3 +2209,124 @@ fn pivot_tables_describe_their_lines() {
         "{t}"
     );
 }
+
+#[test]
+fn empty_texts_and_new_errors_as_results() {
+    let p = render(
+        r#"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [
+        [{ "formula": "=IF(TRUE,\"\",\"x\")" }, { "formula": "=A1&\"\"" }, { "formula": "=FILTER(E1:E2,E1:E2>5)" }, { "formula": "=\"\u{10FFFD}1\"" }, 1],
+        [{ "formula": "=1/0" }, null, null, { "formula": "=\"7\"" }, 2],
+        [{ "formula": "=E1:E3/{1;0;1}" }]
+    ] }] }"#
+            .replace("\\u{10FFFD}", "\u{10FFFD}")
+            .as_str(),
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    for at in ["A1", "B1"] {
+        let c = cell(s, at);
+        assert!(c.contains(" t=\"str\"") && c.contains("<v></v>"), "{c}");
+    }
+    // What is newer than the form of the file is stored as Excel does it.
+    for (at, v) in [("C1", "#VALUE!"), ("A2", "#DIV/0!")] {
+        let c = cell(s, at);
+        assert!(
+            c.contains(" t=\"e\"") && c.contains(&format!("<v>{v}</v>")),
+            "{c}"
+        );
+    }
+    let c = cell(s, "D1");
+    assert!(c.contains("<v>\u{10FFFD}1</v>"), "{c}");
+    assert!(cell(s, "D2").contains(" t=\"str\""));
+    // A cell another one fills with an error has no formula of its own.
+    let c = cell(s, "A4");
+    assert!(c.contains(" t=\"e\"><v>#DIV/0!</v>"), "{c}");
+    assert!(!s.contains(" t=\"str\"><v>\u{10FFFD}"), "{s}");
+}
+
+#[test]
+fn formulas_that_reach_a_pivot_table_in_other_ways() {
+    let result = |f: &str| {
+        let json = format!(
+            r#"{{ "heseb": 1, "names": {{ "Far": "=OFFSET(T!$A$1,0,0)" }}, "sheets": [
+            {{ "name": "Data", "rows": [["k", "v"], ["a", 1], ["b", 2]] }},
+            {{ "name": "P", "pivots": [{{ "source": "Data!A1:B3", "rows": ["k"], "values": ["v"] }}] }},
+            {{ "name": "T", "rows": [[{{ "formula": {f:?} }}]] }}] }}"#
+        );
+        let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{f}: {e}"));
+        match &p.sheets[2].cells[&(0, 0)].content {
+            heseb::build::Content::Formula(f) => f.result.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    for f in [
+        "=INDIRECT(\"P!B2\")",
+        "=OFFSET(Data!A1,0,0)",
+        "=SUMIF(Data!A1:A3,\"a\",Data!B1)",
+        "=SUM(INDEX(Data!A1:B3,1,1):Data!B3)",
+        "=ROW(INDIRECT(\"A\"&P!B2))",
+    ] {
+        assert_eq!(result(f), None, "{f}");
+    }
+    for (f, v) in [
+        ("=SUMIF(Data!A1:A3,\"b\",Data!B1:B3)", 2.0),
+        ("=ROW(Data!B3)", 3.0),
+        ("=ROWS(Data!A1:A3)+SUM(Data!B2:B3)", 6.0),
+    ] {
+        assert_eq!(result(f), Some(heseb::formula::Value::Num(v)), "{f}");
+    }
+}
+
+#[test]
+fn pivot_tables_over_rows_a_filter_hides() {
+    // Before the filter there is one label, after it there are four.
+    let json = |more: &str| {
+        format!(
+            r##"{{ "heseb": 1, "sheets": [
+            {{ "name": "Data", "rows": [["n", "k", "v"],
+                [1, {{ "formula": "=IF(SUBTOTAL(103,A2)=1,\"seen\",\"no \"&ROW())" }}, 10],
+                [2, {{ "formula": "=IF(SUBTOTAL(103,A3)=1,\"seen\",\"no \"&ROW())" }}, 20],
+                [3, {{ "formula": "=IF(SUBTOTAL(103,A4)=1,\"seen\",\"no \"&ROW())" }}, 30],
+                [4, {{ "formula": "=IF(SUBTOTAL(103,A5)=1,\"seen\",\"no \"&ROW())" }}, 40]],
+              "filter": {{ "range": "A1:C5", "columns": {{ "n": {{ "when": "=", "value": 4 }} }} }} }},
+            {{ "name": "P", "pivots": [{{ "source": "Data!A1:C5", "rows": ["k"], "values": ["v"] }}] {more} }}] }}"##
+        )
+    };
+    let p = heseb::plan(&json(""), &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert_eq!(
+        block(&p, 1, "A2:B6"),
+        [
+            "no 2|10",
+            "no 3|20",
+            "no 4|30",
+            "seen|40",
+            "Grand Total|100"
+        ]
+    );
+    let e = heseb::plan(
+        &json(r#", "cells": { "A6": "in the way" }"#),
+        &Limits::default(),
+    );
+    let e = e.map(|_| ()).expect_err("no room").to_string();
+    assert!(e.contains("would run into the cell A6"), "{e}");
+}
+
+#[test]
+fn comments_nobody_sees() {
+    let json = r#"{ "heseb": 1, "sheets": [{ "name": "S", "merge": ["A1:B2"],
+        "cells": { "A1": "x", "B2": { "comment": { "comment": "hidden", "date": "9999-12-31T23:59:59.9Z" } } } }] }"#;
+    let r = heseb::render(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.message.contains("the cell B2 lies inside")),
+        "{:?}",
+        r.warnings
+    );
+    let p = parts(&r.xlsx);
+    let c = p
+        .iter()
+        .find(|p| p.0.starts_with("xl/threadedComments/"))
+        .expect("comments");
+    assert!(c.1.contains("dT=\"9999-12-31T23:59:59.00\""), "{}", c.1);
+}

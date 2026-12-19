@@ -79,6 +79,9 @@ pub struct Limits {
     /// The longest the calculation may take. Without it only the steps
     /// count, and the same input always gives the same result.
     pub calc_time: Option<Duration>,
+    /// The most bytes of all texts, notes, comments and formulas in the
+    /// cells, where each cell of a range counts.
+    pub text_bytes: u64,
 }
 
 impl Default for Limits {
@@ -98,6 +101,7 @@ impl Default for Limits {
             styles: 4000,
             calc_steps: DEFAULT_MAX_STEPS,
             calc_time: None,
+            text_bytes: 512 << 20,
         }
     }
 }
@@ -156,7 +160,7 @@ pub struct PlanCell {
     /// Its look, as an index into [`Plan::styles`].
     pub style: u32,
     /// Its link and its note.
-    pub extra: Option<Box<Extra>>,
+    pub extra: Option<Arc<Extra>>,
 }
 
 /// What a cell carries besides its content.
@@ -534,7 +538,7 @@ struct Draft {
     default_format: Option<&'static str>,
     /// The look said at the cell itself.
     own: u32,
-    extra: Option<Box<Extra>>,
+    extra: Option<Arc<Extra>>,
     colspan: u32,
     rowspan: u32,
     /// A formula not placed yet.
@@ -571,6 +575,8 @@ struct Builder<'a> {
     pending: Vec<Pending>,
     cells: u64,
     cells_full: bool,
+    /// The bytes of the texts and formulas in all cells.
+    text: u64,
     names: Vec<PlanName>,
     taken_names: HashSet<String>,
     tables: usize,
@@ -637,6 +643,7 @@ pub fn build(
         pending: Vec::new(),
         cells: 0,
         cells_full: false,
+        text: 0,
         names: Vec::new(),
         taken_names: HashSet::new(),
         tables: 0,
@@ -1235,7 +1242,7 @@ impl Builder<'_> {
             extra.comment = self.comment(c, &format!("{path}/comment"));
         }
         if extra != Extra::default() {
-            d.extra = Some(Box::new(extra));
+            d.extra = Some(Arc::new(extra));
         }
         for (key, v) in [("colspan", cell.colspan), ("rowspan", cell.rowspan)] {
             if v == 0 {
@@ -1268,6 +1275,66 @@ impl Builder<'_> {
         true
     }
 
+    /// Counts the text of a new cell against the limit. A range may repeat
+    /// one text as often as a sheet has cells.
+    fn count_text(&mut self, d: &Draft, path: &str) -> bool {
+        let mut bytes = match &d.content {
+            Content::Text(t) => t.len(),
+            Content::Rich(runs) => runs.iter().map(|r| r.text.len() + 64).sum(),
+            _ => 0,
+        };
+        if let Some(f) = &d.formula {
+            f.walk(|e| {
+                bytes += match e {
+                    Expr::Str(s) => 16 + s.len(),
+                    _ => 16,
+                };
+            });
+        }
+        if let Some(e) = &d.extra {
+            bytes += e.note.as_ref().map_or(0, String::len);
+            bytes += match &e.link {
+                Some(PlanLink::Url { url, .. }) => url.len(),
+                _ => 0,
+            };
+            if let Some(c) = &e.comment {
+                let said = std::iter::once(&c.said).chain(&c.replies);
+                bytes += said.map(|s| s.text.len() + s.author.len()).sum::<usize>();
+            }
+        }
+        self.text = self.text.saturating_add(bytes as u64);
+        if self.text <= self.limits.text_bytes {
+            return true;
+        }
+        if !self.cells_full {
+            self.cells_full = true;
+            self.err(
+                path,
+                format!(
+                    "the cells hold more than {} MB of texts, comments and formulas",
+                    self.limits.text_bytes >> 20
+                ),
+                Some("in a range, every cell gets the whole text".into()),
+            );
+        }
+        false
+    }
+
+    /// Counts a result against the same limit: one long text may be the
+    /// result of every formula.
+    fn fits(&mut self, v: &Value, left_out: &mut u64) -> bool {
+        let Value::Text(t) = v else {
+            return true;
+        };
+        let after = self.text.saturating_add(t.len() as u64);
+        if after > self.limits.text_bytes {
+            *left_out += 1;
+            return false;
+        }
+        self.text = after;
+        true
+    }
+
     /// Puts a draft into a cell. `under` is a look between the sheet's and
     /// the cell's own, such as that of a table column.
     fn place(
@@ -1292,6 +1359,9 @@ impl Builder<'_> {
                     "a sheet has {MAX_ROWS} rows and {MAX_COLS} columns"
                 )),
             );
+            return;
+        }
+        if !self.count_text(&d, path) {
             return;
         }
         let has_content = !matches!(d.content, Content::Blank) || d.formula.is_some();
@@ -1336,15 +1406,15 @@ impl Builder<'_> {
             let cell = self.sheets[si].cells.get_mut(&key).expect("checked above");
             cell.style = style;
             if let Some(e) = d.extra {
-                let slot = cell.extra.get_or_insert_with(Default::default);
-                if e.link.is_some() {
-                    slot.link = e.link;
-                }
-                if e.note.is_some() {
-                    slot.note = e.note;
-                }
-                if e.comment.is_some() {
-                    slot.comment = e.comment;
+                match &mut cell.extra {
+                    None => cell.extra = Some(e),
+                    Some(slot) => {
+                        let slot = Arc::make_mut(slot);
+                        let e = Arc::unwrap_or_clone(e);
+                        slot.link = e.link.or(slot.link.take());
+                        slot.note = e.note.or(slot.note.take());
+                        slot.comment = e.comment.or(slot.comment.take());
+                    }
                 }
             }
             if has_content {
@@ -2124,6 +2194,7 @@ impl Builder<'_> {
             }
             let style = self.sheets[si].cells.get(&(m.r1, m.c1)).map(|c| c.style);
             let mut filled: Option<CellRef> = None;
+            let mut unseen: Option<CellRef> = None;
             // Cells with content inside the range, found without walking
             // the whole range when it is large.
             for (&(r, c), cell) in self.sheets[si].cells.range((m.r1, 0)..=(m.r2, u32::MAX)) {
@@ -2134,6 +2205,19 @@ impl Builder<'_> {
                     filled = Some(CellRef::new(r, c));
                     break;
                 }
+                if cell.extra.is_some() {
+                    unseen = unseen.or(Some(CellRef::new(r, c)));
+                }
+            }
+            if let Some(at) = unseen.filter(|_| filled.is_none()) {
+                self.warn(
+                    &path,
+                    format!(
+                        "the cell {at} lies inside the merged range {}; its note, comment or link is not seen",
+                        plain(*m)
+                    ),
+                    Some("put it on the first cell of the range".into()),
+                );
             }
             if let Some(f) = filled {
                 self.err(
@@ -3123,10 +3207,15 @@ impl Builder<'_> {
                 if self.eng.out_of_budget && !told {
                     self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
                 }
+                // What the pivot tables sum up may have changed.
+                if self.pivots > 0 {
+                    self.plan_pivots();
+                }
             }
         }
 
         // Results.
+        let mut left_out = 0u64;
         let mut groups: BTreeMap<(Arc<str>, String), (String, usize)> = BTreeMap::new();
         for i in 0..self.pending.len() {
             let (si, at, table) = {
@@ -3174,6 +3263,7 @@ impl Builder<'_> {
                 }
                 Outcome::Pending => None,
             };
+            let result = result.filter(|v| self.fits(v, &mut left_out));
             // The cells a dynamic array fills hold its values.
             if let Some(range) = spill {
                 for r in range.r1..=range.r2 {
@@ -3184,7 +3274,7 @@ impl Builder<'_> {
                         let Ok(v) = self.eng.cell(si as u32, r, c) else {
                             continue;
                         };
-                        if matches!(v, Value::Empty) {
+                        if matches!(v, Value::Empty) || !self.fits(&v, &mut left_out) {
                             continue;
                         }
                         if let Some(cell) = self.sheets[si].cells.get_mut(&(r, c)) {
@@ -3218,6 +3308,16 @@ impl Builder<'_> {
                 pf.dynamic = dynamic;
                 pf.spill = spill;
             }
+        }
+        if left_out > 0 {
+            self.warn(
+                "",
+                format!(
+                    "the results of {left_out} cell(s) are left out, because the texts would come to more than {} MB; Excel calculates them when the file is opened",
+                    self.limits.text_bytes >> 20
+                ),
+                None,
+            );
         }
         for ((path, what), (cell, n)) in groups {
             let more = if n > 1 {

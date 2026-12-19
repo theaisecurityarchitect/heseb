@@ -1728,3 +1728,43 @@ fn what_stands_below_a_table_moves_down() {
     let again = change(&done.xlsx, r#"{ "heseb": 1 }"#);
     assert_eq!(again.recalculated, 0, "{:?}", again.warnings);
 }
+
+#[test]
+fn lists_beside_a_growing_table_keep_their_form() {
+    let f = |at: &str, f: &str| format!("<c r=\"{at}\"><f>{f}</f></c>");
+    let rows = format!(
+        "{SHARES}<row r=\"20\">{}{}{}{}</row><row r=\"22\">{}</row><row r=\"24\">{}{}</row><row r=\"26\">{}{}</row><row r=\"28\">{}</row><row r=\"40\">{}</row>",
+        // Running totals side by side, and in every second row.
+        f("A20", "SUM(B$2:B3)"),
+        f("B20", "SUM(B$2:B4)"),
+        f("E20", "SUM(B$2:B2)"),
+        f("G20", "SUM(B2:B$4)"),
+        f("E22", "SUM(B$2:B3)"),
+        f("E24", "SUM(B$2:B4)"),
+        f("G24", "SUM(B3:B$4)"),
+        f("C26", "SUM(B$2:B4)"),
+        f("G26", "SUM(B4:B$4)"),
+        f("I28", "SUM(B$2:B4)"),
+        f("C40", "SUM(B3:B$4)"),
+    );
+    let file = with_table(&rows, SHARES_TABLE, "");
+    let (sheet, _, done) = grown(&file, r#"{ "Shares": { "add": [[4, 4], [5, 8]] } }"#);
+    for (at, f) in [
+        ("A20", "SUM(B$2:B3)"),
+        ("B20", "SUM(B$2:B4)"),
+        ("E20", "SUM(B$2:B2)"),
+        ("E22", "SUM(B$2:B3)"),
+        ("E24", "SUM(B$2:B4)"),
+        // What is left from each row on.
+        ("G20", "SUM(B2:B$6)"),
+        ("G24", "SUM(B3:B$6)"),
+        ("G26", "SUM(B4:B$6)"),
+        // These stand alone: the first means all, the other is told.
+        ("I28", "SUM(B$2:B6)"),
+        ("C40", "SUM(B3:B$4)"),
+    ] {
+        let c = cell(&sheet, at);
+        assert!(c.contains(&format!("<f>{f}</f>")), "{at}: {c}");
+    }
+    assert!(warned(&done, "reference"), "{:?}", done.warnings);
+}

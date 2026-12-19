@@ -175,7 +175,8 @@ fn load_files(specs: &[String]) -> Result<heseb::Files, String> {
 }
 
 /// Reads a password from a file, where other users of the computer do not
-/// see it as they would see an argument. A line end after it does not count.
+/// see it as they would see an argument. A line end after it does not count,
+/// nor does the mark some editors put at the beginning of a file.
 fn read_password(path: Option<&String>) -> Result<Option<String>, String> {
     let Some(path) = path else {
         return Ok(None);
@@ -186,6 +187,14 @@ fn read_password(path: Option<&String>) -> Result<Option<String>, String> {
         if text.ends_with('\r') {
             text.pop();
         }
+    }
+    if let Some(rest) = text.strip_prefix('\u{FEFF}') {
+        text = rest.to_owned();
+    }
+    if text.contains(char::is_control) {
+        return Err(format!(
+            "{path} has to hold the password alone, on one line and without control characters"
+        ));
     }
     match text.encode_utf16().count() {
         1..=office_lock::MAX_PASSWORD => Ok(Some(text)),

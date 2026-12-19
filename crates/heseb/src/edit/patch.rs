@@ -99,7 +99,7 @@ fn value_xml(prefix: &str, v: &Value) -> (Option<&'static str>, String) {
         Value::Empty => (None, "0".to_owned()),
         Value::Text(t) => (Some("str"), cell_text(t)),
         Value::Bool(b) => (Some("b"), if *b { "1" } else { "0" }.to_owned()),
-        Value::Err(k) => (Some("e"), escape_text(k.as_str()).into_owned()),
+        Value::Err(k) => (Some("e"), escape_text(k.stored()).into_owned()),
         _ => (Some("e"), "#VALUE!".to_owned()),
     };
     // Spaces at the ends of a text are kept only if the file says so.

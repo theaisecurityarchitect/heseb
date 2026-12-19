@@ -325,26 +325,56 @@ struct Way<'a> {
     salt: Vec<u8>,
 }
 
+/// The most bytes a file may need to say how it is encrypted. Office needs
+/// about a thousand, and some more for each certificate.
+const MAX_INFO: usize = 256 << 10;
+/// Says that a key is locked with a password.
+const BY_PASSWORD: &str = "http://schemas.microsoft.com/office/2006/keyEncryptor/password";
+
 fn damaged(what: &str) -> Error {
     Error::Damaged(what.to_owned())
 }
 
-/// The attributes of the first element with a name, without its prefix.
-fn element<'a>(xml: &'a str, name: &str) -> Result<&'a str, Error> {
-    for (i, _) in xml.match_indices('<') {
-        let rest = &xml[i + 1..];
-        let end = rest.find('>').unwrap_or(rest.len());
-        let tag = &rest[..end];
+/// The elements in their order: the name without its prefix, and the
+/// attributes. Each character is looked at once.
+fn elements(xml: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = xml;
+    std::iter::from_fn(move || {
+        let (tag, after) = rest.split_once('<')?.1.split_once('>')?;
+        rest = after;
         let full = tag.split([' ', '\t', '\r', '\n', '/']).next().unwrap_or("");
-        if full.rsplit(':').next() == Some(name) {
-            return Ok(&tag[full.len()..]);
-        }
-        // What encrypts a file is said at its beginning.
-        if i > 100_000 {
-            break;
+        Some((full.rsplit(':').next().unwrap_or(""), &tag[full.len()..]))
+    })
+}
+
+/// The attributes of the first element with a name.
+fn element<'a>(xml: &'a str, name: &str) -> Result<&'a str, Error> {
+    elements(xml)
+        .find(|e| e.0 == name)
+        .map(|e| e.1)
+        .ok_or_else(|| damaged("it does not say how it is encrypted"))
+}
+
+/// The attributes of the key that a password opens. A file may have others,
+/// for certificates.
+fn password_key(xml: &str) -> Result<&str, Error> {
+    let mut by_password = true;
+    let mut others = false;
+    for (name, attrs) in elements(xml) {
+        match name {
+            "keyEncryptor" => {
+                by_password = attr(attrs, "uri").map_or(true, |uri| uri == BY_PASSWORD);
+            }
+            "encryptedKey" if by_password => return Ok(attrs),
+            "encryptedKey" => others = true,
+            _ => {}
         }
     }
-    Err(damaged("it does not say how it is encrypted"))
+    Err(if others {
+        Error::Unknown("it is opened with a certificate, not with a password".into())
+    } else {
+        damaged("it does not say how it is encrypted")
+    })
 }
 
 fn attr<'a>(attrs: &'a str, name: &str) -> Result<&'a str, Error> {
@@ -420,10 +450,13 @@ pub fn unlock(file: &[u8], password: &str) -> Result<Vec<u8>, Error> {
             "it has the form of Office 2007; saving it again in a current Office helps".into(),
         ));
     }
+    if info.len() > MAX_INFO {
+        return Err(damaged("what it says about its encryption is too long"));
+    }
     let xml = std::str::from_utf8(&info[8..])
         .map_err(|_| damaged("it does not say how it is encrypted"))?;
     let data = Way::read(element(xml, "keyData")?)?;
-    let door = Way::read(element(xml, "encryptedKey")?)?;
+    let door = Way::read(password_key(xml)?)?;
     let spins: u32 = attr(door.attrs, "spinCount")?
         .trim()
         .parse()
@@ -590,6 +623,28 @@ mod tests {
                 assert!(open == file);
             }
         }
+    }
+
+    #[test]
+    fn what_is_said_about_the_encryption() {
+        // Elements without an end are looked at once.
+        let start = std::time::Instant::now();
+        for xml in ["<".repeat(200_000), format!("{}>", "<".repeat(200_000))] {
+            assert!(element(&xml, "keyData").is_err());
+            assert!(password_key(&xml).is_err());
+            let info = [&[4, 0, 4, 0, 0x40, 0, 0, 0], xml.as_bytes()].concat();
+            let file = container(&info, &[0; 8]).expect("a file");
+            assert!(matches!(unlock(&file, "x"), Err(Error::Damaged(_))));
+        }
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+
+        // A key for a certificate may stand before the one for the password.
+        let other = "<keyEncryptor uri=\"http://schemas.microsoft.com/office/2006/keyEncryptor/certificate\"><c:encryptedKey a=\"1\"/></keyEncryptor>";
+        let ours =
+            format!("<keyEncryptor uri=\"{BY_PASSWORD}\"><p:encryptedKey a=\"2\"/></keyEncryptor>");
+        let key = password_key(&format!("{other}{ours}")).map(|a| attr(a, "a").map(str::to_owned));
+        assert_eq!(key, Ok(Ok("2".to_owned())));
+        assert!(matches!(password_key(other), Err(Error::Unknown(_))));
     }
 
     #[test]

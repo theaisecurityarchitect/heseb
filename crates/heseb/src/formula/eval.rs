@@ -833,6 +833,75 @@ impl<'e> Cx<'e> {
         }
     }
 
+    /// Whether a formula may read cells it does not name outright, through
+    /// `INDIRECT` and the like. Errs on the side of yes.
+    pub fn wanders(&self, e: &Expr) -> bool {
+        let plain = |e: &Expr| matches!(e.unparen(), Expr::Ref(_) | Expr::Table(_));
+        let size = |e: &Expr| match e.unparen() {
+            Expr::Ref(r) => Some((r.area.range.rows(), r.area.range.cols())),
+            _ => None,
+        };
+        let mut seen: HashSet<(usize, u32)> = HashSet::new();
+        let mut homes: Vec<(&Expr, u32)> = vec![(e, self.sheet)];
+        while let Some((e, home)) = homes.pop() {
+            let mut stack: Vec<&Expr> = vec![e];
+            while let Some(e) = stack.pop() {
+                if self.eng.tick(1).is_err() {
+                    return true;
+                }
+                match e {
+                    Expr::Name(n) => {
+                        if let Some(def) = self.eng.name(n, home) {
+                            let home = def.scope.unwrap_or(home);
+                            if seen.insert((Arc::as_ptr(&def.expr) as usize, home)) {
+                                homes.push((&def.expr, home));
+                            }
+                        }
+                    }
+                    Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
+                    // Between the two ends there may be cells neither names.
+                    Expr::Binary(BinOp::Range, ..) => return true,
+                    Expr::Binary(_, a, b) => stack.extend([&**a, &**b]),
+                    Expr::Call(name, args) => match name.as_str() {
+                        "INDIRECT" | "OFFSET" => return true,
+                        // These ask where a reference is. What it is made
+                        // from is read all the same.
+                        "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "SHEET" | "SHEETS"
+                        | "ISREF" | "FORMULATEXT" | "ISFORMULA" => {
+                            for a in args.iter().filter(|a| !plain(a)) {
+                                let mut reads = false;
+                                a.walk(|e| {
+                                    reads |=
+                                        matches!(e, Expr::Ref(_) | Expr::Table(_) | Expr::Name(_));
+                                });
+                                if reads {
+                                    return true;
+                                }
+                            }
+                        }
+                        // The cells added up are as many as those compared,
+                        // however many are named.
+                        "SUMIF" | "AVERAGEIF" => {
+                            if let [cells, _, sums] = &args[..] {
+                                let same = match (size(cells), size(sums)) {
+                                    (Some(a), Some(b)) => a == b,
+                                    _ => plain(cells) && plain(sums),
+                                };
+                                if !same {
+                                    return true;
+                                }
+                            }
+                            stack.extend(args.iter());
+                        }
+                        _ => stack.extend(args.iter()),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
     /// The areas a formula names outright, for the order of calculation.
     pub fn static_areas(&self, e: &Expr, out: &mut Vec<AreaRef>) -> R<()> {
         // Each name is followed once, however often it occurs: names that

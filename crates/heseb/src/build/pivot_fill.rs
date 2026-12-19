@@ -727,8 +727,9 @@ impl Builder<'_> {
     /// The formulas that read cells of pivot tables. They were calculated
     /// while those cells were empty, so their results go.
     pub(super) fn forget_pivot_readers(&mut self, rooms: &[(u32, Range)]) {
-        let readers = self.eng.forget_readers(rooms, "it reads a pivot table");
-        self.pivot_readers.extend(&readers);
+        let mut readers = self.eng.forget_readers(rooms, "it reads a pivot table");
+        // They may have been told already.
+        readers.retain(|f| self.pivot_readers.insert(*f));
         if let Some(first) = readers.first() {
             let p = &self.pending[*first as usize];
             let path = Arc::clone(&p.path);
