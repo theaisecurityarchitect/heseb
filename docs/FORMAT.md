@@ -264,6 +264,8 @@ left to Excel, which calculates everything again when it opens the file:
 A `LAMBDA` can be called at once, `LAMBDA(x,x+1)(5)`, can have parameters
 that may be left out, `LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))`, and functions
 that take a `LAMBDA` also take the name of a function, `BYROW(B2:D9,SUM)`.
+A `LAMBDA` under `names` may call itself. Where a formula goes deeper into
+itself than about 50 calls, its result is left to Excel.
 
 Formulas can refer to cells and ranges (`B2`, `$B$2`, `B2:C9`, `B:B`), other
 sheets (`Data!B2`, `'My sheet'!B2`, `Jan:Dec!B2`), names, and tables

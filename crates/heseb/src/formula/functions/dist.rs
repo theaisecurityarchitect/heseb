@@ -47,7 +47,11 @@ fn quantile(p: f64, share: impl Fn(f64) -> R<(f64, f64)>) -> R<f64> {
     if !(0.0..1.0).contains(&p) {
         return num_err();
     }
-    search(0.0, f64::MAX, |x| Ok(share(x)?.0 >= p))
+    if p > 0.5 {
+        // Here the share above says more than the one below.
+        return quantile_above(1.0 - p, share);
+    }
+    within(search(0.0, f64::MAX, |x| Ok(share(x)?.0 >= p))?)
 }
 
 /// The same for the share above `x`.
@@ -58,7 +62,15 @@ fn quantile_above(q: f64, share: impl Fn(f64) -> R<(f64, f64)>) -> R<f64> {
     if q <= 0.0 || q > 1.0 {
         return num_err();
     }
-    search(0.0, f64::MAX, |x| Ok(share(x)?.1 <= q))
+    if q > 0.5 {
+        return within(search(0.0, f64::MAX, |x| Ok(share(x)?.0 >= 1.0 - q))?);
+    }
+    within(search(0.0, f64::MAX, |x| Ok(share(x)?.1 <= q))?)
+}
+
+/// What a search found, unless it ran into the end of all numbers.
+fn within(x: f64) -> R<f64> {
+    if x >= f64::MAX { num_err() } else { Ok(x) }
 }
 
 // ---- gamma and chi-squared
@@ -139,7 +151,7 @@ fn beta_density(x: f64, a: f64, b: f64) -> f64 {
 /// The ends of a beta distribution from the arguments from `i` on.
 fn ends(cx: &Cx, a: &[Value], i: usize) -> R<(f64, f64)> {
     let get = |i: usize, default: f64| match a.get(i) {
-        Some(Value::Empty) | None => Ok(default),
+        None => Ok(default),
         Some(v) => cx.num(v),
     };
     Ok((get(i, 0.0)?, get(i + 1, 1.0)?))
@@ -169,7 +181,12 @@ fn beta_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
         1.0
     } else {
         search(0.0, 1.0, |x| {
-            Ok(beta_shares(cx, p, q, x, 1.0 - x)?.0 >= share)
+            let (below, above) = beta_shares(cx, p, q, x, 1.0 - x)?;
+            Ok(if share > 0.5 {
+                above <= 1.0 - share
+            } else {
+                below >= share
+            })
         })?
     };
     ok(lo + x * (hi - lo))
@@ -228,6 +245,17 @@ fn f_above_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
 fn t_outside(cx: &Cx, t: f64, df: f64) -> R<f64> {
     // x = df / (df + t*t), written so that nothing overflows.
     let r = t * (t / df);
+    if !r.is_finite() {
+        // So far out only the first term of the share is left.
+        let (a, b) = (f64::midpoint(df, 1.0), df / 2.0);
+        let quotient = if df < 300.0 {
+            gamma(a) / gamma(b)
+        } else {
+            (ln_gamma(a) - ln_gamma(b)).exp()
+        };
+        let far = (df.sqrt() / t.abs()).powf(df);
+        return Ok(far * quotient * 2.0 / df / std::f64::consts::PI.sqrt());
+    }
     if r == 0.0 {
         return Ok(1.0);
     }
@@ -261,7 +289,7 @@ pub fn t_outside_inv(cx: &Cx, p: f64, df: f64) -> R<f64> {
     if p == 1.0 {
         return Ok(0.0);
     }
-    search(0.0, 1e150, |t| Ok(t_outside(cx, t, df)? <= p))
+    within(search(0.0, f64::MAX, |t| Ok(t_outside(cx, t, df)? <= p))?)
 }
 
 // ---- counts
@@ -282,6 +310,11 @@ fn binomial_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let n = n.trunc();
     if !(0.0..1e15).contains(&n) || !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&alpha) {
         return num_err();
+    }
+    if alpha > 1.0 - 1e-13 && p > 0.0 && p < 1.0 {
+        return Err(Stop::Unknown(
+            "so close to 1 the result depends on the last digits Excel calculates with".into(),
+        ));
     }
     let (mut lo, mut hi) = (-1.0, n);
     while hi - lo > 1.0 {
@@ -317,7 +350,23 @@ fn hypergeometric(cx: &Cx, a: &[Value], cumulative: bool) -> R<Value> {
     if !cumulative {
         return ok(density);
     }
-    // Downwards from x, each from the one before.
+    if x > n * (good / all) {
+        // Above the middle what lies further up is the smaller part, and
+        // each term comes from the one before.
+        let (mut sum, mut term, mut k) = (0.0, density, x);
+        let highest = n.min(good);
+        while k < highest {
+            term *= (good - k) * (n - k) / ((k + 1.0) * (bad - n + k + 1.0));
+            cx.eng.tick(1)?;
+            k += 1.0;
+            sum += term;
+            if term <= sum * 1e-18 {
+                break;
+            }
+        }
+        return ok((1.0 - sum).max(0.0));
+    }
+    // Downwards from x in the same way.
     let (mut sum, mut term, mut k) = (density, density, x);
     let lowest = (n - bad).max(0.0);
     while k > lowest {
@@ -471,7 +520,7 @@ fn z_test(cx: &mut Cx, a: &[Value]) -> R<Value> {
         return Err(ErrKind::NA.into());
     }
     let sigma = match a.get(2) {
-        Some(Value::Empty) | None => variance(&v, true)?.sqrt(),
+        None => variance(&v, true)?.sqrt(),
         Some(s) => {
             let s = cx.num(s)?;
             if s <= 0.0 {
@@ -493,7 +542,7 @@ fn prob(cx: &mut Cx, a: &[Value]) -> R<Value> {
     })?;
     let lower = cx.num(&a[2])?;
     let upper = match a.get(3) {
-        Some(Value::Empty) | None => lower,
+        None => lower,
         Some(v) => cx.num(v)?,
     };
     let (mut total, mut inside) = (0.0, 0.0);
@@ -632,7 +681,7 @@ pub const FUNCS: &[FuncDef] = &[
         let [n, p, lo] = nums(cx, a)?;
         let (n, lo) = (n.trunc(), lo.trunc());
         let hi = match a.get(3) {
-            Some(Value::Empty) | None => lo,
+            None => lo,
             Some(v) => cx.num(v)?.trunc(),
         };
         if !(0.0..1e15).contains(&n) || !(0.0..=1.0).contains(&p) || lo < 0.0 || hi < lo || hi > n {
@@ -672,7 +721,8 @@ pub const FUNCS: &[FuncDef] = &[
     func("ERF", 1, 2, ALL, |cx, a| {
         let lower = erf(cx.num(&a[0])?);
         ok(match a.get(1) {
-            Some(Value::Empty) | None => lower,
+            None => lower,
+            Some(Value::Empty) => return Err(super::unclear()),
             Some(v) => erf(cx.num(v)?) - lower,
         })
     }),

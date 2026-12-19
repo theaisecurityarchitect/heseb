@@ -209,23 +209,27 @@ pub fn beta_shares(cx: &Cx, a: f64, b: f64, x: f64, y: f64) -> R<(f64, f64)> {
     let front = binomial_density(a, a + b, x, y) * (b / (a + b));
     let tiny = 1e-300;
     let fix = |v: f64| if v.abs() < tiny { tiny } else { v };
-    let mut c = 1.0;
-    let mut d = 1.0 / fix(1.0 - (a + b) * x / (a + 1.0));
-    let mut h = d;
+    // The even part of the usual fraction, in which `a - (a + b) x` can be
+    // written as `a y - b x`: with huge parameters nothing cancels.
+    let drift = a * y - b * x;
+    let down = |m: f64| {
+        m + m * (b - m) * x / (a + 2.0 * m - 1.0)
+            + (a + m) * (drift + 1.0 + m * (1.0 + y)) / (a + 2.0 * m + 1.0)
+    };
+    let first = fix(a * (drift + 1.0) / (a + 1.0));
+    let (mut h, mut c, mut d) = (first, first, 0.0);
     for i in 1..MAX_TERMS {
         let m = f64::from(i);
-        let even = m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m));
-        d = 1.0 / fix(1.0 + even * d);
-        c = fix(1.0 + even / c);
-        h *= d * c;
-        let odd = -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0));
-        d = 1.0 / fix(1.0 + odd * d);
-        c = fix(1.0 + odd / c);
-        let step = d * c;
+        let wide = a + 2.0 * m - 1.0;
+        let over = (a + m - 1.0) / wide * ((a + b + m - 1.0) / wide) * m * (b - m) * x * x;
+        let under = down(m);
+        d = 1.0 / fix(under + over * d);
+        c = fix(under + over / c);
+        let step = c * d;
         h *= step;
         if (step - 1.0).abs() < 3e-16 {
             cx.eng.tick(u64::from(i) / 4 + 1)?;
-            let p = (front * h).clamp(0.0, 1.0);
+            let p = (front * a / h).clamp(0.0, 1.0);
             return Ok(if turned { (1.0 - p, p) } else { (p, 1.0 - p) });
         }
     }

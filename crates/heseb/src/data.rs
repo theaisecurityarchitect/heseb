@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
+use std::io::{BufRead, Read};
 
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -577,7 +577,7 @@ pub(crate) fn description(
     cx: &mut Cx,
     room: &Room,
 ) -> Result<(Value, Sets), serde_json::Error> {
-    let mut de = serde_json::Deserializer::from_str(json);
+    let mut de = serde_json::Deserializer::from_str(without_mark(json));
     let out = Any(Description { cx, room }).deserialize(&mut de)?;
     de.end()?;
     Ok(out)
@@ -608,7 +608,7 @@ impl<'de> Shape<'de> for Own {
 
 /// Reads the data of a description as it stands there, to fill it in.
 pub(crate) fn own(json: &str) -> Result<Option<Value>, serde_json::Error> {
-    Any(Own).deserialize(&mut serde_json::Deserializer::from_str(json))
+    Any(Own).deserialize(&mut serde_json::Deserializer::from_str(without_mark(json)))
 }
 
 /// Why data handed over could not be read.
@@ -618,6 +618,14 @@ pub(crate) enum Bad {
     Shape(Value),
 }
 
+/// What some programs put in front of a text to say that it is UTF-8.
+const MARK: &[u8] = "\u{feff}".as_bytes();
+
+/// A text without that mark.
+pub(crate) fn without_mark(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 /// Reads data handed over beside a description, of up to so many bytes.
 pub(crate) fn handed_over(
     data: &mut dyn Read,
@@ -625,7 +633,7 @@ pub(crate) fn handed_over(
     cx: &mut Cx,
     room: &Room,
 ) -> Result<Sets, Bad> {
-    let data = std::io::BufReader::with_capacity(
+    let mut data = std::io::BufReader::with_capacity(
         1 << 16,
         Bounded {
             data,
@@ -633,6 +641,12 @@ pub(crate) fn handed_over(
             most,
         },
     );
+    let first = data
+        .fill_buf()
+        .map_err(|e| Bad::Json(serde_json::Error::io(e)))?;
+    if first.starts_with(MARK) {
+        data.consume(MARK.len());
+    }
     let mut de = serde_json::Deserializer::from_reader(data);
     let out = cx
         .key("data", |cx| Any(Data { cx, room }).deserialize(&mut de))

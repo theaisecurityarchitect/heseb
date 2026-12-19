@@ -747,6 +747,92 @@ fn functions_with_names() {
 }
 
 #[test]
+fn far_ends_and_huge_parameters() {
+    for (f, want, tolerance) in [
+        ("HYPGEOM.DIST(900,1000,50000,100000,TRUE)", 1.0, 0.0),
+        (
+            "HYPGEOM.DIST(12,20,50,100,TRUE)",
+            0.894_646_658_617_642_8,
+            1e-14,
+        ),
+        (
+            "HYPGEOM.DIST(5,20,50,100,TRUE)",
+            0.011_417_490_505_707_76,
+            1e-13,
+        ),
+        ("T.DIST.2T(1.96,1E6)", 0.049_996_067_585_269_79, 1e-13),
+        ("T.DIST.2T(1.96,1E10)", 0.049_995_790_324_169_74, 1e-13),
+        ("T.DIST.2T(6,1E10)", 1.973_175_357_517_696_8e-9, 1e-13),
+        ("T.INV.2T(1E-300,1)", 6.366_197_723_675_814e299, 1e-14),
+        ("T.INV.2T(1E-200,2)", 1e100, 1e-14),
+        // Both ask for the same place.
+        (
+            "CHISQ.INV(0.9999999999999999,5)-CHISQ.INV.RT(1.1102230246251565E-16,5)",
+            0.0,
+            0.0,
+        ),
+        ("BESSELJ(1E-120,1)", 5e-121, 1e-15),
+        (
+            "BESSELJ(0.00000999,2)/BESSELJ(0.00001001,2)",
+            0.996_007_988_0,
+            1e-9,
+        ),
+        (
+            "SLOPE({1,2,4},{10000000000001,10000000000002,10000000000003})",
+            1.5,
+            1e-14,
+        ),
+        (
+            "SUM(LINEST({1,2,4},{10000000000001,10000000000002,10000000000003})*{1,0})",
+            1.5,
+            1e-14,
+        ),
+        (
+            "SUM(TREND({1,2,4},{10000000000001,10000000000002,10000000000003},10000000000004))",
+            16.0 / 3.0,
+            1e-14,
+        ),
+        ("SUM(TREND({1,2,4},{0.1,0.1,0.1},4))", 7.0 / 3.0, 1e-14),
+    ] {
+        near(f, want, tolerance);
+    }
+}
+
+#[test]
+fn lambdas_get_the_cells_of_a_range() {
+    let cells: Vec<(&str, Value)> = [("A1", 1.0), ("A2", 2.0), ("A3", 3.0)]
+        .map(|(at, n)| (at, Value::Num(n)))
+        .into();
+    for (f, want) in [
+        ("SUM(MAP(A1:A3,LAMBDA(c,SUM(A1:c))))", 10.0),
+        ("SUM(BYROW(A1:A3,LAMBDA(r,SUBTOTAL(9,r)*ROW(r))))", 14.0),
+        ("SUM(BYCOL(A1:B4,LAMBDA(c,COUNTBLANK(c))))", 5.0),
+        ("REDUCE(0,A1:A3,LAMBDA(a,v,a+v*ROW(v)))", 14.0),
+        ("SUM(SCAN(0,A1:A3,LAMBDA(a,v,a+ROW(v))))", 10.0),
+    ] {
+        assert_eq!(run(&cells, f).0, Value::Num(want), "{f}");
+    }
+}
+
+#[test]
+fn an_empty_cell_as_an_option_counts_as_nothing() {
+    let num = Value::Err(ErrKind::Num);
+    for (f, want) in [
+        ("WEEKDAY(5,K1)", num.clone()),
+        ("WEEKDAY(5,)", num.clone()),
+        ("WEEKDAY(5)", Value::Num(5.0)),
+        ("DDB(1000,100,5,1,K1)", num.clone()),
+        ("DB(1000,100,5,1,K1)", num),
+        ("BINOM.DIST.RANGE(2,0.5,0,K1)", Value::Num(0.25)),
+    ] {
+        assert_eq!(one(f), want, "{f}");
+    }
+    for f in ["ERF(1,K1)", "WEEKNUM(5,K1)", "XMATCH(1,{1,2},0,K1)"] {
+        assert!(!run(&[], f).1, "{f}");
+    }
+}
+
+#[test]
 fn formulas_that_go_deep_into_themselves() {
     let around = |open: &str, n: usize, shut: &str, inner: &str| {
         format!("{}{inner}{}", open.repeat(n), shut.repeat(n))

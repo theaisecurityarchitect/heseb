@@ -64,6 +64,14 @@ pub struct FuncDef {
     pub array: bool,
 }
 
+/// An optional argument that is there but empty, where Excel's documentation
+/// does not say whether it counts as 0 or as left out.
+fn unclear() -> super::engine::Stop {
+    super::engine::Stop::Unknown(
+        "Heseb cannot tell what Excel takes for an empty argument here".into(),
+    )
+}
+
 /// Every argument takes one value.
 pub const ALL: u32 = u32::MAX;
 /// No argument is lifted: the function takes ranges and arrays itself.

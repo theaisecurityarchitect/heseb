@@ -12,7 +12,7 @@ fn ok(n: f64) -> R<Value> {
 
 fn opt(cx: &Cx, a: &[Value], i: usize, default: f64) -> R<f64> {
     match a.get(i) {
-        Some(Value::Empty) | None => Ok(default),
+        None => Ok(default),
         Some(v) => cx.num(v),
     }
 }
@@ -470,7 +470,7 @@ fn vdb(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let (start, end) = (cx.num(&a[3])?, cx.num(&a[4])?);
     let factor = opt(cx, a, 5, 2.0)?;
     let never_switch = match a.get(6) {
-        Some(Value::Empty) | None => false,
+        None => false,
         Some(v) => cx.boolean(v)?,
     };
     if cost < 0.0

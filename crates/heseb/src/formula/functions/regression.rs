@@ -94,6 +94,8 @@ struct Fit {
     /// The factor of each variable.
     factors: Vec<f64>,
     constant: f64,
+    /// The means of the variables and of the points, through which it goes.
+    through: (Vec<f64>, f64),
     /// For each variable and last for the constant: the variance of the
     /// estimate, as a multiple of that of the points.
     spread: Vec<f64>,
@@ -110,7 +112,10 @@ fn fit(p: &Points, with_constant: bool) -> R<Fit> {
     let (n, k) = (p.y.len(), p.x.len());
     let mean = |v: &[f64]| {
         if with_constant {
-            v.iter().sum::<f64>() / n as f64
+            // Once more around the first mean, for numbers close together
+            // and far from 0.
+            let m = v.iter().sum::<f64>() / n as f64;
+            m + v.iter().map(|v| v - m).sum::<f64>() / n as f64
         } else {
             0.0
         }
@@ -132,11 +137,24 @@ fn fit(p: &Points, with_constant: bool) -> R<Fit> {
     }
     let mut diagonal = vec![0.0; k];
     let mut flat = false;
+    let size = |v: &[f64]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
+    // What rounding leaves of a variable that never changes is nothing.
+    let spreads: Vec<f64> =
+        p.x.iter()
+            .zip(&x)
+            .map(|(raw, c)| {
+                if with_constant && raw.iter().all(|v| *v == raw[0]) {
+                    0.0
+                } else {
+                    size(c)
+                }
+            })
+            .collect();
     for c in 0..k {
-        let size = |v: &[f64]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let whole = size(&p.x[c]);
         let norm = if c < n { size(&x[c][c..]) } else { 0.0 };
-        if norm <= whole * 1e-12 {
+        // One variable alone depends on no other.
+        let least = if k == 1 { 0.0 } else { spreads[c] * 1e-12 };
+        if spreads[c] == 0.0 || norm <= least {
             if k > 1 {
                 return Err(Stop::Unknown(
                     "the variables depend on each other, so that the factors are not certain"
@@ -167,6 +185,7 @@ fn fit(p: &Points, with_constant: bool) -> R<Fit> {
         return Ok(Fit {
             factors: vec![0.0],
             constant: y_mean,
+            through: (x_means, y_mean),
             spread: vec![0.0, 1.0 / n as f64],
             rest: total,
             explained: 0.0,
@@ -210,6 +229,7 @@ fn fit(p: &Points, with_constant: bool) -> R<Fit> {
     Ok(Fit {
         factors,
         constant,
+        through: (x_means, y_mean),
         spread,
         // What rounding leaves of a fit without a rest is none.
         rest: if rest <= total * 1e-28 { 0.0 } else { rest },
@@ -316,7 +336,12 @@ fn predict(cx: &mut Cx, a: &[Value], logarithms: bool) -> R<Value> {
     cx.eng.tick((n * k) as u64 / 4 + 1)?;
     let data = (0..n)
         .map(|i| {
-            let y = f.constant + f.factors.iter().zip(&x).map(|(m, c)| m * c[i]).sum::<f64>();
+            let y = f.through.1
+                + f.factors
+                    .iter()
+                    .zip(x.iter().zip(&f.through.0))
+                    .map(|(m, (c, mean))| m * (c[i] - mean))
+                    .sum::<f64>();
             match finite(if logarithms { y.exp() } else { y }) {
                 Ok(n) => Value::Num(n),
                 Err(e) => Value::Err(e),

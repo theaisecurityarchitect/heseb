@@ -5,10 +5,11 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::{FuncDef, MANY, NONE, func, func_a};
+use crate::addr::{CellRef, Range};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_bool};
-use crate::formula::value::{Array, Lambda, Value, compare};
+use crate::formula::value::{AreaRef, Array, Lambda, Value, compare};
 
 fn grid(rows: usize, cols: usize, data: Vec<Value>) -> R<Value> {
     if rows == 0 || cols == 0 {
@@ -79,6 +80,40 @@ fn lambda(v: &Value) -> R<Arc<Lambda>> {
         Value::Lambda(l) => Ok(Arc::clone(l)),
         Value::Err(e) => Err((*e).into()),
         _ => Err(ErrKind::Value.into()),
+    }
+}
+
+/// The values of an argument one by one. Those of a range are handed on as
+/// cells, so that a `LAMBDA` can ask where they stand.
+struct Items {
+    values: Arc<Array>,
+    area: Option<AreaRef>,
+}
+
+impl Items {
+    fn new(cx: &Cx, v: &Value) -> R<Self> {
+        Ok(Self {
+            values: cx.array(v)?,
+            area: match v {
+                Value::Ref(area) => Some(*area),
+                _ => None,
+            },
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.values.data.len()
+    }
+
+    fn at(&self, i: usize) -> Value {
+        let Some(AreaRef { sheet, range }) = self.area else {
+            return self.values.data[i].clone();
+        };
+        let (r, c) = (i / self.values.cols, i % self.values.cols);
+        Value::Ref(AreaRef {
+            sheet,
+            range: Range::cell(CellRef::new(range.r1 + r as u32, range.c1 + c as u32)),
+        })
     }
 }
 
@@ -279,15 +314,29 @@ fn wrap(cx: &mut Cx, a: &[Value], by_rows: bool) -> R<Value> {
 fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
     let arr = cx.array(&a[0])?;
     let f = lambda(&a[1])?;
+    // Of a range each line is a range itself, for SUBTOTAL and ROW.
+    let area = match &a[0] {
+        Value::Ref(area) => Some(*area),
+        _ => None,
+    };
     let n = if rows { arr.rows } else { arr.cols };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let line = if rows {
-            Array::row(row_of(&arr, i))
+        let line = if let Some(AreaRef { sheet, mut range }) = area {
+            if rows {
+                range.r1 += i as u32;
+                range.r2 = range.r1;
+            } else {
+                range.c1 += i as u32;
+                range.c2 = range.c1;
+            }
+            Value::Ref(AreaRef { sheet, range })
+        } else if rows {
+            Value::Array(Arc::new(Array::row(row_of(&arr, i))))
         } else {
-            Array::column(col_of(&arr, i))
+            Value::Array(Arc::new(Array::column(col_of(&arr, i))))
         };
-        let v = cx.apply_lambda(&f, vec![Value::Array(Arc::new(line))])?;
+        let v = cx.apply_lambda(&f, vec![line])?;
         out.push(single(cx, v)?);
     }
     if rows {
@@ -504,39 +553,42 @@ pub const FUNCS: &[FuncDef] = &[
         let f = lambda(&a[a.len() - 1])?;
         let mut arrays = Vec::new();
         for arg in &a[..a.len() - 1] {
-            arrays.push(cx.array(arg)?);
+            arrays.push(Items::new(cx, arg)?);
         }
-        let (rows, cols) = (arrays[0].rows, arrays[0].cols);
-        if arrays.iter().any(|x| x.rows != rows || x.cols != cols) {
+        let (rows, cols) = (arrays[0].values.rows, arrays[0].values.cols);
+        if arrays
+            .iter()
+            .any(|x| x.values.rows != rows || x.values.cols != cols)
+        {
             return Err(ErrKind::Value.into());
         }
         let mut data = Vec::with_capacity(rows * cols);
         for i in 0..rows * cols {
-            let v = cx.apply_lambda(&f, arrays.iter().map(|x| x.data[i].clone()).collect())?;
+            let v = cx.apply_lambda(&f, arrays.iter().map(|x| x.at(i)).collect())?;
             data.push(single(cx, v)?);
         }
         grid(rows, cols, data)
     }),
     func("REDUCE", 3, 3, NONE, |cx, a| {
-        let arr = cx.array(&a[1])?;
+        let items = Items::new(cx, &a[1])?;
         let f = lambda(&a[2])?;
         let mut acc = a[0].clone();
-        for v in &arr.data {
-            acc = cx.apply_lambda(&f, vec![acc, v.clone()])?;
+        for i in 0..items.len() {
+            acc = cx.apply_lambda(&f, vec![acc, items.at(i)])?;
         }
         Ok(acc)
     }),
     func_a("SCAN", 3, 3, NONE, |cx, a| {
-        let arr = cx.array(&a[1])?;
+        let items = Items::new(cx, &a[1])?;
         let f = lambda(&a[2])?;
         let mut acc = a[0].clone();
-        let mut data = Vec::with_capacity(arr.data.len());
-        for v in &arr.data {
-            let next = cx.apply_lambda(&f, vec![acc, v.clone()])?;
+        let mut data = Vec::with_capacity(items.len());
+        for i in 0..items.len() {
+            let next = cx.apply_lambda(&f, vec![acc, items.at(i)])?;
             acc = single(cx, next)?;
             data.push(acc.clone());
         }
-        grid(arr.rows, arr.cols, data)
+        grid(items.values.rows, items.values.cols, data)
     }),
     func_a("BYROW", 2, 2, NONE, |cx, a| by_line(cx, a, true)),
     func_a("BYCOL", 2, 2, NONE, |cx, a| by_line(cx, a, false)),

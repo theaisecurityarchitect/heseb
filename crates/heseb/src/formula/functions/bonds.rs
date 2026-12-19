@@ -290,7 +290,8 @@ fn accrued(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let freq = frequency(cx, &a[5])?;
     let b = basis(cx, a.get(6))?;
     let from_issue = match a.get(7) {
-        Some(Value::Empty) | None => true,
+        None => true,
+        Some(Value::Empty) => return Err(super::unclear()),
         Some(v) => cx.boolean(v)?,
     };
     if rate <= 0.0 || par <= 0.0 || issue >= settle {
@@ -402,9 +403,11 @@ fn amor_linear(cx: &mut Cx, a: &[Value]) -> R<Value> {
 fn amor_degressive(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let a = asset(cx, a)?;
     let life = 1.0 / a.rate;
-    let factor = if life < 3.0 {
-        1.0
-    } else if life < 5.0 {
+    // Excel's documentation names these lives as ones without a result.
+    if life < 3.0 || life > 4.0 && life < 5.0 {
+        return num_err();
+    }
+    let factor = if life <= 4.0 {
         1.5
     } else if life <= 6.0 {
         2.0

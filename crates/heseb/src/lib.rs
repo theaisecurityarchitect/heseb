@@ -154,6 +154,14 @@ fn read_description(
         line: e.line(),
         column: e.column(),
     })?;
+    if kind == filling::For::Changes && value.get("fill").is_some_and(serde_json::Value::is_string)
+    {
+        return Err(Error::Invalid(vec![Problem {
+            path: "/fill".into(),
+            message: "whether placeholders are filled cannot come from a placeholder".into(),
+            hint: Some("write true or false".into()),
+        }]));
+    }
     let given = more.is_some()
         || !sets.is_empty()
         || ["data", "let", "components"]
@@ -238,7 +246,7 @@ fn fill_description(
     }
     let more: Option<Value> = match more {
         "" => None,
-        text => Some(serde_json::from_str(text).map_err(again)?),
+        text => Some(serde_json::from_str(data::without_mark(text)).map_err(again)?),
     };
     let filled =
         filling::expand(&mut value, more.as_ref(), limits, kind).map_err(Error::Invalid)?;

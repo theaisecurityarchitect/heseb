@@ -344,6 +344,20 @@ fn bessel_j(cx: &Cx, x: f64, top: usize) -> R<Vec<f64>> {
             "the numbers are too large for Heseb to calculate with".into(),
         ));
     }
+    if x < 1e-5 {
+        // The first two terms of the series are exact here, and the way
+        // downwards would leave the range of numbers.
+        let h = x / 2.0;
+        let mut term = 1.0;
+        return Ok((0..=top.max(3))
+            .map(|k| {
+                if k > 0 {
+                    term *= h / k as f64;
+                }
+                term * (1.0 - h * h / (k as f64 + 1.0))
+            })
+            .collect());
+    }
     let reach = (top as f64).max(x);
     let start = (reach + 30.0 + 12.0 * reach.cbrt()).ceil() as usize;
     cx.eng.tick(start as u64 / 4 + 1)?;
@@ -366,6 +380,10 @@ fn bessel_j(cx: &Cx, x: f64, top: usize) -> R<Vec<f64>> {
         if here.abs() > 1e200 {
             // What is so small beside it counts as nothing.
             for v in &mut out[k + 1..] {
+                if *v == 0.0 {
+                    // So is all that lies further up.
+                    break;
+                }
                 *v *= 1e-200;
             }
             above *= 1e-200;

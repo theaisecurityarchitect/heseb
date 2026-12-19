@@ -205,7 +205,8 @@ fn xsearch(
         Some(v) => match_mode(cx.int(v)?)?,
     };
     let order = match order {
-        Some(Value::Empty) | None => 1,
+        None => 1,
+        Some(Value::Empty) => return Err(super::unclear()),
         Some(v) => cx.int(v)?,
     };
     if !matches!(order, 1 | -1 | 2 | -2) {

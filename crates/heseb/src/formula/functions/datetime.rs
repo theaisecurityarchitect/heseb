@@ -291,7 +291,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("WEEKDAY", 1, 2, ALL, |cx, a| {
         let d = day(cx, &a[0])?;
         let kind = match a.get(1) {
-            Some(Value::Empty) | None => 1,
+            None => 1,
             Some(v) => cx.int(v)?,
         };
         let sunday0 = f64::from(weekday(d));
@@ -306,7 +306,8 @@ pub const FUNCS: &[FuncDef] = &[
     func("WEEKNUM", 1, 2, ALL, |cx, a| {
         let d = day(cx, &a[0])?;
         let kind = match a.get(1) {
-            Some(Value::Empty) | None => 1,
+            None => 1,
+            Some(Value::Empty) => return Err(super::unclear()),
             Some(v) => cx.int(v)?,
         };
         if kind == 21 {
