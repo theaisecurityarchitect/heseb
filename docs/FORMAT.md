@@ -646,7 +646,8 @@ A slicer shows a button for each value of a column and filters a table of the
 same sheet. The table needs its header row and its filter buttons; what its
 `filter` lets through is what the slicer shows as chosen. `width` and
 `height` are in pixels (192 by 256 unless given), as is `button_height` (25);
-`buttons` says how many stand side by side. `title` is a text, or `false` for
+`buttons` says how many stand side by side. A slicer is 8 to 10000 pixels wide
+and high. `title` is a text, or `false` for
 none; by default it is the name of the column. `style` is `light1` to `light6`
 or `dark1` to `dark6`. Excel shows slicers of tables since 2013; programs that
 do not know them show a box with the name of the column. Slicers of pivot
@@ -704,7 +705,7 @@ and reports whatever stands in that room, since Excel refuses to fill a
 pivot table over other content. On a protected sheet Excel cannot work the
 table out again; it keeps the numbers of the file, and Heseb warns.
 
-Slicers are not available yet.
+Slicers of pivot tables are not available yet.
 
 ## Printing
 

@@ -1158,6 +1158,8 @@ impl Writer<'_> {
                 }
                 Content::Spilled(v) => match v {
                     Value::Num(n) => {
+                        // Adding nothing takes the sign from a zero.
+                        let n = &(*n + 0.0);
                         ws.write_number_with_format(
                             r,
                             c16,

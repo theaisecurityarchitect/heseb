@@ -1,5 +1,6 @@
 //! Slicers: buttons that filter a table by one of its columns.
 
+use super::drawings::MAX_SIDE;
 use super::*;
 use crate::model::{Paint, Slicer, SlicerTitle, TextBox};
 
@@ -28,6 +29,13 @@ pub struct PlanSlicer {
 
 /// The most buttons side by side.
 const MAX_BUTTONS: u32 = 20_000;
+
+/// Whether a character may stand in the name of a cache beyond doubt: a
+/// letter or a digit, but not one such as "½" or "Ⓐ".
+fn plain_sign(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || !c.is_ascii() && c.is_alphabetic() && !('\u{2000}'..='\u{2bff}').contains(&c)
+}
 
 impl Builder<'_> {
     pub(super) fn sheet_slicers(&mut self, si: usize) {
@@ -119,6 +127,14 @@ impl Builder<'_> {
         let title = match &s.title {
             SlicerTitle::Column => Some(label.clone()),
             SlicerTitle::None => None,
+            SlicerTitle::Text(t) if t.trim().is_empty() => {
+                self.err(
+                    &format!("{path}/title"),
+                    "the title is empty",
+                    Some("write \"title\": false for a slicer without one".into()),
+                );
+                return None;
+            }
             SlicerTitle::Text(t) => {
                 if utf16_len(t) > 255
                     || !t.chars().all(|c| allowed_char(c) && c != '\n' && c != '\t')
@@ -133,6 +149,16 @@ impl Builder<'_> {
                 Some(t.clone())
             }
         };
+        for (key, side) in [("width", s.width), ("height", s.height)] {
+            if !(8.0..=MAX_SIDE).contains(&side) {
+                self.err(
+                    &format!("{path}/{key}"),
+                    format!("a slicer is from 8 to {MAX_SIDE} pixels wide and high"),
+                    None,
+                );
+                return None;
+            }
+        }
         let body = self.text_box(
             &TextBox {
                 text: format!("Slicer: {label}\nThis program does not show slicers."),
@@ -146,9 +172,11 @@ impl Builder<'_> {
             path,
         )?;
         // The name of a column may hold what a name of the workbook may not.
+        // Nor should one hold what reads like a code for a character.
+        let label = label.replace("_x", "x");
         let plain: String = label
             .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+            .map(|c| if plain_sign(c) { c } else { '_' })
             .take(100)
             .collect();
         let mut n = 0;

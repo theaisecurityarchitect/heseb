@@ -7,7 +7,9 @@ use std::sync::Arc;
 use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, TableRef, UnOp};
 use super::engine::{Engine, MAX_ARRAY_CELLS, R, Stop};
 use super::functions::{self, Kind};
-use super::value::{AreaRef, Array, Lambda, Value, compare, general, parse_number};
+use super::value::{
+    AreaRef, Array, Lambda, Value, compare, compare_cost, general, length, parse_number,
+};
 use crate::addr::{CellRef, Range};
 
 /// How many expressions may be under way inside each other, through functions,
@@ -510,12 +512,17 @@ impl<'e> Cx<'e> {
                         let mut data = Vec::with_capacity(rows * cols);
                         for r in 0..rows {
                             for c in 0..cols {
-                                data.push(scalar_binary(op, &at(&a, r, c), &at(&b, r, c)));
+                                let (x, y) = (at(&a, r, c), at(&b, r, c));
+                                self.eng.tick(binary_cost(op, &x, &y))?;
+                                data.push(scalar_binary(op, &x, &y));
                             }
                         }
                         Ok(Value::Array(Arc::new(Array { rows, cols, data })))
                     }
-                    _ => Ok(scalar_binary(op, &a, &b)),
+                    _ => {
+                        self.eng.tick(binary_cost(op, &a, &b))?;
+                        Ok(scalar_binary(op, &a, &b))
+                    }
                 }
             }
         }
@@ -634,8 +641,14 @@ impl<'e> Cx<'e> {
                 }
             }
         }
+        // Long texts cost whoever reads them, and memory once they are made.
+        self.eng.tick(vals.iter().map(length).sum::<u64>() / 8)?;
         match f(self, vals) {
             Err(Stop::Err(e)) => Ok(Value::Err(e)),
+            Ok(v) => {
+                self.eng.tick(length(&v))?;
+                Ok(v)
+            }
             other => other,
         }
     }
@@ -860,6 +873,7 @@ impl<'e> Cx<'e> {
             if k.is_err() {
                 return Ok(k);
             }
+            self.eng.tick(compare_cost(&v, &k))?;
             if compare(&v, &k) == Ordering::Equal && same_kind(&v, &k) {
                 return self.eval(&rest[i + 1]);
             }
@@ -1435,6 +1449,16 @@ pub fn finite(n: f64) -> Result<f64, ErrKind> {
         Ok(n)
     } else {
         Err(ErrKind::Num)
+    }
+}
+
+/// The steps an operator counts as because of long texts. A text that is made
+/// counts in full, since it takes memory.
+fn binary_cost(op: BinOp, a: &Value, b: &Value) -> u64 {
+    match op {
+        BinOp::Concat => length(a) + length(b),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare_cost(a, b),
+        _ => 0,
     }
 }
 

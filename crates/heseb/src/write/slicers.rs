@@ -2,6 +2,7 @@
 //! place, which stays in the file for programs that do not know them either.
 
 use crate::build::{Plan, PlanSheet, PlanSlicer};
+use crate::edit::patch::coded;
 use crate::package::Package;
 use crate::xml::escape_attr;
 
@@ -11,6 +12,11 @@ const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main
 const X15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
 const RELATION: &str = "http://schemas.microsoft.com/office/2007/relationships";
 const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+
+/// A text in an attribute in which `_x000a_` would stand for a line break.
+fn attr_text(text: &str) -> String {
+    escape_attr(&coded(text)).into_owned()
+}
 
 pub(super) fn any(plan: &Plan) -> bool {
     plan.sheets.iter().any(|s| !s.slicers.is_empty())
@@ -23,9 +29,9 @@ pub(super) fn anchor(s: &PlanSlicer, xml: &str) -> Option<String> {
     let end = xml.find("</xdr:sp>")? + "</xdr:sp>".len();
     let shape = &xml[start..end];
     let id = shape.split(" id=\"").nth(1)?.split('"').next()?;
-    let name = escape_attr(&s.name);
+    let name = attr_text(&s.name);
     let alt = match &s.body.alt {
-        Some(a) if !a.is_empty() => format!(" descr=\"{}\"", escape_attr(a)),
+        Some(a) if !a.is_empty() => format!(" descr=\"{}\"", attr_text(a)),
         _ => String::new(),
     };
     // Rows the slicer hides must not press it together.
@@ -55,7 +61,7 @@ fn list(s: &PlanSheet) -> String {
     let mut out = format!("{HEAD}<slicers xmlns=\"{X14}\">");
     for l in &s.slicers {
         let caption = match &l.title {
-            Some(t) => format!(" caption=\"{}\"", escape_attr(t)),
+            Some(t) => format!(" caption=\"{}\"", attr_text(t)),
             None => " showCaption=\"0\"".to_owned(),
         };
         let columns = if l.buttons > 1 {
@@ -65,8 +71,8 @@ fn list(s: &PlanSheet) -> String {
         };
         out.push_str(&format!(
             "<slicer name=\"{}\" cache=\"{}\"{caption}{columns} style=\"{}\" rowHeight=\"{}\"/>",
-            escape_attr(&l.name),
-            escape_attr(&l.cache),
+            attr_text(&l.name),
+            attr_text(&l.cache),
             l.style,
             l.button_height * 9525
         ));
@@ -116,8 +122,8 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
             let column = &s.tables[l.table].columns[l.column].name;
             let xml = format!(
                 "{HEAD}<slicerCacheDefinition xmlns=\"{X14}\" name=\"{}\" sourceName=\"{}\"><extLst><x:ext xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" uri=\"{{2F2917AC-EB37-4324-AD4E-5DD8C200BD13}}\" xmlns:x15=\"{X15}\"><x15:tableSlicerCache tableId=\"{}\" column=\"{}\"/></x:ext></extLst></slicerCacheDefinition>",
-                escape_attr(&l.cache),
-                escape_attr(column),
+                attr_text(&l.cache),
+                attr_text(column),
                 before + l.table + 1,
                 l.column + 1
             );

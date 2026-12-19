@@ -206,6 +206,9 @@ pub fn matching(cx: &Cx, values: Option<&Value>, pairs: &[Value]) -> R<(Vec<Valu
     let mut out = Vec::new();
     let mut count = 0u64;
     for i in 0..n {
+        let cost = crits.iter().enumerate();
+        cx.eng
+            .tick(cost.map(|(k, c)| c.cost(&grids[k].data[i])).sum())?;
         if crits
             .iter()
             .enumerate()

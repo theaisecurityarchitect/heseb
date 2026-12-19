@@ -200,7 +200,7 @@ pub struct PlanTextBox {
 }
 
 /// The widest and highest a picture or text box may be on a sheet.
-const MAX_SIDE: f64 = 10_000.0;
+pub(super) const MAX_SIDE: f64 = 10_000.0;
 
 impl Builder<'_> {
     pub(super) fn alt(&mut self, alt: Option<&String>, path: &str) -> Option<String> {

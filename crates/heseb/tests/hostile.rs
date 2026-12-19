@@ -1949,3 +1949,43 @@ fn what_a_workbook_brings_along_is_listed() {
         serde_json::json!({ "CUBEVALUE": 3, "macros": 1, "other parts from outside": 1, "links to files or programs": 1 })
     );
 }
+
+/// Long texts cost steps, so that one short formula cannot take hours or all
+/// the memory.
+#[test]
+fn long_texts_count_as_work() {
+    let start = std::time::Instant::now();
+    let limits = Limits {
+        calc_steps: 40_000_000,
+        ..Limits::default()
+    };
+    let same = "IF(SEQUENCE(100000)>0,REPT(\"a\",32000))";
+    for formula in [
+        "ROWS(SEQUENCE(1000000)&REPT(\"a\",32000))".to_owned(),
+        "ROWS(REPT(\"a\",32000+0*SEQUENCE(1000000)))".to_owned(),
+        format!("ROWS(SORT({same}&RIGHT(SEQUENCE(100000))))"),
+        format!("ROWS(SORTBY(SEQUENCE(100000),{same}))"),
+        format!("ROWS(UNIQUE({same}))"),
+        format!("ROWS(GROUPBY({same},SEQUENCE(100000),SUM))"),
+        format!("SUM(--({same}=REPT(\"a\",31999)&\"b\"))"),
+        format!("XMATCH(REPT(\"a\",31999)&\"b\",{same})"),
+        format!("MATCH(\"*a*b\",{same},0)"),
+        "SUM(MAP(SEQUENCE(100000),LAMBDA(x,SWITCH(REPT(\"a\",32000),REPT(\"a\",31999)&\"b\",1,2))))"
+            .to_owned(),
+    ] {
+        let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S",
+            "cells": { "A1": { "formula": formula } } }] });
+        let done = heseb::render(&doc.to_string(), &limits).expect(&formula);
+        assert!(
+            done.warnings.iter().any(|w| w.message.contains("budget")),
+            "{formula}: {:?}",
+            done.warnings
+        );
+    }
+    let cells = serde_json::json!({ "A1:A2000": { "formula": "=REPT(\"a\",8000)" },
+        "B1": { "formula": "=COUNTIF(A1:A2000,\"*\"&REPT(\"a\",250)&\"b\")" } });
+    let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S", "cells": cells }] });
+    let done = heseb::render(&doc.to_string(), &limits).expect("written");
+    assert!(done.warnings.iter().any(|w| w.message.contains("budget")));
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}

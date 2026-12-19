@@ -67,6 +67,8 @@ fn chosen(cx: &Cx, a: &[Value]) -> R<Vec<Value>> {
     cx.eng.tick((table.rows * tests) as u64)?;
     let mut out = Vec::new();
     for r in 1..table.rows {
+        let cost = ways.iter().flatten().map(|(c, t)| t.cost(table.get(r, *c)));
+        cx.eng.tick(cost.sum())?;
         let fits = ways
             .iter()
             .any(|w| w.iter().all(|(c, t)| t.matches(table.get(r, *c))));

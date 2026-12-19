@@ -10,7 +10,7 @@ use crate::addr::{MAX_COLS, MAX_ROWS, Range, col_name, quote_sheet};
 use crate::formula::ast::{ErrKind, Expr, display};
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::Cx;
-use crate::formula::value::{AreaRef, Array, Value, compare};
+use crate::formula::value::{AreaRef, Array, Value, compare, compare_cost, length};
 
 /// How a value is looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +107,16 @@ pub fn search_sorted(needle: &Value, hay: &[Value], ascending: bool) -> Option<u
     pos.checked_sub(1).map(|p| idx[p])
 }
 
+/// The steps that looking for a value counts as because of long texts.
+fn search_cost(needle: &Value, hay: &[Value]) -> u64 {
+    let Value::Text(p) = needle else { return 0 };
+    if has_wildcards(p) {
+        let work = 1 + p.len().min(255) as u64 / 8;
+        return hay.iter().map(length).sum::<u64>() / 8 * work;
+    }
+    hay.iter().map(|v| compare_cost(v, needle)).sum()
+}
+
 fn exact_or_wildcard(needle: &Value) -> Mode {
     match needle {
         Value::Text(t) if has_wildcards(t) => Mode::Wildcard,
@@ -153,6 +163,7 @@ fn lookup_table(cx: &mut Cx, a: &[Value], vertical: bool) -> R<Value> {
             }
         })
         .collect();
+    cx.eng.tick(search_cost(&needle, &keys))?;
     let found = if approximate {
         search_sorted(&needle, &keys, true)
     } else {
@@ -220,7 +231,7 @@ fn xsearch(
     if !matches!(order, 1 | -1 | 2 | -2) {
         return Err(ErrKind::Value.into());
     }
-    cx.eng.tick(hay.len() as u64)?;
+    cx.eng.tick(hay.len() as u64 + search_cost(needle, hay))?;
     Ok(search(needle, hay, mode, order == -1))
 }
 
@@ -454,6 +465,7 @@ pub const FUNCS: &[FuncDef] = &[
         let needle = cx.scalar(&a[0])?;
         let table = cx.array(&a[1])?;
         cx.eng.tick(table.data.len() as u64)?;
+        cx.eng.tick(search_cost(&needle, &table.data))?;
         if let Some(result) = a.get(2) {
             let found = search_sorted(&needle, &table.data, true).ok_or(Stop::Err(ErrKind::NA))?;
             let res = cx.array(result)?;
@@ -486,7 +498,8 @@ pub const FUNCS: &[FuncDef] = &[
             Some(v) => cx.int(v)?.signum(),
             None => 1,
         };
-        cx.eng.tick(hay.data.len() as u64)?;
+        cx.eng
+            .tick(hay.data.len() as u64 + search_cost(&needle, &hay.data))?;
         let found = match kind {
             0 => search(&needle, &hay.data, exact_or_wildcard(&needle), false),
             1 => search_sorted(&needle, &hay.data, true),

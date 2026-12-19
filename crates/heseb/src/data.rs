@@ -2,7 +2,7 @@
 //! all its values beside it.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Read};
 
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -359,6 +359,10 @@ impl<'de> Shape<'de> for Set<'_> {
     }
 }
 
+fn twice(name: &str) -> String {
+    format!("two columns of the data are named \"{name}\"; it would not be clear which is meant")
+}
+
 /// The names of the columns, in a list.
 struct Names<'a> {
     cx: &'a mut Cx,
@@ -374,10 +378,19 @@ impl<'de> Shape<'de> for Names<'_> {
 
     fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Out, A::Error> {
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut told = false;
         let mut i = 0usize;
         while let Some(v) = seq.next_element_seed(Any(Flat))? {
             self.room.take(1, self.cx)?;
-            out.extend(self.cx.index(i, |cx| <String as Decode>::decode(&v, cx)));
+            out.extend(self.cx.index(i, |cx| {
+                let name = <String as Decode>::decode(&v, cx)?;
+                if !seen.insert(name.clone()) && !told {
+                    told = true;
+                    cx.error(twice(&name), None);
+                }
+                Some(name)
+            }));
             i += 1;
         }
         Ok(out)
@@ -684,7 +697,18 @@ pub(crate) fn table(
     rows: Vec<Vec<Value>>,
     cx: &mut Cx,
     room: &Room,
+    name: &str,
 ) -> ReadSet {
+    // A column without a name cannot be asked for, so there may be several.
+    let mut seen = HashSet::new();
+    for column in columns.iter().filter(|c| !c.is_empty()) {
+        if !seen.insert(column) {
+            let path = format!("/data/{}", crate::decode::segment(name));
+            let hint = "give each column of the table its own name in the first line";
+            cx.error_at(&path, twice(column), Some(hint.into()));
+            break;
+        }
+    }
     let values = rows.len() as u64 * (columns.len() as u64 + 1);
     let set = cx.key("data", |cx| {
         room.take::<serde_json::Error>(values, cx)

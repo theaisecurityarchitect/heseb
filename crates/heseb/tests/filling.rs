@@ -1014,7 +1014,7 @@ fn rules_and_print_areas_that_cut_blocks() {
     );
     let book = &all["xl/workbook.xml"];
     assert!(book.contains(">S!$A$1:$C$5,S!$A$6:$C$18<"), "{book}");
-    assert!(warned(&done, "some of several rows"), "{:?}", done.warnings);
+    assert!(warned(&done, "divide rows"), "{:?}", done.warnings);
 }
 
 fn cells_of(xlsx: &[u8]) -> String {
@@ -1036,4 +1036,82 @@ fn names_of_columns_only_matter_to_placeholders() {
     read("x").expect("no placeholder asks for a name");
     let e = wrong(read("{{t.0.Net}}").expect_err("the names are alike"));
     assert_eq!(e[0].path, "/data/t");
+}
+
+/// A print area that ends with the repeated rows takes in their copies, also
+/// where it begins among them.
+#[test]
+fn the_last_part_of_a_print_area_takes_the_copies() {
+    let file = render(&json!({ "heseb": 1, "sheets": [{ "name": "S", "cells": {
+        "A5": "{{it.qty}}", "A6": 1, "A12": "end"
+    } }] }));
+    for (area, want) in [
+        ("S!$A$6:$C$6", "S!$A$6:$C$10"),
+        ("S!$A$1:$C$5,S!$A$6:$C$6", "S!$A$1:$C$5,S!$A$6:$C$10"),
+    ] {
+        let file = changed(&file, &|name, text| {
+            match name {
+            "xl/workbook.xml" => text.replace("</sheets>", &format!("</sheets><definedNames><definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">{area}</definedName></definedNames>")),
+            _ => text,
+        }
+        });
+        let done = edit(
+            &file,
+            &json!({ "heseb": 1, "data": { "items": items(3) },
+                "rows": { "S": [{ "at": "5:6", "in": "items", "as": "it" }] } }),
+        );
+        let book = &parts(&done.xlsx)["xl/workbook.xml"];
+        assert!(book.contains(&format!(">{want}<")), "{want}: {book}");
+        assert!(warned(&done, "divide rows"), "{:?}", done.warnings);
+    }
+}
+
+/// Excel keeps the label of a totals row that was switched off.
+#[test]
+fn a_label_without_its_row_stays() {
+    let file = render(
+        &json!({ "heseb": 1, "sheets": [{ "name": "S", "tables": [{ "name": "T", "at": "A1",
+        "columns": ["A", "B"], "rows": [["x", 1], ["y", 2]] }] }] }),
+    );
+    let file = changed(&file, &|name, text| match name {
+        "xl/tables/table1.xml" => text.replacen(
+            "<tableColumn id=\"1\"",
+            "<tableColumn id=\"1\" totalsRowLabel=\"Total\"",
+            1,
+        ),
+        _ => text,
+    });
+    for fill in [false, true] {
+        let done = edit(
+            &file,
+            &json!({ "heseb": 1, "fill": fill, "data": { "h": 1 }, "cells": { "S": { "A3": "data", "D1": "{{h}}" } } }),
+        );
+        let table = &parts(&done.xlsx)["xl/tables/table1.xml"];
+        assert!(table.contains("totalsRowLabel=\"Total\""), "{table}");
+    }
+}
+
+#[test]
+fn columns_of_the_same_name_are_an_error() {
+    let table = |from: serde_json::Value| {
+        json!({ "heseb": 1, "data": from, "sheets": [{ "name": "S",
+            "tables": [{ "name": "T", "at": "A1", "from": "t", "columns": ["Qty", "Amount"] }] }] })
+    };
+    let csv = heseb::csv::table(
+        b"Qty;Amount;Amount\n1;100;250\n",
+        heseb::csv::CsvOptions::default(),
+    );
+    let handed = heseb::Handed {
+        json: None,
+        tables: vec![("t".into(), csv.expect("a table"))],
+    };
+    let doc = table(json!({}));
+    let e = wrong(
+        heseb::parse_with(&doc.to_string(), handed, &Limits::default()).expect_err("from CSV"),
+    );
+    assert_eq!(e[0].path, "/data/t");
+    let doc =
+        table(json!({ "t": { "columns": ["Qty", "Amount", "Amount"], "rows": [[1, 100, 250]] } }));
+    let e = wrong(heseb::render(&doc.to_string(), &Limits::default()).expect_err("from JSON"));
+    assert_eq!(e[0].path, "/data/t/columns/2");
 }

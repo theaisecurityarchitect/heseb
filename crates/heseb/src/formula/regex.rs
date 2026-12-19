@@ -26,6 +26,9 @@ fn wrong<T>(why: &str) -> Res<T> {
 const MAX_DEPTH: usize = 40;
 /// How long a program may be, after repeats are written out.
 const MAX_PROGRAM: usize = 50_000;
+/// The most bytes a pattern may need in PCRE2, which refuses more than 64 KB
+/// in its usual form.
+const MAX_SIZE: usize = 60_000;
 /// How many places to return to are kept.
 const MAX_STACK: usize = 1_000_000;
 /// How many places of groups are kept for all matches together.
@@ -1015,6 +1018,10 @@ pub struct Regex {
 }
 
 struct Compiler {
+    /// How much PCRE2 may need for what was compiled so far.
+    size: usize,
+    /// How many ranges each set has.
+    sets: Vec<usize>,
     steps: Vec<Step>,
     slots: usize,
     refs: Vec<usize>,
@@ -1035,6 +1042,17 @@ impl Compiler {
     }
 
     fn node(&mut self, n: &Node) -> Res<()> {
+        // A cautious guess at what PCRE2 needs for it: a class of single
+        // characters is a table of 32 bytes.
+        self.size += match n {
+            Node::Set(s) => 40 + 8 * self.sets[*s],
+            Node::Group(..) | Node::Atomic(_) | Node::Repeat(..) => 12,
+            Node::Alt(v) => 8 * v.len(),
+            _ => 8,
+        };
+        if self.size > MAX_SIZE {
+            return unsure("the pattern may be too large for PCRE2");
+        }
         match n {
             Node::Char(c, fold) => {
                 self.push(Step::Char(*c, *fold))?;
@@ -1136,6 +1154,13 @@ impl Compiler {
     }
 
     fn repeat(&mut self, n: &Node, min: u32, max: Option<u32>, little: bool) -> Res<()> {
+        if max == Some(0) {
+            // It never matches, but it has to be valid all the same.
+            let before = self.steps.len();
+            self.node(n)?;
+            self.steps.truncate(before);
+            return Ok(());
+        }
         let split = |on: usize, out: usize| {
             if little {
                 Step::Split(out, on)
@@ -1246,6 +1271,8 @@ impl Regex {
             }
         }
         let mut c = Compiler {
+            size: 0,
+            sets: p.sets.iter().map(|s| s.ranges.len()).collect(),
             steps: Vec::new(),
             slots: (p.groups + 1) * 2,
             refs,
@@ -1708,6 +1735,7 @@ mod tests {
             ("", "a", Some("")),
             ("(a|b?)+c", "abc", Some("abc|")),
             ("(?:a?){2,}b", "aab", Some("aab")),
+            ("(?:(a)b){0}c\\1?|c", "c", Some("c|-")),
             (
                 "a{00000000000000000000000000000000000000000000002}",
                 "aa",
@@ -1753,6 +1781,8 @@ mod tests {
             ("(a|a)*b", &"a".repeat(40)),
             (&deep, "a"),
             (large, "a"),
+            ("(?:(?<=a*)b){0}c", "c"),
+            ("(?:a[bc]){2000}|x", "x"),
             ("[:digit:]", "1"),
             ("[=a=]", "a"),
             ("[[:<:]]a", "a"),

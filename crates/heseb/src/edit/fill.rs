@@ -562,11 +562,13 @@ impl Work<'_, '_> {
             let t = &self.book.tables[ti];
             let part = t.part.clone();
             let path = format!("/fill/{}", esc(&t.name));
-            let mut rows = vec![t.range.r2];
+            // A table whose totals row was switched off keeps its labels; its
+            // last row is data then.
+            let mut rows: Vec<u32> = t.totals.then_some(t.range.r2).into_iter().collect();
             rows.extend(
                 growths
                     .iter()
-                    .filter(|g| g.table == ti && !g.repeats)
+                    .filter(|g| t.totals && g.table == ti && !g.repeats)
                     .map(Growth::bottom),
             );
             let set = rows.iter().any(|r| {

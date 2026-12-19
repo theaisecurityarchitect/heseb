@@ -440,6 +440,8 @@ struct Counts {
     wide: usize,
     /// References to some of the rows that are repeated together.
     part: usize,
+    /// Parts of a print area that divide rows that are repeated together.
+    print: usize,
     /// References that begin inside of rows that are repeated together.
     cut: usize,
     /// References to one cell of rows that are repeated.
@@ -456,6 +458,7 @@ impl Counts {
         self.alone += o.alone;
         self.wide += o.wide;
         self.part += o.part;
+        self.print += o.print;
         self.cut += o.cut;
         self.first += o.first;
         self.rules += o.rules;
@@ -470,6 +473,7 @@ impl Counts {
             alone: self.alone - o.alone,
             wide: self.wide - o.wide,
             part: self.part - o.part,
+            print: self.print - o.print,
             cut: self.cut - o.cut,
             first: self.first - o.first,
             rules: self.rules - o.rules,
@@ -775,12 +779,23 @@ impl<'g> Follow<'g> {
                             && a.range.r2 < g.last
                             && tops.range(next).next().is_some();
                         if parted {
-                            self.stay(|c| c.part += 1);
+                            self.stay(|c| c.print += 1);
                         }
                         !parted
                     })
                     .filter_map(|g| {
                         let o = &g.old;
+                        // The last part of the rows takes the copies.
+                        let r = &a.range;
+                        if g.repeats
+                            && g.by > 0
+                            && r.r1 > g.first
+                            && r.r1 <= g.last
+                            && r.r2 == g.last
+                        {
+                            self.stay(|c| c.print += 1);
+                            return Some(g.last + g.by);
+                        }
                         let all =
                             c1 <= o.c1 && c2 >= o.c2 && a.range.r1 <= o.r1 && a.range.r2 >= o.r2;
                         g.down_to(&a.range).or(all.then(|| g.bottom()))
@@ -1791,6 +1806,7 @@ impl Work<'_, '_> {
             alone,
             wide,
             part,
+            print,
             cut,
             first,
             rules,
@@ -1854,6 +1870,13 @@ impl Work<'_, '_> {
                 "",
                 format!("{part} reference(s) name some of several rows that are repeated together{such}; they stay with the first of them"),
                 Some("add up a column over all the rows of the block, such as D5:D6 if rows 5 to 6 are repeated".into()),
+            );
+        }
+        if print > 0 {
+            self.warn(
+                "",
+                format!("{print} part(s) of a print area divide rows that are repeated together; all copies are printed with the part that ends them"),
+                Some("let the parts begin and end where the repeated rows do".into()),
             );
         }
         if cut > 0 {

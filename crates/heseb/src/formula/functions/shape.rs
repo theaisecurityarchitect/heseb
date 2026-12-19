@@ -9,7 +9,7 @@ use crate::addr::{CellRef, Range};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_bool};
-use crate::formula::value::{AreaRef, Array, Lambda, Value, compare};
+use crate::formula::value::{AreaRef, Array, Lambda, Value, compare, sort_cost};
 
 fn grid(rows: usize, cols: usize, data: Vec<Value>) -> R<Value> {
     if rows == 0 || cols == 0 {
@@ -406,6 +406,11 @@ pub const FUNCS: &[FuncDef] = &[
         }
         let k = index as usize - 1;
         cx.eng.tick(arr.data.len() as u64 * 2)?;
+        cx.eng.tick(if by_col {
+            sort_cost((0..arr.cols).map(|c| arr.get(k, c)))
+        } else {
+            sort_cost((0..arr.rows).map(|r| arr.get(r, k)))
+        })?;
         let cmp = |x: &Vec<Value>, y: &Vec<Value>| {
             let o = sort_cmp(&x[k], &y[k]);
             if order == -1 && !matches!(x[k], Value::Empty) && !matches!(y[k], Value::Empty) {
@@ -444,6 +449,9 @@ pub const FUNCS: &[FuncDef] = &[
         }
         let n = if by_rows { arr.rows } else { arr.cols };
         cx.eng.tick(arr.data.len() as u64 * 2)?;
+        for (k, _) in &keys {
+            cx.eng.tick(sort_cost(k.data.iter()))?;
+        }
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&x, &y| {
             for (k, dir) in &keys {
@@ -481,7 +489,8 @@ pub const FUNCS: &[FuncDef] = &[
             }
             Ordering::Equal
         };
-        cx.eng.tick(arr.data.len() as u64 * 2)?;
+        cx.eng
+            .tick(arr.data.len() as u64 * 2 + sort_cost(arr.data.iter()))?;
         let mut idx: Vec<usize> = (0..lines.len()).collect();
         idx.sort_by(|&x, &y| line_cmp(&lines[x], &lines[y]).then(x.cmp(&y)));
         let mut keep = vec![false; lines.len()];

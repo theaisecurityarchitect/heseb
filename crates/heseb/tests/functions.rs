@@ -511,6 +511,10 @@ fn what_is_not_certain_is_said() {
         "ODDLPRICE(DATE(2008,5,7),DATE(2008,6,15),DATE(2007,10,15),0.0375,0.0405,100,2,3)",
         // Regular expressions
         "REGEXTEST(\"1\",\"[:digit:]\")",
+        // Groups
+        "GROUPBY({1;2},{3;4},LAMBDA(x,VSTACK(x,x)))",
+        "GROUPBY({1;2},{3;4},SUM,,,,,7)",
+        "PIVOTBY({1;2},{1;2},{3;4},SUM,,,,,,,9)",
         "REGEXREPLACE(\"ab\",\"[a-z]\",\"\\U$0\")",
         "REGEXEXTRACT(\"a\",\"b*\")",
         "REGEXREPLACE(\"ß\",\".\",\"\\U$0\")",

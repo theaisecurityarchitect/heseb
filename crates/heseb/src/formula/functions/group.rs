@@ -10,7 +10,7 @@ use super::{FuncDef, NONE, func_a, open_question};
 use crate::formula::ast::{ErrKind, Expr};
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_bool};
-use crate::formula::value::{Array, Lambda, Value, compare};
+use crate::formula::value::{Array, Lambda, Value, compare, sort_cost};
 
 /// Whether an optional argument says nothing.
 fn missing(v: Option<&Value>) -> bool {
@@ -113,6 +113,10 @@ fn groups(cx: &Cx, keys: &Array, rows: &[usize], down: &[bool]) -> R<Vec<Vec<usi
             }
         }
     }
+    for c in 0..keys.cols {
+        cx.eng
+            .tick(sort_cost(rows.iter().map(|r| keys.get(*r, c))))?;
+    }
     let order = |a: usize, b: usize| {
         (0..keys.cols)
             .map(|c| {
@@ -146,6 +150,9 @@ fn combine(cx: &mut Cx, f: &Arc<Lambda>, values: &Array, col: usize, rows: &[usi
     cx.eng.tick(rows.len() as u64)?;
     let some = rows.iter().map(|r| values.get(*r, col).clone()).collect();
     let v = cx.apply_lambda(f, vec![Value::Array(Arc::new(Array::column(some)))])?;
+    if matches!(&v, Value::Array(a) if a.data.len() > 1) {
+        return Err(open_question("for a function that gives several values"));
+    }
     single(cx, v)
 }
 
@@ -170,13 +177,14 @@ fn function(v: &Value) -> R<Arc<Lambda>> {
 }
 
 /// Puts groups in the order of one of their results.
-fn by_result<T>(list: &mut [T], result: impl Fn(&T) -> &Value, down: bool) -> R<()> {
+fn by_result<T>(cx: &Cx, list: &mut [T], result: impl Fn(&T) -> &Value, down: bool) -> R<()> {
     if list
         .iter()
         .any(|g| !matches!(result(g), Value::Num(_) | Value::Text(_)))
     {
         return Err(open_question("for the order of such results"));
     }
+    cx.eng.tick(sort_cost(list.iter().map(&result)))?;
     list.sort_by(|a, b| {
         let o = sort_cmp(result(a), result(b));
         if down { o.reverse() } else { o }
@@ -249,7 +257,7 @@ fn group_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
         return Err(ErrKind::Value.into());
     }
     let several = keys.cols > 1;
-    if several && opt_int(cx, a.get(7), 0)? != 0 {
+    if opt_int(cx, a.get(7), 0)? != 0 {
         return Err(open_question("for groups that do not lie in each other"));
     }
     let total = totals(cx, a.get(4), keys.cols)?;
@@ -266,7 +274,7 @@ fn group_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
         out.push(row);
     }
     if let Some((c, down)) = by {
-        by_result(&mut out, |row| &row[keys.cols + c], down)?;
+        by_result(cx, &mut out, |row| &row[keys.cols + c], down)?;
     }
     if total != Totals::None {
         let mut row = vec![Value::text("Total")];
@@ -277,6 +285,10 @@ fn group_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
         out.insert(at, row);
     }
     if src.headers && src.show {
+        let empty = |of: &Array| (0..of.cols).any(|c| matches!(of.get(0, c), Value::Empty));
+        if empty(&keys) || empty(&values) {
+            return Err(open_question("for headers that are empty"));
+        }
         let row = (0..keys.cols)
             .map(|c| keys.get(0, c).clone())
             .chain((0..values.cols).map(|c| values.get(0, c).clone()));
@@ -311,7 +323,7 @@ fn lines(
         });
     }
     if let Some((_, down)) = by {
-        by_result(&mut out, |l| &l.all, down)?;
+        by_result(cx, &mut out, |l| &l.all, down)?;
     }
     Ok(out)
 }
@@ -327,6 +339,9 @@ fn pivot_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
     }
     if down.cols > 1 || across.cols > 1 || values.cols > 1 {
         return Err(open_question("for several levels or several values"));
+    }
+    if !(0..=4).contains(&opt_int(cx, a.get(10), 0)?) {
+        return Err(open_question("for this last argument"));
     }
     let row_totals = totals(cx, a.get(5), 1)?;
     let col_totals = totals(cx, a.get(7), 1)?;

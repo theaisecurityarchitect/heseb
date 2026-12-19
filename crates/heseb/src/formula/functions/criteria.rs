@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::formula::ast::ErrKind;
-use crate::formula::value::{Value, num_cmp, parse_number, text_cmp};
+use crate::formula::value::{Value, length, num_cmp, parse_number, text_cmp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -96,6 +96,14 @@ impl Criteria {
             }
         }
         c
+    }
+
+    /// The steps that asking a cell counts as, beside one.
+    pub fn cost(&self, v: &Value) -> u64 {
+        match &self.operand {
+            Operand::Text(p) => length(v) / 8 * (1 + p.len() as u64 / 8),
+            _ => length(v) / 8,
+        }
     }
 
     /// Whether a cell meets the condition.

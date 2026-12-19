@@ -237,7 +237,7 @@ fn read_description(
         }
     }
     for (name, t) in tables {
-        let one = data::table(t.columns, t.rows, cx, &room);
+        let one = data::table(t.columns, t.rows, cx, &room, &name);
         if room.full() {
             return Err(stopped(cx));
         }

@@ -351,11 +351,50 @@ fn sort_keys(s: &str) -> impl Iterator<Item = (u8, char)> {
 /// beside "A", and "co-op" right after "coop". Texts that differ in anything
 /// but case are never equal.
 pub fn text_cmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    // What both begin with decides nothing, and bytes are compared fast.
+    let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let same = (0..=same)
+        .rev()
+        .find(|i| a.is_char_boundary(*i))
+        .unwrap_or(0);
+    let (a, b) = (&a[same..], &b[same..]);
     let over = |s: &str| s.chars().filter(|c| passed_over(*c)).count();
     sort_keys(a)
         .cmp(sort_keys(b))
         .then_with(|| over(a).cmp(&over(b)))
         .then_with(|| lower_cmp(a, b))
+}
+
+/// The bytes of a text beyond the first few, which the step for the value
+/// itself pays for.
+pub const fn long(bytes: usize) -> u64 {
+    bytes.saturating_sub(64) as u64
+}
+
+/// The same for any value; only texts are long.
+pub fn length(v: &Value) -> u64 {
+    match v {
+        Value::Text(t) => long(t.len()),
+        _ => 0,
+    }
+}
+
+/// The steps that comparing two values counts as, beside one.
+pub fn compare_cost(a: &Value, b: &Value) -> u64 {
+    length(a).min(length(b)) / 4
+}
+
+/// The steps that sorting values counts as, beside those for their number.
+pub fn sort_cost<'a>(values: impl Iterator<Item = &'a Value>) -> u64 {
+    let (mut n, mut all) = (1u64, 0u64);
+    for v in values {
+        n += 1;
+        all += length(v) / 4;
+    }
+    all.saturating_mul(u64::from(n.ilog2()) + 2)
 }
 
 fn lower_cmp(a: &str, b: &str) -> Ordering {

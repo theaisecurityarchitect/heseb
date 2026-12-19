@@ -2576,6 +2576,19 @@ fn slicers_of_tables() {
     assert_eq!(drawing.matches("<mc:Fallback>").count(), 3);
     assert!(drawing.contains("prst=\"ellipse\""));
     assert_eq!(drawing.matches("editAs=\"oneCell\"").count(), 3);
+    // A name that looks like a code for a line break, and a title like one.
+    let odd = json!({ "heseb": 1, "sheets": [{ "name": "S",
+        "tables": [{ "name": "Tab_1", "at": "A1", "columns": ["a_x000a_½"], "rows": [[1]] }],
+        "slicers": [{ "table": "Tab_1", "column": "a_x000a_½", "at": "D1", "title": "_x0041_" }] }] });
+    let odd = heseb::render(&odd.to_string(), &heseb::Limits::default()).expect("written");
+    let odd = parts(&odd.xlsx);
+    let list = &odd["xl/slicers/slicer1.xml"];
+    assert!(
+        list.contains("name=\"ax000a_½\" cache=\"Slicer_ax000a__\" caption=\"_x005F_x0041_\""),
+        "{list}"
+    );
+    let cache = &odd["xl/slicerCaches/slicerCache1.xml"];
+    assert!(cache.contains("sourceName=\"a_x005F_x000a_½\""), "{cache}");
     // One list of extensions, also where others are there.
     let sheet = &all["xl/worksheets/sheet2.xml"];
     assert_eq!(
