@@ -41,7 +41,8 @@ An item is ticked when it works, is tested and is documented.
 - [x] `LAMBDA` called at once, with parameters that may be left out, and functions handed over by name
 - [x] Regular expressions, and `GROUPBY` and `PIVOTBY` in their plain forms
 - [x] `GROUPBY` and `PIVOTBY` with subtotals, shares and several functions, compared with results Excel stored in 87 formulas
-- [ ] The functions still left to Excel: `FORECAST.ETS…`, `GETPIVOTDATA`
+- [x] `GETPIVOTDATA` for the pivot tables Heseb fills
+- [ ] `FORECAST.ETS…`: Excel's search for the parameters is not published, so these stay with Excel
 - [x] Results compared with those Excel stored in 352 workbooks of other people: 40,000 formulas are the same, each of the 12 that differ is explained (older versions of Excel, another language, errors stored in an older way)
 - [ ] The same for every function: those that none of these workbooks uses are checked against the documentation and independent calculations only
 

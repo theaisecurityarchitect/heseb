@@ -18,6 +18,7 @@ mod group;
 mod info;
 mod lookup;
 mod math;
+pub mod pivot;
 mod regexp;
 mod regression;
 mod shape;
@@ -178,7 +179,6 @@ const UNSUPPORTED: &[&str] = &[
     "FORECAST.ETS.CONFINT",
     "FORECAST.ETS.SEASONALITY",
     "FORECAST.ETS.STAT",
-    "GETPIVOTDATA",
     "IMAGE",
     "INFO",
     "JIS",
@@ -224,6 +224,7 @@ fn table() -> &'static HashMap<&'static str, FuncDef> {
             regression::FUNCS,
             regexp::FUNCS,
             group::FUNCS,
+            pivot::FUNCS,
         ] {
             for def in group {
                 m.insert(def.name, *def);

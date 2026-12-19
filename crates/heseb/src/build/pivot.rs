@@ -6,6 +6,8 @@
 //! free.
 
 use super::*;
+use crate::formula::functions::pivot::PivotInfo;
+use crate::formula::value::AreaRef;
 use crate::model::{Pivot, PivotFunction, PivotLayout};
 
 /// A field a pivot table sums up.
@@ -445,6 +447,37 @@ impl Builder<'_> {
     }
 }
 
+/// What the function `GETPIVOTDATA` has to know of a pivot table.
+fn pivot_info(si: usize, p: &PlanPivot) -> PivotInfo {
+    let place = |name: &String| p.fields.iter().position(|f| f == name);
+    let places = |names: &[String]| names.iter().filter_map(place).collect();
+    let filters = p.filters.len() as u32;
+    PivotInfo {
+        room: AreaRef {
+            sheet: si as u32,
+            range: p.room,
+        },
+        corner: CellRef::new(p.at.row + filters + u32::from(filters > 0), p.at.col),
+        source: AreaRef {
+            sheet: p.source.sheet as u32,
+            range: p.source.range,
+        },
+        fields: p.fields.iter().map(|f| f.to_lowercase()).collect(),
+        rows: places(&p.rows),
+        columns: places(&p.columns),
+        values: p
+            .values
+            .iter()
+            .filter_map(|v| {
+                let name = v.name.as_deref().unwrap_or_default();
+                Some((place(&v.field)?, name.trim().to_lowercase(), v.function))
+            })
+            .collect(),
+        all_rows: p.column_totals,
+        all_columns: p.row_totals,
+    }
+}
+
 /// A pivot table and its place in the list of its sheet.
 type Planned = Vec<(usize, PlanPivot)>;
 
@@ -552,6 +585,11 @@ impl Builder<'_> {
                 }
             }
         }
+        let infos = all
+            .iter()
+            .enumerate()
+            .flat_map(|(si, here)| here.iter().map(move |(_, p)| pivot_info(si, p)));
+        self.eng.pivots = Some(infos.collect());
         self.planned = Some(all);
         if !rooms.is_empty() && self.cx.count() == 0 {
             self.forget_pivot_readers(&rooms);

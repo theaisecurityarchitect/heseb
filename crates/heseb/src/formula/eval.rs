@@ -1234,6 +1234,19 @@ impl<'e> Cx<'e> {
                         // These ask for the formula or the look of a cell.
                         "FORMULATEXT" | "ISFORMULA" | "CELL" if values => {}
                         "OFFSET" => stack.extend(args.iter().skip(1)),
+                        // Reads the source of the pivot table, not its cells.
+                        "GETPIVOTDATA" if matches!(args.get(1), Some(Expr::Ref(_))) => {
+                            stack.extend(args.iter().enumerate().filter(|a| a.0 != 1).map(|a| a.1));
+                            if let Some(Expr::Ref(r)) = args.get(1) {
+                                if let Value::Ref(a) = cx.resolve_ref(r) {
+                                    let pivots = self.eng.pivots.iter().flatten();
+                                    let here = pivots.filter(|p| {
+                                        p.room.sheet == a.sheet && p.room.range.overlaps(&a.range)
+                                    });
+                                    out.extend(here.map(|p| p.source));
+                                }
+                            }
+                        }
                         _ => stack.extend(args.iter()),
                     },
                     Expr::Array(_)

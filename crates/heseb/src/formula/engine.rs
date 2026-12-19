@@ -332,6 +332,9 @@ pub struct Engine {
     /// Formulas not calculated yet that may fill cells another formula has
     /// already read as empty, with those cells.
     early: RefCell<Early>,
+    /// The pivot tables that are filled here. `None` while they are not
+    /// known.
+    pub pivots: Option<Vec<super::functions::pivot::PivotInfo>>,
     /// Whether new formulas that reach out of the workbook are refused.
     pub closed: bool,
     /// What the new formulas use that reaches out, and how often.
@@ -1191,6 +1194,16 @@ impl Engine {
             }
         }
         found
+    }
+
+    /// Whether a formula asks a pivot table for a number.
+    pub fn asks_pivots(&self) -> bool {
+        self.formulas.iter().any(|f| {
+            let mut asks = false;
+            f.expr
+                .walk(|e| asks |= matches!(e, Expr::Call(n, _) if n == "GETPIVOTDATA"));
+            asks
+        })
     }
 
     /// Calculates everything again, within what is left of the budget.

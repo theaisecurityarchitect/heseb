@@ -265,7 +265,7 @@ left to Excel, which calculates everything again when it opens the file:
 - `RAND`, `RANDBETWEEN`, `RANDARRAY`, and `TODAY` and `NOW` without `now`
 - functions that ask a server or read something outside the cells: the
   `CUBE…` functions, `WEBSERVICE`, `IMAGE`, `STOCKHISTORY`, `RTD`,
-  `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, `CELL`, `GETPIVOTDATA`
+  `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, `CELL`
 - the `FORECAST.ETS…` functions,
   `FILTERXML`, `EUROCONVERT`, and the functions for
   Japanese and Thai text
@@ -716,8 +716,10 @@ Formulas that read cells of a pivot table have no result in the file; Excel
 calculates them, and a warning says so. In a workbook with pivot tables the
 same holds for those that find their cells only while they are calculated, with
 `INDIRECT`, `OFFSET` or a range such as `INDEX(…):C9`. A filter that asks for such a result
-shows the row. One pivot table cannot sum up the cells of another. To have the number in the file, read
-the source with `SUMIFS` and the like. A pivot table stays empty until Excel
+shows the row. One pivot table cannot sum up the cells of another. To have the number in the file, ask
+for it with `GETPIVOTDATA("Amount",Sum!$A$3,"Region","North")`, or read the
+source with `SUMIFS` and the like. The second argument is the top left corner
+of the table, below its filters; what the table does not show gives `#REF!`. A pivot table stays empty until Excel
 opens the file, also with a warning, if its source holds formulas Heseb does
 not calculate.
 

@@ -3,11 +3,10 @@
 //! Excel works them out again when it opens the file. Until then, and in
 //! programs that never do, the cells show what is put here.
 
-use std::cmp::Ordering;
-
 use super::pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape};
 use super::*;
-use crate::formula::value::text_cmp;
+pub(super) use crate::formula::functions::pivot::Label;
+use crate::formula::functions::pivot::Tally;
 use crate::model::{PivotFunction, PivotLayout};
 use crate::style::{Align, HAlign};
 
@@ -96,122 +95,6 @@ fn around(before: &str, label: &str, after: &str) -> String {
         })
         .collect();
     format!("{before}{label}{after}")
-}
-
-/// A label, such that two cells with the same label have the same.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Label {
-    Number(u64),
-    Text(String),
-    Bool(bool),
-    Error(ErrKind),
-    Blank,
-}
-
-impl Label {
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Number(_) => 0,
-            Self::Text(_) => 1,
-            Self::Bool(_) => 2,
-            Self::Error(_) => 3,
-            Self::Blank => 4,
-        }
-    }
-
-    fn cmp(&self, o: &Self) -> Ordering {
-        match (self, o) {
-            (Self::Number(a), Self::Number(b)) => f64::from_bits(*a).total_cmp(&f64::from_bits(*b)),
-            (Self::Text(a), Self::Text(b)) => text_cmp(a, b),
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-            (Self::Error(a), Self::Error(b)) => a.code().cmp(&b.code()),
-            _ => self.rank().cmp(&o.rank()),
-        }
-    }
-}
-
-/// What has been counted so far of one field in one place.
-#[derive(Debug, Clone, Copy)]
-struct Tally {
-    filled: u64,
-    numbers: u64,
-    sum: f64,
-    product: f64,
-    min: f64,
-    max: f64,
-    mean: f64,
-    squares: f64,
-    error: Option<ErrKind>,
-}
-
-impl Tally {
-    const NEW: Self = Self {
-        filled: 0,
-        numbers: 0,
-        sum: 0.0,
-        product: 1.0,
-        min: f64::INFINITY,
-        max: f64::NEG_INFINITY,
-        mean: 0.0,
-        squares: 0.0,
-        error: None,
-    };
-
-    fn add(&mut self, v: &Value) {
-        match v {
-            Value::Empty => return,
-            Value::Num(n) => {
-                self.numbers += 1;
-                self.sum += n;
-                self.product *= n;
-                self.min = self.min.min(*n);
-                self.max = self.max.max(*n);
-                let off = n - self.mean;
-                self.mean += off / self.numbers as f64;
-                self.squares += off * (n - self.mean);
-            }
-            Value::Err(e) => {
-                self.error.get_or_insert(*e);
-            }
-            _ => {}
-        }
-        self.filled += 1;
-    }
-
-    /// The result. `None` where nothing was counted.
-    fn result(&self, f: PivotFunction) -> Option<Content> {
-        use PivotFunction as F;
-        if self.filled == 0 {
-            return None;
-        }
-        let n = self.numbers as f64;
-        let number = match (f, self.error) {
-            (F::Count, _) => self.filled as f64,
-            (F::CountNumbers, _) => n,
-            (_, Some(e)) => return Some(Content::Error(e)),
-            (F::Sum, _) => self.sum,
-            (F::Max | F::Min | F::Product, _) if self.numbers == 0 => 0.0,
-            (F::Max, _) => self.max,
-            (F::Min, _) => self.min,
-            (F::Product, _) => self.product,
-            (F::Average | F::StdDevP | F::VarP, _) if self.numbers == 0 => {
-                return Some(Content::Error(ErrKind::Div0));
-            }
-            (F::StdDev | F::Var, _) if self.numbers < 2 => {
-                return Some(Content::Error(ErrKind::Div0));
-            }
-            (F::Average, _) => self.sum / n,
-            (F::StdDev, _) => (self.squares / (n - 1.0)).max(0.0).sqrt(),
-            (F::StdDevP, _) => (self.squares / n).max(0.0).sqrt(),
-            (F::Var, _) => self.squares / (n - 1.0),
-            (F::VarP, _) => self.squares / n,
-        };
-        Some(if number.is_finite() {
-            Content::Number(number)
-        } else {
-            Content::Error(ErrKind::Num)
-        })
-    }
 }
 
 /// The labels of some fields, and the groups they make.
@@ -380,14 +263,7 @@ impl Builder<'_> {
 
     /// The label of a cell of a source.
     pub(super) fn label(&self, sheet: usize, row: u32, col: u32) -> Option<Label> {
-        Some(match self.plan_value(sheet, row, col)? {
-            Value::Num(n) => Label::Number(if n == 0.0 { 0 } else { n.to_bits() }),
-            Value::Text(t) if t.is_empty() => Label::Blank,
-            Value::Text(t) => Label::Text(t.to_lowercase()),
-            Value::Bool(b) => Label::Bool(b),
-            Value::Err(e) => Label::Error(e),
-            _ => Label::Blank,
-        })
+        Some(Label::of(&self.plan_value(sheet, row, col)?))
     }
 
     fn axis(&self, p: &PlanPivot, fields: &[String], last: u32) -> Option<Axis> {
@@ -421,7 +297,7 @@ impl Builder<'_> {
                 mine.push(i);
             }
             let mut order: Vec<u32> = (0..list.len() as u32).collect();
-            order.sort_by(|a, b| list[*a as usize].0.cmp(&list[*b as usize].0));
+            order.sort_by(|a, b| list[*a as usize].0.order(&list[*b as usize].0));
             let mut place = vec![0u32; list.len()];
             for (to, from) in order.iter().enumerate() {
                 place[*from as usize] = to as u32;
@@ -687,7 +563,12 @@ impl Builder<'_> {
                     continue;
                 };
                 for (j, v) in p.values.iter().enumerate() {
-                    if let Some(content) = t[j].result(v.function) {
+                    if let Some(number) = t[j].result(v.function) {
+                        let content = match number {
+                            Value::Num(n) => Content::Number(n),
+                            Value::Err(e) => Content::Error(e),
+                            _ => Content::Blank,
+                        };
                         let col = first + (c * n + j) as u32;
                         out.push((row, col, content, v.format.clone(), 0));
                     }
@@ -800,7 +681,7 @@ impl Builder<'_> {
                     "{} formula(s) read cells of a pivot table, such as {place}; Excel calculates them when the file is opened",
                     readers.len()
                 ),
-                Some("to have the result in the file, read the source with SUMIFS and the like".into()),
+                Some("to have the result in the file, ask with GETPIVOTDATA, or read the source with SUMIFS and the like".into()),
             );
         }
     }

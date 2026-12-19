@@ -3413,6 +3413,11 @@ impl Builder<'_> {
         // What reads a pivot table is not known, and no filter may take it
         // for the empty cells it was calculated with.
         self.plan_pivots();
+        // Now that they are known they can be asked.
+        if self.cx.count() == 0 && self.eng.asks_pivots() {
+            self.eng.recalculate();
+            self.plan_pivots();
+        }
 
         // Filters hide rows by what the cells give. Subtotals leave hidden
         // rows out, so they are calculated again.
