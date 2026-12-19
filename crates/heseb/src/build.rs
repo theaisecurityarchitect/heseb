@@ -858,6 +858,46 @@ impl Builder<'_> {
         s
     }
 
+    /// Gives the empty cells where a row and a column with a look cross both
+    /// looks. Excel shows that of the row alone.
+    fn crossings(&mut self) {
+        const MOST: usize = 200_000;
+        let cross = |s: usize| self.row_style[s].len() * self.col_style[s].len();
+        let all: usize = (0..self.sheets.len()).map(cross).sum();
+        if all > MOST {
+            self.warn(
+                "",
+                format!("rows and columns with a look cross in more than {MOST} cells; where these are empty they show the look of the row alone"),
+                Some("give the look to the cells, such as \"A1:D20\" under \"cells\"".into()),
+            );
+            return;
+        }
+        for si in 0..self.sheets.len() {
+            let mut rows: Vec<u32> = self.row_style[si].keys().copied().collect();
+            let mut cols: Vec<u32> = self.col_style[si].keys().copied().collect();
+            // In a fixed order, so that the file is always the same.
+            rows.sort_unstable();
+            cols.sort_unstable();
+            for &r in &rows {
+                let of_row = self.sheets[si].rows.get(&r).map_or(0, |r| r.style);
+                for &c in &cols {
+                    let style = self.context(si, r, c);
+                    let cells = &mut self.sheets[si].cells;
+                    if style != of_row && cells.get(&(r, c)).is_none() {
+                        cells.insert(
+                            (r, c),
+                            PlanCell {
+                                content: Content::Blank,
+                                style,
+                                extra: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn with_format(&mut self, style: u32, name: &'static str) -> u32 {
         if self.styles[style as usize].format.is_some() {
             return style;
@@ -1682,6 +1722,12 @@ impl Builder<'_> {
         for si in 0..wb.sheets.len() {
             self.sheet_merges(si);
         }
+        for (data, s) in self.eng.sheets.iter_mut().zip(&self.sheets) {
+            // With more of them nothing is written anyway.
+            if s.merges.iter().map(Range::area).sum::<u64>() <= self.limits.cells {
+                data.merge(&s.merges);
+            }
+        }
         self.formulas();
         for si in 0..wb.sheets.len() {
             self.sheet_charts(si);
@@ -1696,6 +1742,7 @@ impl Builder<'_> {
         for si in 0..wb.sheets.len() {
             self.widths(si);
         }
+        self.crossings();
 
         let active = match &wb.active {
             None => wb

@@ -71,9 +71,33 @@ pub struct SheetData {
     /// The rows that are not shown, and whether a filter hides them.
     /// `SUBTOTAL` and `AGGREGATE` leave such rows out.
     pub hidden_rows: HashMap<u32, bool>,
+    /// The rows of merged ranges, by column and in rising order. No formula
+    /// may fill one of their cells.
+    merged: HashMap<u32, Vec<(u32, u32)>>,
 }
 
 impl SheetData {
+    /// Notes the merged ranges, of which none overlaps another.
+    pub fn merge(&mut self, merges: &[Range]) {
+        for m in merges {
+            for col in m.c1..=m.c2 {
+                self.merged.entry(col).or_default().push((m.r1, m.r2));
+            }
+        }
+        for rows in self.merged.values_mut() {
+            rows.sort_unstable();
+        }
+    }
+
+    /// Whether a range has a cell of a merged one.
+    fn meets_merged(&self, r: &Range) -> bool {
+        !self.merged.is_empty()
+            && (r.c1..=r.c2).filter_map(|c| self.merged.get(&c)).any(|m| {
+                let after = m.partition_point(|m| m.1 < r.r1);
+                m.get(after).is_some_and(|m| m.0 <= r.r2)
+            })
+    }
+
     /// Notes a formula that may fill cells and is not calculated yet.
     fn wait(&mut self, cell: CellRef, f: u32) {
         let rows = self.pending_spills.entry(cell.col).or_default();
@@ -938,7 +962,7 @@ impl Engine {
                 };
                 let fits = range.r2 < MAX_ROWS && range.c2 < MAX_COLS && {
                     let s = &self.sheets[sheet];
-                    let mut free = true;
+                    let mut free = !s.meets_merged(&range);
                     'scan: for (&col, rows) in s.cols.range(range.c1..=range.c2) {
                         for (&row, _) in rows.range(range.r1..=range.r2) {
                             if (row, col) != (cell.row, cell.col) {

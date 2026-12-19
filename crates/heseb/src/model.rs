@@ -1522,7 +1522,7 @@ impl Decode for DataSet {
                                 cx.index(i, |cx| {
                                     cx.error(
                                         format!("the rows of the data leave out too many columns: up to {MAX_GAPS} values may be missing before the last one of their row"),
-                                        Some("write null for a missing value only where needed, and put the keys that every row has first; or hand the data over as { columns, rows }".into()),
+                                        Some("the columns are in the order of the names in the first row, and then as they appear; hand the data over as { columns, rows }, with the columns that every row has first".into()),
                                     );
                                 });
                                 return None;

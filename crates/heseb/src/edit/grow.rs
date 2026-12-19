@@ -79,9 +79,9 @@ pub(super) struct Spot {
     say: bool,
     /// Whether one from a row down to the last, which is fixed, follows.
     tail: bool,
-    /// Whether it must not reach to the new end: there it would name the
-    /// cell it stands in.
-    own: bool,
+    /// The row of the formula, if it stands in the columns of the reference.
+    /// That must not come to name the cell it stands in.
+    own: Option<u32>,
     one: One,
 }
 
@@ -90,14 +90,14 @@ impl Spot {
         free: true,
         say: false,
         tail: false,
-        own: false,
+        own: None,
         one: One::Other,
     };
     const FIXED: Self = Self {
         free: false,
         say: true,
         tail: false,
-        own: false,
+        own: None,
         one: One::Other,
     };
 }
@@ -203,11 +203,17 @@ impl Growth {
     /// The rows a reference names after the table has grown. `None` if they
     /// stay the same. `sums` says that a function adds it up.
     fn rows(&self, a: &Area, spot: &Spot, sums: bool) -> Option<(u32, u32)> {
+        let (r1, r2) = self.new_rows(a, spot, sums)?;
+        let itself = a.kind == AreaKind::Range
+            && spot.own.is_some_and(|row| {
+                (r1..=r2).contains(&row) && !(a.range.r1..=a.range.r2).contains(&row)
+            });
+        (!itself).then_some((r1, r2))
+    }
+
+    fn new_rows(&self, a: &Area, spot: &Spot, sums: bool) -> Option<(u32, u32)> {
         let r = &a.range;
         let free = |fixed: bool| spot.free || fixed;
-        if spot.own && a.kind == AreaKind::Range && r.r2 == self.last {
-            return None;
-        }
         if self.tail(a) {
             return spot.tail.then_some((r.r1, r.r2 + self.by));
         }
@@ -406,6 +412,27 @@ struct Counts {
     wide: usize,
 }
 
+impl Counts {
+    fn add(&mut self, o: Self) {
+        self.beside += o.beside;
+        self.unread += o.unread;
+        self.loose += o.loose;
+        self.alone += o.alone;
+        self.wide += o.wide;
+    }
+
+    /// What has come since an earlier count.
+    const fn since(self, o: Self) -> Self {
+        Self {
+            beside: self.beside - o.beside,
+            unread: self.unread - o.unread,
+            loose: self.loose - o.loose,
+            alone: self.alone - o.alone,
+            wide: self.wide - o.wide,
+        }
+    }
+}
+
 /// Follows tables that grow, in everything that names cells by place.
 pub(super) struct Follow<'g> {
     growths: &'g [Growth],
@@ -466,24 +493,6 @@ impl<'g> Follow<'g> {
             height: Cell::new(1),
             first: Cell::new(None),
         }
-    }
-
-    /// The content of a new row, whose formula names cells as they stood
-    /// before. `key` is the cell it goes to.
-    fn adopt(&self, mut op: SetOp, key: Key) -> SetOp {
-        if self.by_sheet.is_empty() {
-            return op;
-        }
-        if let Body::Formula(e) = &op.body {
-            let spot = |g: &Growth, _: usize, a: &Area| Spot {
-                own: g.sheet == key.0 && a.range.c1 <= key.2 && a.range.c2 >= key.2,
-                ..Spot::FREE
-            };
-            if let Some(new) = self.expr(e, Some(key.0), false, &spot) {
-                op.body = Body::Formula(Arc::new(new));
-            }
-        }
-        op
     }
 
     /// What is known of a reference in the formula of a cell. `look` finds
@@ -1399,7 +1408,9 @@ impl Work<'_, '_> {
 
     /// Makes the tables longer, with the new rows still empty, and lets
     /// everything that names their cells follow.
-    pub(super) fn grow(&mut self, growths: &[Growth]) -> Result<(), String> {
+    /// `keep` says that instructions hold formulas, which are compared with
+    /// those of the file as they were.
+    pub(super) fn grow(&mut self, growths: &[Growth], keep: bool) -> Result<(), String> {
         let follow = Follow::growing(&self.book, growths, self.work);
         if follow.by_sheet.is_empty() {
             return Ok(());
@@ -1422,7 +1433,10 @@ impl Work<'_, '_> {
                 let part = self.book.sheets[si].part.clone();
                 let cells = sheet.cells.len();
                 self.book.pkg.write(&part, new.into_bytes());
-                self.sheets[si] = Some(self.book.sheet_again(si, cells)?);
+                let old = self.sheets[si].replace(self.book.sheet_again(si, cells)?);
+                if let Some(old) = old.filter(|_| keep) {
+                    self.before.insert(si, old);
+                }
             }
         }
         self.grow_names(&follow)?;
@@ -1439,63 +1453,100 @@ impl Work<'_, '_> {
         self.index_arrays()
     }
 
-    /// Lets the formulas of the instructions follow the tables as if they
-    /// had been in the file. They name cells as these stood before.
-    pub(super) fn adopt(&mut self, follow: &Follow<'_>) {
+    /// Lets formulas of the instructions follow the tables as if they had
+    /// been in the file: all so far, or after that those of the new rows.
+    /// They name cells as these stood before, and are compared with the
+    /// formulas next to them as those were before.
+    pub(super) fn adopt(&mut self, follow: &Follow<'_>, rows: bool) {
         if follow.by_sheet.is_empty() {
             return;
         }
         let mut new: Vec<(Key, Expr)> = Vec::new();
         let mut masters: Option<(usize, HashMap<u32, (CellRef, Option<Expr>)>)> = None;
-        for (&key, op) in &self.ops {
-            let (Body::Formula(e), Some(sheet)) = (&op.body, &self.sheets[key.0]) else {
+        let keys: Vec<Key> = if rows {
+            self.fresh.iter().copied().collect()
+        } else {
+            self.ops.keys().copied().collect()
+        };
+        for key in keys {
+            let Some(SetOp {
+                body: Body::Formula(e),
+                ..
+            }) = self.ops.get(&key)
+            else {
                 continue;
             };
-            let si = key.0;
+            let (si, row, col) = key;
+            let Some(sheet) = self.before.get(&si).or(self.sheets[si].as_ref()) else {
+                continue;
+            };
             if masters.as_ref().is_none_or(|m| m.0 != si) {
                 masters = Some((si, shared_formulas(sheet)));
             }
             let masters = masters.as_ref().map(|m| &m.1);
-            // The references of the formulas next to it, and whether such a
-            // formula stood in the file. Then it has followed already.
-            type Others = Vec<(Way, Option<(Vec<Area>, bool)>)>;
-            let next: RefCell<Others> = RefCell::new(Vec::new());
+            let size = |e: &Expr| {
+                let mut n = 0u64;
+                e.walk(|_| n += 1);
+                n
+            };
+            // The same references in a formula next to it. `None` goes on to
+            // the next cell.
+            let there = |row: u32, col: u32| -> Option<Option<Vec<Area>>> {
+                let k = (si, row, col);
+                if let Some(op) = self.ops.get(&k) {
+                    // One that was carried on into a new row says nothing.
+                    if op.look.is_some() && !self.fresh.contains(&k) {
+                        return None;
+                    }
+                    let Body::Formula(now) = &op.body else {
+                        return None;
+                    };
+                    let o = self.said.get(&k).unwrap_or(now);
+                    follow.spend(size(e) + size(o));
+                    return Some(alike(e, o));
+                }
+                // Where the cell stood.
+                let mut from = row;
+                for g in follow.at(si).iter().map(|g| &follow.growths[*g]) {
+                    if row > g.last && row <= g.bottom() && col >= g.old.c1 && col <= g.old.c2 {
+                        if !(g.totals() && row == g.bottom()) {
+                            return None;
+                        }
+                        from = g.old.r2;
+                    }
+                }
+                let o = sheet.cell(from, col)?;
+                o.formula.as_ref()?;
+                let o = formula_of(o, masters?);
+                // It was read or copied for this.
+                follow.spend(size(e) + 4 * o.as_ref().map_or(1, size));
+                Some(o.and_then(|o| alike(e, &o)))
+            };
+            let next: RefCell<Vec<(Way, Option<Vec<Area>>)>> = RefCell::new(Vec::new());
             let spot = |g: &Growth, i: usize, a: &Area| {
+                if rows && g.sheet == si && own_run(a, row) {
+                    return Spot {
+                        free: false,
+                        ..Spot::FREE
+                    };
+                }
                 let mut next = next.borrow_mut();
                 let mut look = |way: Way| {
                     if !next.iter().any(|n| n.0 == way) {
-                        let mut nodes = 0u64;
-                        e.walk(|_| nodes += 1);
                         let other = way
-                            .cells(key.1, key.2)
-                            .take_while(|_| follow.spend(nodes))
-                            .find_map(|(row, col)| match self.ops.get(&(si, row, col)) {
-                                Some(SetOp {
-                                    body: Body::Formula(o),
-                                    ..
-                                }) => Some((alike(e, o), false)),
-                                Some(_) => None,
-                                None => {
-                                    let o = sheet.cell(row, col)?;
-                                    o.formula.as_ref()?;
-                                    let o = formula_of(o, masters?);
-                                    Some((o.and_then(|o| alike(e, &o)), true))
-                                }
-                            });
-                        next.push((way, other.and_then(|(o, file)| Some((o?, file)))));
+                            .cells(row, col)
+                            .take_while(|_| follow.spend(1))
+                            .find_map(|(row, col)| there(row, col));
+                        next.push((way, other.flatten()));
                     }
-                    let found = next.iter().find(|n| n.0 == way)?.1.as_ref()?;
-                    let mut o = *found.0.get(i)?;
-                    if found.1 && o.range.r2 > g.old.r2 {
-                        if o.range.r2 == g.last + g.by {
-                            o.range.r2 = g.last;
-                        } else if o.range.r2 == g.bottom() {
-                            o.range.r2 = g.old.r2;
-                        }
-                    }
-                    Some(o)
+                    let found = next.iter().find(|n| n.0 == way);
+                    found.and_then(|n| n.1.as_ref()?.get(i).copied())
                 };
-                follow.spot(g, a, key, &mut look)
+                let inside = g.sheet == si && a.range.c1 <= col && a.range.c2 >= col;
+                Spot {
+                    own: inside.then_some(row),
+                    ..follow.spot(g, a, key, &mut look)
+                }
             };
             if let Some(e) = follow.expr(e, Some(si), false, &spot) {
                 new.push((key, e));
@@ -1506,8 +1557,15 @@ impl Work<'_, '_> {
         }
         for (key, e) in new {
             if let Some(op) = self.ops.get_mut(&key) {
-                op.body = Body::Formula(Arc::new(e));
+                let old = std::mem::replace(&mut op.body, Body::Formula(Arc::new(e)));
+                if let (Body::Formula(old), false) = (old, rows) {
+                    self.said.insert(key, old);
+                }
             }
+        }
+        if rows {
+            self.before.clear();
+            self.said.clear();
         }
     }
 
@@ -1573,7 +1631,6 @@ impl Work<'_, '_> {
         rows: &[EditRow],
         from: Option<&str>,
         styles: &mut StyleBook,
-        follow: &Follow<'_>,
     ) -> Result<(), String> {
         let columns = self.book.tables[g.table].columns.clone();
         let calculated = self.book.tables[g.table].calculated.clone();
@@ -1621,6 +1678,10 @@ impl Work<'_, '_> {
             for (ci, calculated) in calculated.iter().enumerate() {
                 let col = g.old.c1 + ci as u32;
                 looks.push(sheet.cell(g.last, col).and_then(|c| c.style));
+                if let Some(f) = self.set_formula(g, col, calculated.is_some(), &name, &read) {
+                    formulas.push(Some(f));
+                    continue;
+                }
                 let of_cell = last[ci].and_then(|c| {
                     let f = c.formula.as_ref()?;
                     let e = read(c)?;
@@ -1638,11 +1699,11 @@ impl Work<'_, '_> {
                         expr: e,
                         row: c.row,
                         keep,
-                        source: Source {
+                        source: Some(Source {
                             cell: Some((g.sheet, c.row, c.col)),
                             array,
                             more,
-                        },
+                        }),
                     })
                 });
                 formulas.push(of_cell.or_else(|| {
@@ -1653,11 +1714,11 @@ impl Work<'_, '_> {
                         expr: e,
                         row: g.last,
                         keep: Vec::new(),
-                        source: Source {
+                        source: Some(Source {
                             cell: None,
                             array: false,
                             more: None,
-                        },
+                        }),
                     })
                 }));
             }
@@ -1751,9 +1812,12 @@ impl Work<'_, '_> {
                             continue;
                         };
                         if let Some(ins) = &self.inserted {
-                            op = ins.adopt(op, g.sheet);
+                            let old = op.clone();
+                            op = keep_runs(ins.adopt(op, g.sheet), &old, at);
                         }
-                        op = follow.adopt(op, key);
+                        if matches!(op.body, Body::Formula(_)) {
+                            self.fresh.insert(key);
+                        }
                         // In a column of dates a text that is a date is one.
                         if let (Shows::Dates | Shows::Times, Body::Value(Value::Text(t))) =
                             (shows[ci], &op.body)
@@ -1800,7 +1864,7 @@ impl Work<'_, '_> {
                             match f.down(i64::from(at) - i64::from(f.row)) {
                                 Some(e) => {
                                     op.body = Body::Formula(Arc::new(e));
-                                    op.from = Some(f.source);
+                                    op.from = f.source;
                                 }
                                 None => {
                                     let message = format!(
@@ -1827,6 +1891,41 @@ impl Work<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// The formula that the instructions set in the last row of data of a
+    /// column. In a calculated column it counts if they set one in every row:
+    /// a single one is an exception.
+    fn set_formula(
+        &self,
+        g: &Growth,
+        col: u32,
+        calculated: bool,
+        name: &str,
+        read: &dyn Fn(&CellIx) -> Option<Expr>,
+    ) -> Option<Carried> {
+        let set = |row: u32| match &self.ops.get(&(g.sheet, row, col))?.body {
+            Body::Formula(e) => Some(e),
+            _ => None,
+        };
+        let e = set(g.last)?;
+        if calculated && !(g.first..=g.last).all(|row| set(row).is_some()) {
+            return None;
+        }
+        let by = neighbour(g, g.last);
+        let other = by.and_then(|by| {
+            let row = (i64::from(g.last) + by) as u32;
+            match self.ops.get(&(g.sheet, row, col)) {
+                Some(_) => alike(e, set(row)?),
+                None => alike(e, &read(self.sheets[g.sheet].as_ref()?.cell(row, col)?)?),
+            }
+        });
+        Some(Carried {
+            expr: (**e).clone(),
+            row: g.last,
+            keep: kept_places(e, g, name, other.as_deref(), by.unwrap_or(-1)),
+            source: None,
+        })
     }
 
     /// A table with rows has no row waiting for its first content.
@@ -2150,7 +2249,8 @@ struct Carried {
     row: u32,
     /// Which of its references name the same cells in every row.
     keep: Vec<bool>,
-    source: Source,
+    /// `None` for one that the instructions set.
+    source: Option<Source>,
 }
 
 impl Carried {
@@ -2208,6 +2308,40 @@ fn kept_places(e: &Expr, g: &Growth, sheet: &str, other: Option<&[Area]>, by: i6
         out.push(keep);
     });
     out
+}
+
+/// Whether a range in a new row goes from a fixed row down to the own one, as
+/// a running total does. It means the rows as they stand in the end.
+const fn own_run(a: &Area, row: u32) -> bool {
+    matches!(a.kind, AreaKind::Range)
+        && a.abs[1]
+        && !a.abs[3]
+        && a.range.r2 == row
+        && a.range.r1 < row
+}
+
+/// The content of a new row after rows were put in, with its running totals
+/// as they were in `old`.
+fn keep_runs(mut op: SetOp, old: &SetOp, row: u32) -> SetOp {
+    if let (Body::Formula(new), Body::Formula(old)) = (&mut op.body, &old.body) {
+        let mut runs: Vec<Option<Area>> = Vec::new();
+        old.walk(|e| {
+            if let Expr::Ref(r) = e {
+                runs.push(Some(r.area).filter(|a| r.sheet.is_none() && own_run(a, row)));
+            }
+        });
+        if runs.iter().any(Option::is_some) {
+            let mut runs = runs.into_iter();
+            Arc::make_mut(new).walk_mut(&mut |e| {
+                if let Expr::Ref(r) = e {
+                    if let Some(a) = runs.next().flatten() {
+                        r.area = a;
+                    }
+                }
+            });
+        }
+    }
+    op
 }
 
 /// The formula of a cell as it stands there.
@@ -2509,6 +2643,8 @@ fn sheet_writes(
     };
     // Cells share a formula only as long as it is the same for all.
     let mut apart: HashSet<u32> = HashSet::new();
+    // What is to be said of the groups that stay together.
+    let mut together: HashMap<u32, Counts> = HashMap::new();
     let mut new: BTreeMap<(u32, u32), Expr> = BTreeMap::new();
     for c in sheet.cells.iter().filter(|c| c.formula.is_some()) {
         let group = group(c);
@@ -2521,15 +2657,22 @@ fn sheet_writes(
             Some(g) if e.is_some() || moves(c).is_some() => {
                 // It is looked at again with the rest of its group.
                 follow.counts.set(counts);
+                together.remove(&g);
                 apart.insert(g);
+            }
+            Some(g) => {
+                let more = follow.counts.replace(counts).since(counts);
+                together.entry(g).or_default().add(more);
             }
             None => {
                 if let Some(e) = e {
                     new.insert((c.row, c.col), e);
                 }
             }
-            _ => {}
         }
+    }
+    for more in together.into_values() {
+        follow.count(|c| c.add(more));
     }
     if apart
         .iter()

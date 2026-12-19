@@ -76,7 +76,7 @@ have them.
 | `freeze` | The first cell that scrolls: `"A2"` keeps the first row in place. |
 | `split` | The first cell after a split of the window, such as `"A20"` or `{ "rows": 19 }`: both parts scroll on their own. Not together with `freeze`. |
 | `zoom`, `gridlines`, `show_zeros`, `tab_color`, `hidden`, `right_to_left` | How the sheet is shown. `hidden` is `true`, `false` or `"very"`. |
-| `style` and style properties | The look of every cell of the sheet. |
+| `style` and style properties | The look of every cell with content, and under that of the rows and columns that have a look. To colour empty cells as well, give the look to columns, such as `"A:Z"`. |
 
 ### Rows
 

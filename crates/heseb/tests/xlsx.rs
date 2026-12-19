@@ -2416,3 +2416,40 @@ fn a_cell_can_be_plain_in_a_row_or_column_with_a_look() {
         }
     }
 }
+
+#[test]
+fn merged_cells_stand_in_the_way_of_a_spill() {
+    for (merge, value) in [("A4:C4", "#SPILL!"), ("D2:E9", "21")] {
+        let json = format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "cells": {{ "B2": {{ "formula": "=SEQUENCE(3,2)" }}, "H1": {{ "formula": "=SUM(B2:C4)" }} }}, "merge": ["{merge}"] }}] }}"#
+        );
+        let plan = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+        let sum = &plan.sheets[0].cells[&(0, 7)].content;
+        assert!(
+            format!("{sum:?}").contains(if value == "21" { "21" } else { "Spill" }),
+            "{sum:?}"
+        );
+        assert_eq!(
+            plan.warnings.is_empty(),
+            value == "21",
+            "{:?}",
+            plan.warnings
+        );
+    }
+}
+
+#[test]
+fn looks_of_rows_and_columns_meet_in_empty_cells() {
+    let json = r##"{ "heseb": 1, "sheets": [{ "name": "S", "columns": { "A:C": { "fill": "#ffff00" } }, "rows": [{ "bold": true, "cells": ["x"] }, ["y"]] }] }"##;
+    let parts = render(json);
+    let sheet = &parts["xl/worksheets/sheet1.xml"];
+    let look = |at: &str| {
+        cell(sheet, at)
+            .split_once(" s=\"")
+            .map(|s| s.1.split_once('"').unwrap().0.to_owned())
+    };
+    assert!(look("A1").is_some());
+    assert_eq!(look("A1"), look("B1"));
+    assert_eq!(look("A1"), look("C1"));
+    assert!(!sheet.contains("r=\"B2\""));
+}

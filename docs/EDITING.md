@@ -118,7 +118,8 @@ Columns the table does not have are left out without a word.
   hold nothing but formulas are filled first, so a template may have a table
   with one empty row.
 - New cells look as those of the last row of data. Where that row has a
-  formula, the new rows carry it on. In a column of dates, a text such as
+  formula, the new rows carry it on; a formula that the same instructions set
+  there counts, in a calculated column only if they set one in every row. In a column of dates, a text such as
   `"2026-01-31"` becomes a date; in a column of times, one such as `"14:30"`
   becomes a time.
 - The totals row moves down.
@@ -165,8 +166,10 @@ The places in the instructions are always those of the file as it was handed
 in: `"A12"` is the cell that was in A12, wherever it stands afterwards. The
 same holds for the cells their formulas name: they follow the tables as if
 they had been in the file, and a list of running totals is known by its
-neighbours in the file and in the instructions. Only a range in a new row that
-would come to name its own cell stays as it is. So `=B5` means the totals if those were in B5, also
+neighbours in the file and in the instructions. Two things are special in a
+new row: a range from a fixed row down to the own one, such as `B$2:B7` in the
+new row 7, means the rows as they stand in the end; and a range that would
+come to name its own cell stays as it is. So `=B5` means the totals if those were in B5, also
 in a new row that takes their place; there `[@Price]` names a cell of the own
 row.
 

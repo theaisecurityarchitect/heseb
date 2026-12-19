@@ -13,7 +13,7 @@
 //! calculates everything when it opens the file. A formula the file has no
 //! result for cannot be compared; Heseb calculates it and says so.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -324,6 +324,14 @@ struct Work<'a, 'l> {
     bytes: usize,
     /// The rows put into sheets to make room.
     inserted: Option<insert::Inserts>,
+    /// The sheets as they were before their tables grew, as long as the
+    /// formulas of the instructions are compared with theirs.
+    before: HashMap<usize, SheetIndex>,
+    /// Formulas of the instructions as they were given, where they have
+    /// followed a table.
+    said: HashMap<Key, Arc<Expr>>,
+    /// The cells of new rows that were given a formula.
+    fresh: BTreeSet<Key>,
 }
 
 /// The formulas that groups of cells of a sheet share: where each stands
@@ -1565,6 +1573,9 @@ pub fn edit_with_data(
         work: 0,
         bytes: 0,
         inserted: None,
+        before: HashMap::new(),
+        said: HashMap::new(),
+        fresh: BTreeSet::new(),
     };
     if let Some(now) = &edit.now {
         match date::parse_iso(now) {
@@ -1624,7 +1635,11 @@ pub fn edit_with_data(
         } else if w.has_formulas() {
             earlier = Some(w.earlier(&growths));
         }
-        w.grow(&growths).map_err(Error::Input)?;
+        // Any content may be a formula.
+        let keep = !edit.cells.is_empty()
+            || !edit.names.is_empty()
+            || edit.tables.values().any(|t| !t.add.is_empty());
+        w.grow(&growths, keep).map_err(Error::Input)?;
     } else if !w.problems.is_empty() {
         growths.clear();
     }
@@ -1815,16 +1830,17 @@ pub fn edit_with_data(
             }
         }
     }
-    w.adopt(&follow);
+    w.adopt(&follow, false);
     let mut style_book = styles::StyleBook::new();
     let mut rows_added = 0usize;
     for g in &growths {
         let change = &edit.tables[&g.key];
         let rows = &change.add;
         rows_added += rows.len();
-        w.fill(g, rows, change.from.as_deref(), &mut style_book, &follow)
+        w.fill(g, rows, change.from.as_deref(), &mut style_book)
             .map_err(Error::Input)?;
     }
+    w.adopt(&follow, true);
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
     }

@@ -2001,3 +2001,112 @@ fn rows_put_in_between_two_blocks_tear_no_rule() {
         );
     }
 }
+
+#[test]
+fn one_new_row_is_enough_for_lists_to_follow() {
+    let change_one = |file: &str, cells: &str| {
+        let json = format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{ "name": "T", "at": "A1", "columns": [{{ "name": "k" }}, {{ "name": "n", "total": "sum" }}], "rows": [["a", 5], ["b", 2], ["c", 1], ["d", 2]] }}], "cells": {{ {file} }} }}] }}"#
+        );
+        let book = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+        let edit = format!(
+            r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [["e", 10]] }} }}, "cells": {{ "S": {{ {cells} }} }} }}"#
+        );
+        let done = change(&book.xlsx, &edit);
+        text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml")
+    };
+    let s = change_one(
+        r#""G12": { "formula": "=SUM(B$2:B5)" }, "F2:F4": { "formula": "=SUM(B2:B$5)" }"#,
+        r#""G13": { "formula": "=SUM(B$2:B5)" }, "F5": { "formula": "=SUM(B5:B$5)" }"#,
+    );
+    for (at, f, v) in [
+        ("G12", "SUM(B$2:B6)", 20),
+        ("G13", "SUM(B$2:B6)", 20),
+        ("F4", "SUM(B4:B$6)", 13),
+        ("F5", "SUM(B5:B$6)", 12),
+    ] {
+        let c = cell(&s, at);
+        assert!(c.contains(&format!("<f>{f}</f><v>{v}</v>")), "{at}: {c}");
+    }
+}
+
+#[test]
+fn formulas_of_new_rows_follow_by_their_neighbours() {
+    let book = |total: &str, below: &str| {
+        let json = format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [
+            {{ "name": "T", "at": "A1", "columns": [{{ "name": "k" }}, {{ "name": "n" {total} }}, {{ "name": "run" }}], "rows": [["a", 1], ["b", 2]] }},
+            {{ "name": "U", "at": "A30", "columns": [{{ "name": "k" }}, {{ "name": "n" }}], "rows": [["x", 1]] }}],
+            "cells": {{ "H1": 1 {below} }} }}] }}"#
+        );
+        let r = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+        r.xlsx
+    };
+    let is = |s: &str, at: &str, want: &str| {
+        let c = cell(s, at);
+        assert!(c.contains(want), "{at}: {c}");
+    };
+    let sum = r#", "total": "sum""#;
+    // Alone, with totals that move, and with rows put in.
+    for (total, below) in [("", ""), (sum, ""), (sum, r#", "A6": "x""#)] {
+        let file = book(total, below);
+        let run = |r: u32| format!(r#"{{ "formula": "=SUM(B$2:B{r})" }}"#);
+        let add = format!(
+            r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [["c", 10, {}], ["d", 20, {}], ["e", 30, {}]] }} }} }}"#,
+            run(4),
+            run(5),
+            run(6)
+        );
+        let s = text(
+            &unzip(&change(&file, &add).xlsx),
+            "xl/worksheets/sheet1.xml",
+        );
+        is(&s, "C4", "<f>SUM(B$2:B4)</f><v>13</v>");
+        is(&s, "C5", "<f>SUM(B$2:B5)</f><v>33</v>");
+        is(&s, "C6", "<f>SUM(B$2:B6)</f><v>63</v>");
+    }
+    // A new row of another table follows as well.
+    let add = r#"{ "heseb": 1, "tables": { "T": { "add": [["c", 10], ["d", 20]] }, "U": { "add": [["sum", { "formula": "=SUM($B$2:$B$3)" }]] } } }"#;
+    let s = text(
+        &unzip(&change(&book("", ""), add).xlsx),
+        "xl/worksheets/sheet1.xml",
+    );
+    is(&s, "B32", "<f>SUM($B$2:$B$5)</f><v>33</v>");
+    // What is left, alone.
+    let add = r#"{ "heseb": 1, "tables": { "T": { "add": [["c", 10, { "formula": "=SUM(B3:B$3)" }]] } } }"#;
+    let done = change(&book("", ""), add);
+    assert!(warned(&done, "reference"), "{:?}", done.warnings);
+}
+
+#[test]
+fn new_rows_carry_on_the_formula_the_instructions_set() {
+    let json = r#"{ "heseb": 1, "sheets": [{ "name": "S", "tables": [{ "name": "T", "at": "A1", "columns": [{ "name": "k" }, { "name": "n", "total": "sum" }, { "name": "m", "formula": "=B2*2" }, { "name": "s" }], "rows": [["a", 1], ["b", 2]] }] }] }"#;
+    let book = heseb::render(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    for (cells, want) in [
+        (
+            r#""C2:C3": { "formula": "=B2*3" }"#,
+            [("C4", "B4*3"), ("C5", "B5*3")],
+        ),
+        // One exception is none for the column.
+        (
+            r#""C3": { "formula": "=B3*3" }"#,
+            [("C3", "B3*3"), ("C4", "B4*2")],
+        ),
+        (
+            r#""D2": { "formula": "=B2/B4" }, "D3": { "formula": "=B3/B4" }"#,
+            [("D3", "B3/B6"), ("D5", "B5/B6")],
+        ),
+    ] {
+        let add = format!(
+            r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [["c", 3], ["d", 4]] }} }}, "cells": {{ "S": {{ {cells} }} }} }}"#
+        );
+        let s = text(
+            &unzip(&change(&book.xlsx, &add).xlsx),
+            "xl/worksheets/sheet1.xml",
+        );
+        for (at, f) in want {
+            let c = cell(&s, at);
+            assert!(c.contains(&format!("<f>{f}</f>")), "{cells}: {at}: {c}");
+        }
+    }
+}
