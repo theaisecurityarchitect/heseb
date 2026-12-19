@@ -28,6 +28,8 @@ const MAX_DEPTH: usize = 40;
 const MAX_PROGRAM: usize = 50_000;
 /// How many places to return to are kept.
 const MAX_STACK: usize = 1_000_000;
+/// How many places of groups are kept for all matches together.
+const MAX_KEPT: usize = 1_000_000;
 /// How often a pattern may repeat something by number.
 const MAX_REPEAT: u32 = 65_535;
 
@@ -38,6 +40,7 @@ enum Kind {
     Space,
     Horizontal,
     Vertical,
+    Blank,
     Alpha,
     Alnum,
     Upper,
@@ -77,7 +80,10 @@ impl Kind {
                 || ('\u{2030}'..='\u{203e}').contains(&c)
                 || ('\u{20a0}'..='\u{20cf}').contains(&c);
             let no = match self {
-                Self::Digit | Self::Xdigit => plain || !c.is_numeric(),
+                Self::Digit => plain || !c.is_numeric(),
+                // Signs of double width count in newer versions.
+                Self::Xdigit => !('\u{ff10}'..='\u{ff46}').contains(&c) && !c.is_numeric(),
+                Self::Blank => Self::Horizontal.holds(c) == Ok(false),
                 Self::Word | Self::Alpha | Self::Alnum | Self::Upper | Self::Lower => {
                     plain && !c.is_alphanumeric()
                 }
@@ -95,6 +101,7 @@ impl Kind {
             Self::Digit => c.is_ascii_digit(),
             Self::Word => c.is_ascii_alphanumeric() || c == '_',
             Self::Space => matches!(c, ' ' | '\t'..='\r'),
+            Self::Blank => matches!(c, ' ' | '\t'),
             Self::Alpha => c.is_ascii_alphabetic(),
             Self::Alnum => c.is_ascii_alphanumeric(),
             Self::Upper => c.is_ascii_uppercase(),
@@ -139,6 +146,21 @@ fn variants(c: char) -> Vec<char> {
     out
 }
 
+/// One spelling that stands for all of a letter.
+fn folded(c: char) -> char {
+    let single = |mut it: Box<dyn Iterator<Item = char>>| match (it.next(), it.next()) {
+        (Some(x), None) => Some(x),
+        _ => None,
+    };
+    let up = single(Box::new(c.to_uppercase())).unwrap_or(c);
+    single(Box::new(up.to_lowercase())).unwrap_or(up)
+}
+
+/// Whether a character beyond ASCII has an upper and a lower case.
+fn cased(c: char) -> bool {
+    !c.is_ascii() && (c.is_lowercase() || c.is_uppercase() || !variants(c).is_empty())
+}
+
 /// Whether two characters are the same, with or without regard to case.
 fn same(a: char, b: char, fold: bool) -> Res<bool> {
     if a == b {
@@ -150,7 +172,7 @@ fn same(a: char, b: char, fold: bool) -> Res<bool> {
     if a.is_ascii() && b.is_ascii() {
         return Ok(a.eq_ignore_ascii_case(&b));
     }
-    if variants(a).contains(&b) || variants(b).contains(&a) {
+    if folded(a) == folded(b) {
         return unsure(&format!(
             "whether \"{a}\" and \"{b}\" are the same without regard to case depends on how Excel is set up"
         ));
@@ -168,40 +190,74 @@ enum Item {
 struct Set {
     not: bool,
     fold: bool,
-    items: Vec<Item>,
+    /// What it names one by one, in order and without overlaps.
+    ranges: Vec<(char, char)>,
+    kinds: Vec<(Kind, bool)>,
+    /// Whether it names characters beyond ASCII.
+    wide: bool,
+    /// The steps that asking it counts as.
+    cost: u64,
 }
 
 impl Set {
-    fn has(&self, c: char) -> Res<bool> {
-        let within = |c: char| {
-            self.items
-                .iter()
-                .any(|i| matches!(i, Item::Range(a, b) if (*a..=*b).contains(&c)))
-        };
-        let mut found = within(c);
-        if !found && self.fold {
-            for v in variants(c) {
-                if within(v) {
-                    if !(c.is_ascii() && v.is_ascii()) {
-                        same(c, v, true)?;
-                    }
-                    found = true;
-                    break;
-                }
+    fn new(not: bool, fold: bool, items: Vec<Item>) -> Self {
+        let mut ranges = Vec::new();
+        let mut kinds = Vec::new();
+        for i in items {
+            match i {
+                Item::Range(a, b) => ranges.push((a, b)),
+                Item::Kind(k, n) if !kinds.contains(&(k, n)) => kinds.push((k, n)),
+                Item::Kind(..) => {}
             }
         }
-        if !found {
-            for i in &self.items {
-                if let Item::Kind(k, not) = i {
-                    if k.holds(c)? != *not {
-                        found = true;
+        ranges.sort_unstable();
+        let mut merged: Vec<(char, char)> = Vec::new();
+        for (a, b) in ranges {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        Self {
+            not,
+            fold,
+            wide: merged.last().is_some_and(|r| !r.1.is_ascii()),
+            cost: 1 + kinds.len() as u64 / 4 + u64::from(fold) * 2,
+            ranges: merged,
+            kinds,
+        }
+    }
+
+    fn names(&self, c: char) -> bool {
+        let after = self.ranges.partition_point(|r| r.0 <= c);
+        after > 0 && c <= self.ranges[after - 1].1
+    }
+
+    fn has(&self, c: char) -> Res<bool> {
+        let mut found = self.names(c);
+        if !found && self.fold {
+            if c.is_ascii() && !self.wide {
+                found = self.names(c.to_ascii_lowercase()) || self.names(c.to_ascii_uppercase());
+            } else if cased(c) && self.wide {
+                return unsure(&format!(
+                    "whether \"{c}\" belongs to a class without regard to case depends on how Excel is set up"
+                ));
+            } else {
+                for v in variants(c) {
+                    if self.names(v) {
+                        found = same(c, v, true)?;
                         break;
                     }
                 }
             }
         }
-        let others = |i: &Item| matches!(i, Item::Kind(_, true));
-        if c > '\u{ffff}' && (found || self.not || self.items.iter().any(others)) {
+        for (k, not) in &self.kinds {
+            if found {
+                break;
+            }
+            found = k.holds(c)? != *not;
+        }
+        if c > '\u{ffff}' && (found || self.not || self.kinds.iter().any(|k| k.1)) {
             return astral();
         }
         Ok(found != self.not)
@@ -349,7 +405,15 @@ impl Parser<'_> {
     fn skip_spaces(&mut self) {
         while self.flags.spaced {
             match self.peek() {
-                Some(' ' | '\t'..='\r') => self.pos += 1,
+                Some(
+                    ' '
+                    | '\t'..='\r'
+                    | '\u{85}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{2028}'
+                    | '\u{2029}',
+                ) => self.pos += 1,
                 Some('#') => {
                     while self.peek().is_some_and(|c| c != '\n') {
                         self.pos += 1;
@@ -369,6 +433,7 @@ impl Parser<'_> {
                 break;
             }
             if self.eat_all("\\Q") {
+                let before = out.len();
                 while let Some(c) = self.peek() {
                     if self.eat_all("\\E") {
                         break;
@@ -376,10 +441,14 @@ impl Parser<'_> {
                     self.pos += 1;
                     out.push(Node::Char(c, self.flags.fold));
                 }
+                if out.len() == before {
+                    self.nothing_quoted()?;
+                }
                 self.repeats(&mut out)?;
                 continue;
             }
             if self.eat_all("\\E") {
+                self.nothing_quoted()?;
                 continue;
             }
             if let Some(node) = self.atom()? {
@@ -392,6 +461,14 @@ impl Parser<'_> {
         } else {
             Node::Cat(out)
         })
+    }
+
+    /// A quantifier behind quotes with nothing in them.
+    fn nothing_quoted(&self) -> Res<()> {
+        if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+            return unsure("a quantifier stands behind \\E");
+        }
+        Ok(())
     }
 
     /// Quantifiers behind the last thing read.
@@ -416,6 +493,10 @@ impl Parser<'_> {
         } else {
             Greed::Much
         };
+        if greed == Greed::Keep && min == 0 && matches!(node, Node::Group(..) | Node::Atomic(_)) {
+            // PCRE2 has a fault here: it misses matches of a\d?(,)?+1.
+            return unsure("the pattern has a group with \"?+\" or the like");
+        }
         out.push(Node::Repeat(Box::new(node), min, max, greed));
         self.skip_spaces();
         if self.quantifier()?.is_some() {
@@ -439,9 +520,13 @@ impl Parser<'_> {
     /// `{2}`, `{2,}`, `{2,5}`; anything else in braces stands for itself.
     fn braces(&mut self) -> Res<Option<(u32, Option<u32>)>> {
         let rest = &self.src[self.pos + 1..];
-        let Some(end) = rest.iter().take(40).position(|c| *c == '}') else {
+        let end = rest
+            .iter()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, ',' | ' ' | '\t'))
+            .count();
+        if rest.get(end) != Some(&'}') {
             return Ok(None);
-        };
+        }
         let inner: String = rest[..end].iter().collect();
         let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
         let (min, max) = match inner.split_once(',') {
@@ -450,11 +535,7 @@ impl Parser<'_> {
             Some((a, b)) => (a, Some(b)),
         };
         if !digits(min) || !max.is_none_or(digits) {
-            if inner.chars().any(|c| c.is_ascii_digit())
-                && inner
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, ',' | ' ' | '\t'))
-            {
+            if inner.contains(|c: char| c.is_ascii_digit()) {
                 return unsure("what such braces mean depends on the version of PCRE2");
             }
             return Ok(None);
@@ -489,6 +570,9 @@ impl Parser<'_> {
             '$' if self.flags.lines => Node::Edge(Edge::LineEnd),
             '$' => Node::Edge(Edge::End),
             '[' => {
+                if self.posix_end().is_some() {
+                    return wrong("a class such as [:digit:] stands in a second pair of brackets");
+                }
                 let set = self.set()?;
                 self.keep(set)
             }
@@ -634,11 +718,7 @@ impl Parser<'_> {
         };
         self.pos += 1;
         if let Some((kind, not)) = shorthand(c) {
-            return Ok(self.keep(Set {
-                not,
-                fold: false,
-                items: vec![Item::Kind(kind, false)],
-            }));
+            return Ok(self.keep(Set::new(not, false, vec![Item::Kind(kind, false)])));
         }
         Ok(match c {
             'b' => Node::Edge(Edge::Word),
@@ -803,18 +883,13 @@ impl Parser<'_> {
                 items.push(Item::Range(one, one));
             }
         }
-        if self.flags.fold {
-            for i in &mut items {
-                if let Item::Kind(k @ (Kind::Upper | Kind::Lower), _) = i {
-                    *k = Kind::Alpha;
-                }
-            }
+        let cased = |i: &Item| matches!(i, Item::Kind(Kind::Upper | Kind::Lower, _));
+        if self.flags.fold && items.iter().any(cased) {
+            return unsure(
+                "what [:upper:] and [:lower:] mean without regard to case depends on how Excel is set up",
+            );
         }
-        Ok(Set {
-            not,
-            fold: self.flags.fold,
-            items,
-        })
+        Ok(Set::new(not, self.flags.fold, items))
     }
 
     fn one_escaped(&mut self, c: char) -> Res<char> {
@@ -833,26 +908,32 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Where `[:…:]`, `[.….]` or `[=…=]` ends, behind the first bracket.
+    fn posix_end(&self) -> Option<usize> {
+        let sign = self.peek().filter(|c| matches!(c, ':' | '.' | '='))?;
+        let mut i = self.pos + 1;
+        while let (Some(&a), Some(&b)) = (self.src.get(i), self.src.get(i + 1)) {
+            if a == '\\' && matches!(b, ']' | '\\') {
+                i += 1;
+            } else if a == '[' && b == sign || a == ']' {
+                return None;
+            } else if a == sign && b == ']' {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// `[:alpha:]`, behind the first bracket.
     fn posix(&mut self) -> Res<Option<Item>> {
-        let Some(sign) = self.peek() else {
+        let Some(end) = self.posix_end() else {
             return Ok(None);
         };
-        let rest = &self.src[self.pos + 1..];
-        let Some(end) = rest
-            .iter()
-            .take(12)
-            .position(|c| !c.is_ascii_lowercase() && *c != '^')
-        else {
-            return Ok(None);
-        };
-        if rest.get(end) != Some(&sign) || rest.get(end + 1) != Some(&']') {
-            return Ok(None);
-        }
-        if sign != ':' {
+        if self.peek() != Some(':') {
             return unsure("the pattern uses a class of a language");
         }
-        let name: String = rest[..end].iter().collect();
+        let name: String = self.src[self.pos + 1..end].iter().take(20).collect();
         let (not, word) = match name.strip_prefix('^') {
             Some(w) => (true, w),
             None => (false, name.as_str()),
@@ -864,7 +945,7 @@ impl Parser<'_> {
             "upper" => Kind::Upper,
             "lower" => Kind::Lower,
             "space" => Kind::Space,
-            "blank" => Kind::Horizontal,
+            "blank" => Kind::Blank,
             "punct" => Kind::Punct,
             "xdigit" => Kind::Xdigit,
             "word" => Kind::Word,
@@ -872,9 +953,9 @@ impl Parser<'_> {
             "print" => Kind::Print,
             "graph" => Kind::Graph,
             "ascii" => Kind::Ascii,
-            _ => return wrong("there is no class of that name"),
+            _ => return unsure("there is no class of that name in brackets"),
         };
-        self.pos += end + 3;
+        self.pos = end + 2;
         Ok(Some(Item::Kind(kind, not)))
     }
 }
@@ -1062,8 +1143,19 @@ impl Compiler {
                 Step::Split(on, out)
             }
         };
-        for _ in 0..min {
+        let empty = n.width().unwrap_or(0) == 0;
+        // A pass that takes nothing ends the loop, also the last one that has
+        // to be.
+        let mut last = None;
+        for i in 0..min {
             let before = self.steps.len();
+            if empty && max.is_none() && i + 1 == min {
+                let slot = self.slot();
+                self.push(Step::Save(slot))?;
+                self.node(n)?;
+                last = Some((slot, self.push(Step::SkipIfEmpty(slot, 0))?));
+                break;
+            }
             self.node(n)?;
             if self.steps.len() == before {
                 return Ok(());
@@ -1083,7 +1175,7 @@ impl Compiler {
             }
             None => {
                 let start = self.push(Step::Split(0, 0))?;
-                let slot = (n.width().unwrap_or(0) == 0).then(|| self.slot());
+                let slot = empty.then(|| self.slot());
                 if let Some(slot) = slot {
                     self.push(Step::Save(slot))?;
                 }
@@ -1094,6 +1186,9 @@ impl Compiler {
                 }
                 self.push(Step::Jump(start))?;
                 self.steps[start] = split(start + 1, self.steps.len());
+                if let Some((slot, at)) = last {
+                    self.steps[at] = Step::SkipIfEmpty(slot, self.steps.len());
+                }
             }
         }
         Ok(())
@@ -1166,6 +1261,11 @@ impl Regex {
         })
     }
 
+    /// How much work it was to read the pattern.
+    pub const fn size(&self) -> u64 {
+        self.steps.len() as u64
+    }
+
     /// The first match from a place on. `filled` asks for one that starts
     /// right there and is not empty. `steps` is the budget, and is used up.
     pub fn find(
@@ -1176,6 +1276,7 @@ impl Regex {
         steps: &mut u64,
     ) -> Res<Option<Found>> {
         let last = if filled { from } else { text.len() };
+        *steps = steps.saturating_sub(self.slots as u64);
         let mut slots = vec![NOWHERE; self.slots];
         let mut stack = Vec::new();
         for start in from..=last {
@@ -1239,7 +1340,7 @@ impl Regex {
                     pos += 1;
                 }
                 Step::Set(i) => {
-                    *steps = steps.saturating_sub(self.sets[*i].items.len() as u64 / 8);
+                    *steps = steps.saturating_sub(self.sets[*i].cost);
                     go_on = next.map_or(Ok(false), |n| self.sets[*i].has(n))?;
                     pos += 1;
                 }
@@ -1374,8 +1475,17 @@ pub fn all(re: &Regex, text: &[char], steps: &mut u64) -> Res<Vec<Found>> {
     let mut from = 0;
     // The end of the last match, if it was not empty.
     let mut touched = None;
+    let mut kept = 0usize;
+    let wide = text.iter().any(|c| *c > '\u{ffff}');
     while let Some(found) = re.find(text, from, false, steps)? {
         let (a, b) = found[0].unwrap_or((from, from));
+        kept += found.len();
+        if kept > MAX_KEPT {
+            return unsure("the matches need too much memory");
+        }
+        if a == b && wide {
+            return astral();
+        }
         if a == b {
             if touched == Some(a) || re.find(text, a, true, steps)?.is_some() {
                 return unsure("an empty match touches another one");
@@ -1480,41 +1590,32 @@ impl Template {
         Ok(Self(out))
     }
 
-    /// Writes the replacement of one match behind `out`.
-    pub fn write(&self, text: &[char], found: &Found, out: &mut Vec<char>) -> Res<()> {
+    /// How many pieces it has.
+    pub const fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    /// Writes the replacement of one match behind `out`, and stops when that
+    /// holds more than `most`. Says whether the case is still being changed at
+    /// the end: PCRE2 then goes on with that in the next match.
+    pub fn write(
+        &self,
+        text: &[char],
+        found: &Found,
+        out: &mut Vec<char>,
+        most: usize,
+    ) -> Res<bool> {
         // The case asked for, and whether for one character only.
         let mut case: Option<(bool, bool)> = None;
-        let mut put = |c: char, case: &mut Option<(bool, bool)>| -> Res<()> {
-            let c = match *case {
-                None => c,
-                Some((upper, one)) => {
-                    if one {
-                        *case = None;
-                    }
-                    if !c.is_ascii() && !variants(c).is_empty() {
-                        return unsure(&format!(
-                            "whether \"{c}\" changes its case depends on how Excel is set up"
-                        ));
-                    }
-                    if upper {
-                        c.to_ascii_uppercase()
-                    } else {
-                        c.to_ascii_lowercase()
-                    }
-                }
-            };
-            out.push(c);
-            Ok(())
-        };
         for piece in &self.0 {
-            match piece {
-                Piece::Char(c) => put(*c, &mut case)?,
+            let one;
+            let chars: &[char] = match piece {
+                Piece::Char(c) => {
+                    one = [*c];
+                    &one
+                }
                 Piece::Group(n) => match found[*n] {
-                    Some((a, b)) => {
-                        for c in &text[a..b] {
-                            put(*c, &mut case)?;
-                        }
-                    }
+                    Some((a, b)) => &text[a..b],
                     None => return unsure("the replacement names a group that matched nothing"),
                 },
                 Piece::Case { upper, one } => {
@@ -1522,11 +1623,37 @@ impl Template {
                         return unsure("the replacement changes the case twice at one place");
                     }
                     case = Some((*upper, *one));
+                    continue;
                 }
-                Piece::End => case = None,
+                Piece::End => {
+                    case = None;
+                    continue;
+                }
+            };
+            for c in chars.iter().copied() {
+                if out.len() > most {
+                    return Ok(false);
+                }
+                let Some((upper, one)) = case else {
+                    out.push(c);
+                    continue;
+                };
+                if one {
+                    case = None;
+                }
+                if cased(c) {
+                    return unsure(&format!(
+                        "whether \"{c}\" changes its case depends on how Excel is set up"
+                    ));
+                }
+                out.push(if upper {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                });
             }
         }
-        Ok(())
+        Ok(case.is_some())
     }
 }
 
@@ -1579,6 +1706,19 @@ mod tests {
             ("\\x41\\x{42}", "AB", Some("AB")),
             ("[^0-9]+", "1äö2", Some("äö")),
             ("", "a", Some("")),
+            ("(a|b?)+c", "abc", Some("abc|")),
+            ("(?:a?){2,}b", "aab", Some("aab")),
+            (
+                "a{00000000000000000000000000000000000000000000002}",
+                "aa",
+                Some("aa"),
+            ),
+            ("(?x)a\u{85}b\u{2028}", "ab", Some("ab")),
+            ("[[:blank:]]+", "a \tb", Some(" \t")),
+            ("[[:digit:]x]+", "a1x", Some("1x")),
+            ("[[:a]+", "b:[a", Some(":[a")),
+            ("(?i)[k-m]+", "xKLm", Some("KLm")),
+            ("[c-ea-cx]+", "zabcdexy", Some("abcdex")),
         ] {
             assert_eq!(
                 span(pattern, text),
@@ -1613,6 +1753,19 @@ mod tests {
             ("(a|a)*b", &"a".repeat(40)),
             (&deep, "a"),
             (large, "a"),
+            ("[:digit:]", "1"),
+            ("[=a=]", "a"),
+            ("[[:<:]]a", "a"),
+            ("[[:Alpha:]]", "a"),
+            ("[[.a.]]", "a"),
+            ("(?i)[[:upper:]]", "a"),
+            ("[[:blank:]]", "\u{a0}"),
+            ("[[:xdigit:]]", "\u{ff21}"),
+            ("(?i)σ", "ς"),
+            ("(?i)[à-ý]", "É"),
+            ("a\\E+", "aa"),
+            ("a\\Q\\E+", "aa"),
+            ("a\\d?(,)?+1", "a1"),
         ] {
             assert!(span(pattern, text).is_err(), "{pattern}");
         }

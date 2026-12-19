@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::insert::{Inserts, Lost};
@@ -440,6 +440,8 @@ struct Counts {
     wide: usize,
     /// References to some of the rows that are repeated together.
     part: usize,
+    /// References that begin inside of rows that are repeated together.
+    cut: usize,
     /// References to one cell of rows that are repeated.
     first: usize,
     /// Rules for some of the repeated rows that the copies do not get.
@@ -454,6 +456,7 @@ impl Counts {
         self.alone += o.alone;
         self.wide += o.wide;
         self.part += o.part;
+        self.cut += o.cut;
         self.first += o.first;
         self.rules += o.rules;
     }
@@ -467,6 +470,7 @@ impl Counts {
             alone: self.alone - o.alone,
             wide: self.wide - o.wide,
             part: self.part - o.part,
+            cut: self.cut - o.cut,
             first: self.first - o.first,
             rules: self.rules - o.rules,
         }
@@ -698,6 +702,15 @@ impl<'g> Follow<'g> {
         let mut new: Vec<(usize, Area)> = Vec::new();
         // The references a function adds up.
         let mut sums: HashSet<*const Ref> = HashSet::new();
+        // The rows the parts of a print area begin with.
+        let mut tops: BTreeSet<u32> = BTreeSet::new();
+        if print {
+            e.walk(|e| {
+                if let Expr::Ref(r) = e {
+                    tops.insert(r.area.range.r1);
+                }
+            });
+        }
         e.walk(|e| {
             let r = match e {
                 Expr::Ref(r) => r,
@@ -753,6 +766,19 @@ impl<'g> Follow<'g> {
                 let end = here
                     .iter()
                     .map(|g| &self.growths[*g])
+                    .filter(|g| {
+                        // Where the next part begins among the same rows,
+                        // the copies belong to that one.
+                        let next = (a.range.r2 + 1).max(g.first + 1)..=g.last;
+                        let parted = g.repeats
+                            && a.range.r2 >= g.first
+                            && a.range.r2 < g.last
+                            && tops.range(next).next().is_some();
+                        if parted {
+                            self.stay(|c| c.part += 1);
+                        }
+                        !parted
+                    })
                     .filter_map(|g| {
                         let o = &g.old;
                         let all =
@@ -789,7 +815,13 @@ impl<'g> Follow<'g> {
                 if !(g.touches(&a) || g.tail(&a)) {
                     let cut = a.kind == AreaKind::Range && g.cut(&a.range);
                     if (ends || cut) && spot(g, i, &a).one != One::Row {
-                        self.stay(|c| c.part += 1);
+                        self.stay(|c| {
+                            if cut {
+                                c.cut += 1;
+                            } else {
+                                c.part += 1;
+                            }
+                        });
                     }
                     continue;
                 }
@@ -901,6 +933,19 @@ impl<'g> Follow<'g> {
         out
     }
 
+    /// Whether a rule may get a range for every copy of some rows; says so
+    /// otherwise.
+    fn copies(&self, g: &Growth) -> bool {
+        let copies = g.by / (g.last - g.first + 1);
+        let bytes = self.bytes.get() + 24 * copies as usize;
+        if copies > MAX_COPIES || bytes > super::MAX_NEW_BYTES {
+            self.count(|c| c.rules += 1);
+            return false;
+        }
+        self.bytes.set(bytes);
+        true
+    }
+
     /// The cells a rule of a sheet holds for, as a list with spaces.
     /// `None` if they stay the same.
     fn places(&self, list: &str, sheet: usize, only_moves: bool) -> Option<String> {
@@ -911,14 +956,33 @@ impl<'g> Follow<'g> {
         let mut out: Vec<String> = Vec::new();
         let mut changed = false;
         for word in list.split_ascii_whitespace() {
-            let Some(mut r) = Range::parse(word) else {
+            let Some(mut old) = Range::parse(word) else {
                 out.push(word.to_owned());
                 continue;
             };
             if !self.spend(1 + here.len() as u64) {
                 return None;
             }
-            let old = r;
+            // One that begins inside of rows that are repeated together holds
+            // for a part of every copy, and for what comes after them.
+            let cuts = |g: &&Growth| g.cut(&old) && old.c2 >= g.old.c1 && old.c1 <= g.old.c2;
+            let cut = here.iter().map(|g| &self.growths[*g]).find(cuts);
+            if let Some(g) = cut.filter(|g| !only_moves && self.copies(g)) {
+                let height = (g.last - g.first + 1) as usize;
+                changed = true;
+                out.extend((0..=g.by).step_by(height).map(|down| {
+                    range_text(Range {
+                        r1: old.r1 + down,
+                        r2: g.last + down,
+                        ..old
+                    })
+                }));
+                old.r1 = g.last + g.by + 1;
+                if old.r1 > old.r2 {
+                    continue;
+                }
+            }
+            let mut r = old;
             let mut more: Vec<Range> = Vec::new();
             for g in here.iter().map(|g| &self.growths[*g]) {
                 if g.by == 0 || old.c2 < g.old.c1 || old.c1 > g.old.c2 {
@@ -927,33 +991,15 @@ impl<'g> Follow<'g> {
                 let within = old.c1 >= g.old.c1 && old.c2 <= g.old.c2;
                 let height = g.last - g.first + 1;
                 let top = old.r1.max(g.first);
-                let cut = g.cut(&old);
-                let end = old.r2.min(g.last);
-                let part = cut || old.r2 >= top && old.r2 <= g.last && old.r2 - top + 1 < height;
+                let part = old.r2 >= top && old.r2 <= g.last && old.r2 - top + 1 < height;
                 if g.repeats && part {
                     // It holds for the same of the rows in every copy.
-                    let copies = g.by / height;
-                    let bytes = self.bytes.get() + 24 * copies as usize;
-                    if only_moves {
-                    } else if copies > MAX_COPIES || bytes > super::MAX_NEW_BYTES {
-                        self.count(|c| c.rules += 1);
-                    } else {
-                        self.bytes.set(bytes);
+                    if !only_moves && self.copies(g) {
                         more.extend((height..=g.by).step_by(height as usize).map(|down| Range {
                             r1: top + down,
-                            r2: end + down,
+                            r2: old.r2 + down,
                             ..old
                         }));
-                        // What follows the rows comes after the copies.
-                        if cut {
-                            r.r2 = g.last;
-                            if old.r2 > g.last + g.by {
-                                more.push(Range {
-                                    r1: g.last + g.by + 1,
-                                    ..old
-                                });
-                            }
-                        }
                     }
                     continue;
                 }
@@ -988,7 +1034,7 @@ impl<'g> Follow<'g> {
                 });
             }
             changed |= r != old || !more.is_empty();
-            if r == old {
+            if r == old && cut.is_none() {
                 out.push(word.to_owned());
             } else {
                 out.push(range_text(r));
@@ -1745,6 +1791,7 @@ impl Work<'_, '_> {
             alone,
             wide,
             part,
+            cut,
             first,
             rules,
         } = follow.counts.get();
@@ -1807,6 +1854,13 @@ impl Work<'_, '_> {
                 "",
                 format!("{part} reference(s) name some of several rows that are repeated together{such}; they stay with the first of them"),
                 Some("add up a column over all the rows of the block, such as D5:D6 if rows 5 to 6 are repeated".into()),
+            );
+        }
+        if cut > 0 {
+            self.warn(
+                "",
+                format!("{cut} reference(s) begin inside of several rows that are repeated together{such}; they take in the other copies as a whole"),
+                Some("let them begin with the first of these rows, or below them".into()),
             );
         }
         if first > 0 {

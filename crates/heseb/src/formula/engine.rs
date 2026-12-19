@@ -322,6 +322,8 @@ pub struct Engine {
     /// Formulas not calculated yet that may fill cells another formula has
     /// already read as empty, with those cells.
     early: RefCell<Early>,
+    /// The last regular expression read, and whether without regard to case.
+    pub(super) pattern: RefCell<Option<(String, bool, Arc<super::regex::Regex>)>>,
 }
 
 /// The default budget of steps.

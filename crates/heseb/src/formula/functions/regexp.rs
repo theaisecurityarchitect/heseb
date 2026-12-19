@@ -1,5 +1,7 @@
 //! The functions that take regular expressions.
 
+use std::sync::Arc;
+
 use super::text::{MAX_TEXT, txt};
 use super::{ALL, FuncDef, func, func_a};
 use crate::formula::ast::ErrKind;
@@ -24,16 +26,26 @@ fn option(cx: &Cx, v: Option<&Value>) -> R<i64> {
 }
 
 /// The text and the pattern, read.
-fn read(cx: &Cx, a: &[Value], case: usize) -> R<(Vec<char>, Regex)> {
+fn read(cx: &Cx, a: &[Value], case: usize) -> R<(Vec<char>, Arc<Regex>)> {
     let (text, pattern) = (cx.text(&a[0])?, cx.text(&a[1])?);
     let fold = match option(cx, a.get(case))? {
         0 => false,
         1 => true,
         _ => return Err(ErrKind::Value.into()),
     };
-    cx.eng.tick(text.len() as u64 + pattern.len() as u64 * 4)?;
-    let re = Regex::new(&pattern, fold).map_err(left_to_excel)?;
-    Ok((text.chars().collect(), re))
+    cx.eng.tick(text.len() as u64 + pattern.len() as u64 / 8)?;
+    let text = text.chars().collect();
+    // Most often the same pattern is used for many cells.
+    if let Some((p, f, re)) = &*cx.eng.pattern.borrow() {
+        if *f == fold && **p == *pattern {
+            return Ok((text, Arc::clone(re)));
+        }
+    }
+    cx.eng.tick(pattern.len() as u64 * 4)?;
+    let re = Arc::new(Regex::new(&pattern, fold).map_err(left_to_excel)?);
+    cx.eng.tick(re.size() * 4)?;
+    *cx.eng.pattern.borrow_mut() = Some((pattern.to_string(), fold, Arc::clone(&re)));
+    Ok((text, re))
 }
 
 /// Runs a search and counts its steps.
@@ -64,6 +76,9 @@ fn extract(cx: &mut Cx, a: &[Value]) -> R<Value> {
     } else {
         match counted(cx, |s| re.find(&text, 0, false, s))? {
             None => Vec::new(),
+            Some(f) if f[0].is_some_and(|(a, b)| a == b) => {
+                return Err(super::open_question("for a match that is empty"));
+            }
             Some(f) if mode == 0 => f[0].iter().map(|at| piece(&text, *at)).collect(),
             Some(f) => {
                 if f.len() == 1 || f.contains(&None) {
@@ -113,10 +128,20 @@ fn replace(cx: &mut Cx, a: &[Value]) -> R<Value> {
     };
     let mut out = Vec::with_capacity(text.len());
     let mut from = 0;
+    let mut open = false;
     for f in chosen {
+        if open {
+            return Err(super::open_question(
+                "when the case is not set back with \\E at the end of the replacement",
+            ));
+        }
         let (start, end) = f[0].unwrap_or((from, from));
+        let before = out.len();
         out.extend_from_slice(&text[from..start]);
-        with.write(&text, f, &mut out).map_err(left_to_excel)?;
+        open = with
+            .write(&text, f, &mut out, MAX_TEXT)
+            .map_err(left_to_excel)?;
+        cx.eng.tick((out.len() - before) as u64 + with.size())?;
         from = end;
         // Too long for a cell whatever follows.
         if out.len() > MAX_TEXT {

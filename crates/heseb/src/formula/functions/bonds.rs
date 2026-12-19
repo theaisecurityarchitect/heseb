@@ -248,8 +248,27 @@ fn duration(cx: &Cx, a: &[Value], modified: bool) -> R<Value> {
 }
 
 /// How many periods lie between two dates, counted by the coupons around an
-/// anchor. Whole periods count as one, however many days they have.
+/// anchor. Whole periods count as one.
 fn periods(cx: &Cx, anchor: f64, from: f64, to: f64, freq: f64, basis: i64) -> R<f64> {
+    count_periods(cx, anchor, from, to, freq, basis, false)
+}
+
+/// The same for interest. Microsoft adds up days by the length of a period;
+/// where those of a whole period are not that many, it is not certain whether
+/// Excel counts them or takes the period as one.
+fn earned(cx: &Cx, anchor: f64, from: f64, to: f64, freq: f64, basis: i64) -> R<f64> {
+    count_periods(cx, anchor, from, to, freq, basis, true)
+}
+
+fn count_periods(
+    cx: &Cx,
+    anchor: f64,
+    from: f64,
+    to: f64,
+    freq: f64,
+    basis: i64,
+    strict: bool,
+) -> R<f64> {
     if to <= from {
         return Ok(0.0);
     }
@@ -271,14 +290,19 @@ fn periods(cx: &Cx, anchor: f64, from: f64, to: f64, freq: f64, basis: i64) -> R
             return Ok(sum);
         }
         cx.eng.tick(4)?;
+        let whole = match basis {
+            1 => end - start,
+            3 => 365.0 / freq,
+            _ => 360.0 / freq,
+        };
         if from <= start && end <= to {
+            if strict && days(start, end, basis)? != whole {
+                return Err(super::open_question(
+                    "for whole periods whose days differ from the year of this basis",
+                ));
+            }
             sum += 1.0;
         } else {
-            let whole = match basis {
-                1 => end - start,
-                3 => 365.0 / freq,
-                _ => 360.0 / freq,
-            };
             sum += days(from.max(start), to.min(end), basis)? / whole;
         }
         k += 1;
@@ -307,7 +331,7 @@ fn accrued(cx: &mut Cx, a: &[Value]) -> R<Value> {
     } else {
         first
     };
-    ok(par * rate / freq * periods(cx, first, from, settle, freq, b)?)
+    ok(par * rate / freq * earned(cx, first, from, settle, freq, b)?)
 }
 
 // ---- an odd first period
@@ -338,14 +362,17 @@ impl OddFirst {
         }
         // The period that ends with the first coupon, and the coupons after it.
         let p = period(first - 1.0, maturity, freq)?;
-        if p.after != first {
+        let at_end = |n: f64| ymd_from_serial(n).is_some_and(|(y, m, d)| d == days_in_month(y, m));
+        // Counted from a last day of February the coupons before it lie on
+        // other days than counted from the end of the term.
+        if p.after != first || at_end(first) != at_end(maturity) {
             return Err(super::open_question(
                 "when the first coupon is not in line with the others",
             ));
         }
         let o = Self {
-            whole: periods(cx, maturity, issue, first, freq, b)?,
-            over: periods(cx, maturity, issue, settle, freq, b)?,
+            whole: earned(cx, maturity, issue, first, freq, b)?,
+            over: earned(cx, maturity, issue, settle, freq, b)?,
             ahead: periods(cx, maturity, settle, first, freq, b)?,
             left: p.left - 1.0,
             coupon: 100.0 * rate / freq,
@@ -393,12 +420,12 @@ fn odd_last(cx: &Cx, a: &[Value]) -> R<OddLast> {
     if rate < 0.0 || last >= settle {
         return num_err();
     }
-    let whole = periods(cx, last, last, maturity, freq, b)?;
-    let over = periods(cx, last, last, settle, freq, b)?;
+    let whole = earned(cx, last, last, maturity, freq, b)?;
+    let over = earned(cx, last, last, settle, freq, b)?;
     Ok(OddLast {
         whole,
         over,
-        ahead: periods(cx, last, settle, maturity, freq, b)?,
+        ahead: earned(cx, last, settle, maturity, freq, b)?,
         coupon: 100.0 * rate / freq,
         freq,
     })
@@ -639,7 +666,11 @@ pub const FUNCS: &[FuncDef] = &[
         if price <= 0.0 || red <= 0.0 {
             return num_err();
         }
-        ok(solve(o.freq, price, |y| o.price(y, red))?)
+        let yld = solve(o.freq, price, |y| o.price(y, red))?;
+        if yld < 0.0 {
+            return Err(super::open_question("for a yield below 0"));
+        }
+        ok(yld)
     }),
     func("ODDLPRICE", 7, 8, ALL, |cx, a| {
         let o = odd_last(cx, a)?;

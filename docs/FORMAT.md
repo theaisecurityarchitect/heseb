@@ -260,6 +260,9 @@ left to Excel, which calculates everything again when it opens the file:
   Japanese and Thai text
 - `VDB` from the middle of a period, `CONVERT` with the units `u` and `eV`,
   and `LINEST` and its relatives when the variables depend on each other
+- `ACCRINT` and the `ODD…` functions for securities where Microsoft's
+  description allows two readings, mostly with the bases 2 and 3 over more
+  than one whole period, and yields below 0 from `ODDFYIELD`
 
 `REGEXTEST`, `REGEXEXTRACT` and `REGEXREPLACE` are calculated with a search
 of Heseb's own that reads patterns as PCRE2 does, which Excel uses: groups,
@@ -267,7 +270,7 @@ also with names, looks ahead and behind, references back, lazy and possessive
 repeats, flags such as `(?i)`. Where the answer depends on how Excel set up
 PCRE2 (`\w` on a letter such as "é", upper and lower case beyond A to Z,
 characters such as emoji), or a pattern uses something rarer (`\p{L}`,
-recursion), is not valid or searches for too long, the result is left to
+recursion, a possessive group that may be missing), is not valid or searches for too long, the result is left to
 Excel, with the reason. So is the search for regular expressions with
 `XLOOKUP` and `XMATCH`.
 

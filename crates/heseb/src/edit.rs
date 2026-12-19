@@ -1913,7 +1913,10 @@ pub fn edit_with(
         Some(f) if edit.fill => w
             .fill_texts(f, &growths, &mut style_book)
             .map_err(Error::Input)?,
-        _ => 0,
+        _ => {
+            w.fill_labels(None, &growths).map_err(Error::Input)?;
+            0
+        }
     };
     w.adopt(&follow, false);
     let mut rows_added = 0usize;

@@ -503,6 +503,17 @@ fn what_is_not_certain_is_said() {
         "REGEXREPLACE(\"a\",\"a\",\"$1\")",
         "XMATCH(\"a\",{\"a\"},3)",
         "ODDFPRICE(39763,44256,39736,39880,0.0785,0.0625,100,2,1)",
+        // Whole periods of other lengths than the basis says, first coupons on
+        // the last of February, and yields below 0.
+        "ODDFPRICE(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,3,15),DATE(2009,3,1),0.0785,0.0625,100,2,2)",
+        "ODDFPRICE(DATE(2008,11,11),DATE(2021,8,28),DATE(2008,10,15),DATE(2009,2,28),0.0785,0.0625,100,2,0)",
+        "ODDFYIELD(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,10,15),DATE(2009,3,1),0.01,200,100,2,0)",
+        "ODDLPRICE(DATE(2008,5,7),DATE(2008,6,15),DATE(2007,10,15),0.0375,0.0405,100,2,3)",
+        // Regular expressions
+        "REGEXTEST(\"1\",\"[:digit:]\")",
+        "REGEXREPLACE(\"ab\",\"[a-z]\",\"\\U$0\")",
+        "REGEXEXTRACT(\"a\",\"b*\")",
+        "REGEXREPLACE(\"ß\",\".\",\"\\U$0\")",
         "GROUPBY(A1:A3,B1:B3,SUM)",
         "GROUPBY({\"a\";\"A\"},{1;2},SUM)",
         "GROUPBY({\"a\";\"b\"},{1;1},SUM,,,2)",
@@ -921,6 +932,8 @@ fn regular_expressions() {
             "1.234.567",
         ),
         (r#"REGEXREPLACE("5","\d","$$0 ${0}")"#, "$0 5"),
+        (r#"REGEXREPLACE("ab","[a-z]","\U$0\E")"#, "AB"),
+        (r#"REGEXREPLACE("ab cd","[a-z]+","\u$0")"#, "Ab Cd"),
     ] {
         assert_eq!(one(f), Value::text(want), "{f}");
     }
@@ -935,6 +948,18 @@ fn regular_expressions() {
     let start = std::time::Instant::now();
     assert!(!run(&[], r#"REGEXTEST(REPT("a",30000)&"b","(a|a)*c")"#).1);
     assert!(!run(&[], r#"REGEXTEST(REPT("a",30000),"a*a*a*b")"#).1);
+    // Texts that would grow far too long, and many groups for many matches
+    assert_eq!(
+        one(r#"REGEXREPLACE(REPT("a",30000),"a",REPT("$0",15000))"#),
+        Value::Err(ErrKind::Value)
+    );
+    assert!(
+        !run(
+            &[],
+            r#"REGEXREPLACE(REPT("a",30000),REPT("()",400)&"a","b")"#
+        )
+        .1
+    );
     run(
         &[],
         r#"REGEXTEST(REPT("a",30000),"["&REPT("bc",8000)&"]*d")"#,

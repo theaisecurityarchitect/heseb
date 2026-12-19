@@ -918,7 +918,11 @@ fn what_begins_inside_of_the_rows_says_so() {
         &json!({ "heseb": 1, "data": { "items": items(3) },
             "rows": { "S": [{ "at": "5:6", "in": "items", "as": "it" }] } }),
     );
-    assert!(warned(&done, "some of several rows"), "{:?}", done.warnings);
+    assert!(
+        warned(&done, "begin inside of several rows"),
+        "{:?}",
+        done.warnings
+    );
     assert!(!warned(&done, "cannot be read"), "{:?}", done.warnings);
     let all = parts(&done.xlsx);
     let sheet = &all["xl/worksheets/sheet1.xml"];
@@ -954,6 +958,63 @@ fn a_total_label_says_what_its_cell_says() {
         label(json!({ "A3": "mine" })),
         ("mine".into(), "mine".into())
     );
+}
+
+#[test]
+fn a_total_label_follows_a_given_cell() {
+    let file = render(
+        &json!({ "heseb": 1, "sheets": [{ "name": "S", "tables": [{ "name": "T", "at": "A1",
+        "columns": [{ "name": "A", "total_label": "Total" }, { "name": "B", "total": "sum" }],
+        "rows": [["x", 1]] }] }] }),
+    );
+    for (cell, want) in [(json!("All & sundry"), "All &amp; sundry"), (json!(7), "")] {
+        let done = edit(
+            &file,
+            &json!({ "heseb": 1, "cells": { "S": { "A3": cell } } }),
+        );
+        let table = parts(&done.xlsx)["xl/tables/table1.xml"].clone();
+        assert!(
+            table.contains(&format!("totalsRowLabel=\"{want}\"")),
+            "{table}"
+        );
+    }
+    let done = edit(&file, &json!({ "heseb": 1, "cells": { "S": { "B2": 5 } } }));
+    let table = parts(&done.xlsx)["xl/tables/table1.xml"].clone();
+    assert!(table.contains("totalsRowLabel=\"Total\""), "{table}");
+}
+
+/// A rule that begins inside of one block and ends with a second, and print
+/// areas whose parts divide the rows that are repeated.
+#[test]
+fn rules_and_print_areas_that_cut_blocks() {
+    let file = render(&json!({ "heseb": 1, "sheets": [{ "name": "S", "cells": {
+        "A5": "{{it.qty}}", "A6": 1, "A8": "{{it.qty}}", "A9": 1, "A12": "end"
+    } }] }));
+    let file = changed(&file, &|name, text| {
+        match name {
+        "xl/workbook.xml" => text.replace("</sheets>", "</sheets><definedNames><definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">S!$A$1:$C$5,S!$A$6:$C$12</definedName></definedNames>"),
+        "xl/worksheets/sheet1.xml" => text.replace(
+            "</sheetData>",
+            "</sheetData><conditionalFormatting sqref=\"B6:B9 C6\"><cfRule type=\"cellIs\" priority=\"1\" operator=\"equal\"><formula>1</formula></cfRule></conditionalFormatting>",
+        ),
+        _ => text,
+    }
+    });
+    let done = edit(
+        &file,
+        &json!({ "heseb": 1, "data": { "three": items(3), "two": items(2) },
+            "rows": { "S": [{ "at": "5:6", "in": "three", "as": "it" },
+                            { "at": "8:9", "in": "two", "as": "it" }] } }),
+    );
+    let all = parts(&done.xlsx);
+    let sheet = &all["xl/worksheets/sheet1.xml"];
+    assert!(
+        sheet.contains("sqref=\"B6 B8 B10 B11:B15 C6 C8 C10\""),
+        "{sheet}"
+    );
+    let book = &all["xl/workbook.xml"];
+    assert!(book.contains(">S!$A$1:$C$5,S!$A$6:$C$18<"), "{book}");
+    assert!(warned(&done, "some of several rows"), "{:?}", done.warnings);
 }
 
 fn cells_of(xlsx: &[u8]) -> String {

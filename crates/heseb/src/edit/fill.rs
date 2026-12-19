@@ -509,7 +509,7 @@ impl Work<'_, '_> {
     ) -> Result<usize, String> {
         let (found, formulas) = self.cells_to_fill(growths)?;
         self.tell_braces(&formulas, "/fill");
-        let labels = self.fill_labels(filler, growths)?;
+        let labels = self.fill_labels(Some(filler), growths)?;
         let count = found.len();
         if count == 0 {
             return Ok(labels);
@@ -551,15 +551,16 @@ impl Work<'_, '_> {
 
     /// Fills the texts in totals rows where the tables say them once more.
     /// Gives how many.
-    fn fill_labels(&mut self, filler: &mut Filler, growths: &[Growth]) -> Result<usize, String> {
+    /// Without a filler only those change whose cells are given something.
+    pub(super) fn fill_labels(
+        &mut self,
+        mut filler: Option<&mut Filler>,
+        growths: &[Growth],
+    ) -> Result<usize, String> {
         let mut count = 0usize;
         for ti in 0..self.book.tables.len() {
-            let part = self.book.tables[ti].part.clone();
-            let text = self.book.pkg.read_text(&part)?;
-            if !text.contains("totalsRowLabel") || !text.contains("{{") {
-                continue;
-            }
             let t = &self.book.tables[ti];
+            let part = t.part.clone();
             let path = format!("/fill/{}", esc(&t.name));
             let mut rows = vec![t.range.r2];
             rows.extend(
@@ -568,6 +569,18 @@ impl Work<'_, '_> {
                     .filter(|g| g.table == ti && !g.repeats)
                     .map(Growth::bottom),
             );
+            let set = rows.iter().any(|r| {
+                let cells = (t.sheet, *r, t.range.c1)..=(t.sheet, *r, t.range.c2);
+                self.ops.range(cells).next().is_some()
+            });
+            if filler.is_none() && !set {
+                continue;
+            }
+            let text = self.book.pkg.read_text(&part)?;
+            let t = &self.book.tables[ti];
+            if !text.contains("totalsRowLabel") || !set && !text.contains("{{") {
+                continue;
+            }
             let mut col = t.range.c1;
             let out = patch::map_elements(&text, &mut |at| {
                 if at.name != "tableColumn" {
@@ -575,11 +588,11 @@ impl Work<'_, '_> {
                 }
                 let here = col;
                 col += 1;
-                let Some(label) = attr(at.attrs, "totalsRowLabel").filter(|l| l.contains("{{"))
-                else {
+                let Some(label) = attr(at.attrs, "totalsRowLabel") else {
                     return Change::default();
                 };
-                count += 1;
+                let open = label.contains("{{") && filler.is_some();
+                count += usize::from(open);
                 let write = |t: &str| {
                     Change::attr(
                         "totalsRowLabel",
@@ -594,6 +607,9 @@ impl Work<'_, '_> {
                         _ => write(""),
                     };
                 }
+                let Some(filler) = filler.as_deref_mut().filter(|_| open) else {
+                    return Change::default();
+                };
                 // What is wrong with it is said of the cell that shows it.
                 match in_text(filler, &unescape_x(&label), &path, &[]) {
                     Ok(new) if utf16_len(&new) <= crate::formula::functions::MAX_TEXT => {
