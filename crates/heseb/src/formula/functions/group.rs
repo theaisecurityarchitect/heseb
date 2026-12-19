@@ -228,12 +228,15 @@ fn functions(v: &Value) -> R<(Vec<Function>, bool)> {
     if a.rows > 1 && a.cols > 1 {
         return Err(open_question("for functions with names of their own"));
     }
-    if a.data.len() > 100 {
+    if a.height().saturating_mul(a.cols) > 100 {
         return Err(Stop::Unknown(
             "Heseb calculates this with up to 100 functions".into(),
         ));
     }
     let list: Vec<Function> = a.data.iter().map(Function::new).collect::<R<_>>()?;
+    if a.more > 0 {
+        return Err(open_question("for functions over empty rows"));
+    }
     if list.len() > 1 && list.iter().any(|f| f.name.is_none()) {
         return Err(open_question("for the name of a LAMBDA among several"));
     }
@@ -635,10 +638,12 @@ fn table(cx: &mut Cx, t: &Table) -> R<Value> {
     // The wholes of the columns, for each column of values.
     let mut whole_of: Vec<Value> = Vec::new();
     if shares {
-        for c in &cols {
+        for (i, c) in cols.iter().enumerate() {
             for v in 0..vs {
                 whole_of.push(match t.whole {
                     Whole::Column => part(cx, values, v, &c.rows)?,
+                    // The same for every column.
+                    Whole::All if i > 0 => whole_of[v].clone(),
                     Whole::All => part(cx, values, v, &src.rows)?,
                     _ => Value::Empty,
                 });

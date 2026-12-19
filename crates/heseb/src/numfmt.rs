@@ -1524,6 +1524,9 @@ fn render_fraction(toks: &[Tok], v: f64, loc: &Locale) -> Result<String, NotShow
         let most = 10u64.pow(den_toks.len().min(7) as u32) - 1;
         best_fraction(part, most)
     };
+    if num > 1_000_000_000_000_000 {
+        return Err(NotShown::Unsure);
+    }
     if whole_end.is_some() && num >= den {
         whole += 1.0;
         num = 0;

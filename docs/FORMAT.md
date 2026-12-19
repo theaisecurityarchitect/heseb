@@ -288,8 +288,13 @@ and `XMATCH` if upper and lower case make a difference.
 Whole columns such as `A:A` count with all their rows, also in `VSTACK`,
 `TAKE` and `SCAN`. `A1:.A99`, `A1.:A99` and `A1.:.A99` leave out the empty
 cells at the end, at the beginning or at both. `TEXT` shows numbers as Excel
-does, with fractions, exponents and conditions; a format for which that is not
-known, such as `"@"` for a number with many digits, is left to Excel.
+does, with fractions, exponents and conditions, and months and days in the
+language a format names: `"[$-407]mmmm"` is German. A text that says a number,
+such as `"12.5"`, is shown as that number. A format for which the result is not
+known, such as `"@"` for a number with many digits, is left to Excel. So are a
+few other questions without a sure answer: `INDEX` with a row but no column in
+several columns (write `INDEX(A1:B6,3,0)`), `MATCH(…,-1)` in values that are
+equal or not sorted, and amounts such as `"€5"` read from a text.
 
 `WEBSERVICE`, `IMAGE`, `RTD`, the `CUBE…` functions, `STOCKHISTORY`,
 `TRANSLATE`, `DETECTLANGUAGE` and `COPILOT` send what they are given out of

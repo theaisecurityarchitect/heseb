@@ -2582,3 +2582,109 @@ fn whole_columns_are_counted() {
         assert!(start.elapsed().as_secs() < 30, "{f}: {:?}", start.elapsed());
     }
 }
+
+#[test]
+fn arrays_held_at_once_are_bounded() {
+    // Small formulas that would fill the memory, or sort for ever.
+    let many = |part: &str, n: usize| vec![part; n].join(",");
+    let long = "SEQUENCE(1048576)";
+    for f in [
+        "ROWS(FILTER(T!A:IV,SEQUENCE(1048576)))".to_owned(),
+        "ROWS(SORTBY(T!A:BH,U!A:A))".to_owned(),
+        "SUMPRODUCT(T!A:IV*1,U!A:IV)".to_owned(),
+        "SUM(T!A:GR*1)".to_owned(),
+        format!("ROWS(VSTACK({}))", many("T!A:A*1", 120)),
+        format!("ROWS(HSTACK({}))", many("U!A:A", 250)),
+        format!("ROWS(CHOOSEROWS(T!A:A*1,{}))", many(long, 100)),
+        format!("COUNTIFS({})", many("T!A:A*1,\">0\"", 100)),
+        format!("SUM({})", many(long, 250)),
+        format!("{}{long}{}", format!("{long}+(").repeat(50), ")".repeat(50)),
+        "ROWS(TEXT(IF(SEQUENCE(500)>0,REPT(\"x\",32000)),REPT(\"@\",255)))".to_owned(),
+    ] {
+        let start = Instant::now();
+        let got = formula_on_two_sheets(&f);
+        assert!(
+            got.contains("larger than") || got.contains("so long"),
+            "{f}: {got}"
+        );
+        assert!(start.elapsed().as_secs() < 20, "{f}: {:?}", start.elapsed());
+    }
+    for f in [
+        "ROWS(SORT(SEQUENCE(100000,,1,0),SEQUENCE(100000,,1,0)))",
+        "ROWS(BYROW(T!A:DKJ*1,LAMBDA(r,1)))",
+        "COLUMNS(PIVOTBY(,SEQUENCE(3000),SEQUENCE(3000),PERCENTOF,,,,,,,2))",
+        "SUM(SEQUENCE(1000000)+SEQUENCE(1000000)+SEQUENCE(1000000))",
+        "ROWS(REDUCE(0,SEQUENCE(5000),LAMBDA(a,v,VSTACK(a,v))))",
+    ] {
+        let start = Instant::now();
+        assert_eq!(formula_on_two_sheets(f), "", "{f}");
+        assert!(start.elapsed().as_secs() < 30, "{f}: {:?}", start.elapsed());
+    }
+}
+
+/// What is said about a formula next to two sheets with one value each.
+fn formula_on_two_sheets(f: &str) -> String {
+    let doc = serde_json::json!({ "heseb": 1, "sheets": [
+        { "name": "S", "cells": { "A1": { "formula": format!("={f}") } } },
+        { "name": "T", "rows": [[1]] },
+        { "name": "U", "cells": { "A1000000": 1 } }
+    ] });
+    let done = heseb::render(&doc.to_string(), &Limits::default()).expect("written");
+    done.warnings.iter().map(|w| w.message.as_str()).collect()
+}
+
+#[test]
+fn numbers_without_end_are_errors() {
+    let huge = r#"VALUE(REPT("999,",110)&"999")"#;
+    for f in [
+        "INDEX(SEQUENCE(3,1,0,1E308),3)".to_owned(),
+        huge.to_owned(),
+        r#"-(REPT("999,",110)&"999")"#.to_owned(),
+        format!("SEQUENCE(3,1,1,{huge})"),
+        "LET(i,INDEX(SEQUENCE(3,1,0,1E308),3),n,INDEX(SEQUENCE(2,1,1,i),1),q,SEQUENCE(50),SORT(IF(MOD(q*q,5)=1,n,MOD(q*31,13))))".to_owned(),
+        r##"TEXT(10000000000000.3,"#/#######")"##.to_owned(),
+    ] {
+        let doc = serde_json::json!({ "heseb": 1, "sheets": [
+            { "name": "S", "cells": { "A1": { "formula": format!("={f}") } } }
+        ] });
+        let done = heseb::render(&doc.to_string(), &Limits::default()).expect("written");
+        let sheet = unzip(&done.xlsx).remove("xl/worksheets/sheet1.xml").expect("a sheet");
+        let sheet = String::from_utf8(sheet).expect("text").to_lowercase();
+        assert!(!sheet.contains("<v>inf") && !sheet.contains("<v>-inf") && !sheet.contains("<v>nan"), "{f}: {sheet}");
+    }
+}
+
+#[test]
+fn names_used_thousands_of_times_are_looked_at_once() {
+    let uses = vec!["nn"; 2_700].join("+");
+    let cells: String = (2..=40)
+        .map(|r| format!("<row r=\"{r}\"><c r=\"H{r}\"><f t=\"shared\" si=\"0\"/></c></row>"))
+        .collect();
+    let rows = format!(
+        "<row r=\"1\"><c r=\"H1\"><f t=\"shared\" si=\"0\" ref=\"H1:H40\">{uses}+A1:A3</f></c></row>{cells}"
+    );
+    let mut parts = excel_parts(CT_BOOK, SHEET1);
+    for (name, content) in &mut parts {
+        if name == "xl/worksheets/sheet2.xml" {
+            *content = unzip(&data_sheet(&rows)).remove(&*name).expect("a sheet");
+        }
+        if name == "xl/workbook.xml" {
+            let names = format!(
+                "</sheets><definedNames><definedName name=\"nn\">1{}</definedName></definedNames>",
+                "+1".repeat(4_000)
+            );
+            let book = String::from_utf8(content.clone()).expect("text");
+            assert!(book.contains("</sheets>"));
+            *content = book.replace("</sheets>", &names).into_bytes();
+        }
+    }
+    // The steps run out at once; what is not counted must not take long.
+    let limits = Limits {
+        calc_steps: 1_000_000,
+        ..Limits::default()
+    };
+    let start = Instant::now();
+    let json = r#"{ "heseb": 1, "cells": { "Data": { "J1": 1 } } }"#;
+    edit(&zip_of(&parts), json, &limits).unwrap_or_else(|e| panic!("{e}"));
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}

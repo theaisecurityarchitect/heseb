@@ -42,6 +42,9 @@ pub type R<T> = Result<T, Stop>;
 /// The most cells one array may hold during a calculation.
 pub const MAX_ARRAY_CELLS: usize = 1 << 20;
 
+/// The most cells that the arrays a function works on hold together.
+pub const MAX_HELD: usize = 10 * MAX_ARRAY_CELLS;
+
 /// The most cells below the rows in use that a formula fills.
 const MAX_REPEATED: usize = 100_000;
 
@@ -303,6 +306,8 @@ pub struct Engine {
     sheet_index: HashMap<String, u32>,
     /// The defined names, by lower-case name; names of a sheet as `sheet!name`.
     names: HashMap<String, NameDef>,
+    /// Which of them may fill several cells, by key and sheet.
+    spilling: RefCell<HashMap<(String, u32), bool>>,
     /// The tables.
     pub tables: Vec<TableInfo>,
     table_index: HashMap<String, u32>,
@@ -640,6 +645,7 @@ impl Engine {
             ),
             None => name.to_lowercase(),
         };
+        self.spilling.borrow_mut().clear();
         self.names.insert(
             key,
             NameDef {
@@ -659,6 +665,7 @@ impl Engine {
             Some(s) => format!("{}!{}", s.name.to_lowercase(), name.to_lowercase()),
             None => name.to_lowercase(),
         };
+        self.spilling.borrow_mut().clear();
         if let Some(def) = self.names.get_mut(&key) {
             def.known = false;
         }
@@ -676,6 +683,19 @@ impl Engine {
             self.sheets.get(sheet as usize)?.name.to_lowercase()
         );
         self.names.get(&local).or_else(|| self.names.get(&lower))
+    }
+
+    /// Whether what a name stands for, as `sheet` sees it, may fill several
+    /// cells. Remembered, as a formula may use a name thousands of times.
+    pub fn name_spills(&self, name: &str, def: &NameDef, sheet: u32) -> bool {
+        let home = def.scope.unwrap_or(sheet);
+        let key = (self.key_seen(name, sheet), home);
+        if let Some(known) = self.spilling.borrow().get(&key) {
+            return *known;
+        }
+        let spills = self.may_spill(&def.expr, home);
+        self.spilling.borrow_mut().insert(key, spills);
+        spills
     }
 
     /// The function by which a name, as `sheet` sees it, reaches out of the
@@ -1106,6 +1126,8 @@ impl Engine {
             Value::Empty | Value::Num(0.0) => Value::Num(0.0),
             Value::Lambda(_) => Value::Err(ErrKind::Calc),
             Value::Array(_) | Value::Ref(_) | Value::Refs(_) => Value::Err(ErrKind::Value),
+            // No file can hold it.
+            Value::Num(n) if !n.is_finite() => Value::Err(ErrKind::Num),
             other => other.clone(),
         };
         let first = match &v {

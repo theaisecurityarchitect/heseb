@@ -2,6 +2,7 @@
 //! `LAMBDA`.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::{FuncDef, MANY, NONE, func, func_a};
@@ -43,6 +44,14 @@ fn and_more(v: Value, more: usize) -> Value {
 
 fn row_of(a: &Array, r: usize) -> Vec<Value> {
     (0..a.cols).map(|c| a.far(r, c).clone()).collect()
+}
+
+/// What comparing costs when so many lines are sorted by several keys.
+fn compared(lines: usize, keys: usize) -> u64 {
+    let steps = u64::from(lines.max(2).ilog2());
+    (lines as u64)
+        .saturating_mul(steps)
+        .saturating_mul(keys as u64 - 1)
 }
 
 /// The written rows of a column.
@@ -133,6 +142,7 @@ impl Items {
             });
         }
         let values = cx.array(v)?;
+        cx.hold(&values)?;
         Ok(Self {
             rows: values.rows,
             cols: values.cols,
@@ -217,6 +227,9 @@ fn choose(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
     let mut picks = Vec::new();
     for arg in &a[1..] {
         let idx = cx.array(arg)?;
+        if picks.len() + idx.data.len() > MAX_ARRAY_CELLS {
+            return Err(too_large());
+        }
         for v in &idx.data {
             let n = cx.int(v)?;
             let i = if n > 0 { n - 1 } else { len as i64 + n };
@@ -244,10 +257,19 @@ fn choose(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
 fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
     let mut parts = Vec::new();
     for arg in a {
-        parts.extend(cx.layers(arg)?);
+        for part in cx.layers(arg)? {
+            cx.hold(&part)?;
+            parts.push(part);
+        }
     }
     if !horizontal {
         let before_last = parts.len().saturating_sub(1);
+        let cells = parts[..before_last].iter().fold(0usize, |n, p| {
+            n.saturating_add(p.height().saturating_mul(p.cols))
+        });
+        if cells > MAX_ARRAY_CELLS {
+            return Err(too_large());
+        }
         for p in &mut parts[..before_last] {
             *p = cx.whole(Arc::clone(p))?;
         }
@@ -408,7 +430,7 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
     if let Value::Array(fs) = &a[1] {
         // With several functions Excel gives what each makes of the first
         // line, in the shape of the functions.
-        if fs.data.len() > 100 {
+        if fs.height().saturating_mul(fs.cols) > 100 {
             return Err(Stop::Unknown(
                 "Heseb calculates this with up to 100 functions".into(),
             ));
@@ -428,7 +450,7 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
             };
             data.push(single(cx, v)?);
         }
-        return grid(fs.rows, fs.cols, data);
+        return grid(fs.rows, fs.cols, data).map(|v| and_more(v, fs.more));
     }
     let f = lambda(&a[1])?;
     // Of a range each line is a range itself, for SUBTOTAL and ROW.
@@ -438,8 +460,12 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
     };
     let n = if rows { arr.height() } else { arr.cols };
     let mut out = Vec::with_capacity(n);
+    // Rows that repeat the last one are one line handed on.
+    let mut same: Option<Value> = None;
     for i in 0..n {
-        let line = if let Some(AreaRef { sheet, mut range }) = area {
+        let line = if let Some(line) = same.clone() {
+            line
+        } else if let Some(AreaRef { sheet, mut range }) = area {
             if rows {
                 range.r1 += i as u32;
                 range.r2 = range.r1;
@@ -449,7 +475,12 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
             }
             Value::Ref(AreaRef { sheet, range })
         } else if rows {
-            Value::Array(Arc::new(Array::row(row_of(&arr, i))))
+            cx.eng.tick(arr.cols as u64 / 4)?;
+            let line = Value::Array(Arc::new(Array::row(row_of(&arr, i))));
+            if i + 1 >= arr.rows {
+                same = Some(line.clone());
+            }
+            line
         } else {
             Value::Array(Arc::new(arr.part(0..arr.height(), i..i + 1)))
         };
@@ -494,6 +525,17 @@ pub const FUNCS: &[FuncDef] = &[
         if by_rows {
             let written = arr.rows.max(keep.rows);
             let last = flags.len() - 1;
+            let kept = flags.iter().filter(|f| **f).count()
+                + if flags[last] {
+                    written - flags.len()
+                } else {
+                    0
+                };
+            let cells = kept.saturating_mul(arr.cols);
+            if cells > MAX_ARRAY_CELLS.max(arr.data.len()) {
+                return Err(too_large());
+            }
+            cx.eng.tick(cells as u64)?;
             let rows: Vec<Vec<Value>> = (0..written)
                 .filter(|r| flags[(*r).min(last)])
                 .map(|r| row_of(&arr, r))
@@ -540,12 +582,24 @@ pub const FUNCS: &[FuncDef] = &[
                 "for more or fewer directions than lines",
             ));
         }
+        // A line counts where it is named first.
+        let mut seen = HashSet::new();
+        let (index, order): (Vec<i64>, Vec<i64>) = index
+            .iter()
+            .zip(order.iter().cycle())
+            .filter(|(i, _)| seen.insert(**i))
+            .map(|(i, o)| (*i, *o))
+            .unzip();
         // Rows with nothing to sort by come last, as they stand.
         let stays = |i: &i64| matches!(arr.last_row()[*i as usize - 1], Value::Empty);
         if !by_col && arr.more > 0 && !index.iter().all(stays) {
             arr = cx.whole(arr)?;
         }
         cx.eng.tick(arr.data.len() as u64 * 2)?;
+        cx.eng.tick(compared(
+            if by_col { arr.cols } else { arr.rows },
+            index.len(),
+        ))?;
         let line = |i: i64| {
             let i = i as usize - 1;
             if by_col { i.min(arr.rows - 1) } else { i }
@@ -569,7 +623,7 @@ pub const FUNCS: &[FuncDef] = &[
         let cmp = |x: &Vec<Value>, y: &Vec<Value>| {
             index
                 .iter()
-                .zip(order.iter().cycle())
+                .zip(&order)
                 .map(|(i, order)| one(&x[line(*i)], &y[line(*i)], *order))
                 .find(|o| *o != Ordering::Equal)
                 .unwrap_or(Ordering::Equal)
@@ -590,6 +644,7 @@ pub const FUNCS: &[FuncDef] = &[
         let mut i = 1;
         while i < a.len() {
             let key = cx.long(&a[i])?;
+            cx.hold(&key)?;
             let order = opt_int(cx, a.get(i + 1), 1)?;
             if !matches!(order, 1 | -1) {
                 return Err(ErrKind::Value.into());
@@ -611,12 +666,14 @@ pub const FUNCS: &[FuncDef] = &[
             if keys.iter().all(|(k, _)| k.more > 0 && blank(k.last_row())) {
                 let all = keys.iter().map(|(k, _)| k.rows).chain([arr.rows]);
                 let rows = all.max().unwrap_or(1);
-                arr = Arc::new(arr.stretched(rows));
+                arr = cx.stretch(&arr, rows)?;
+                cx.room(rows.saturating_mul(keys.len()))?;
                 for (k, _) in &mut keys {
-                    *k = Arc::new(k.stretched(rows));
+                    *k = cx.stretch(k, rows)?;
                 }
             } else {
                 arr = cx.whole(arr)?;
+                cx.room(arr.rows.saturating_mul(keys.len()))?;
                 for (k, _) in &mut keys {
                     *k = cx.whole(Arc::clone(k))?;
                 }
@@ -624,6 +681,7 @@ pub const FUNCS: &[FuncDef] = &[
         }
         let n = if by_rows { arr.rows } else { arr.cols };
         cx.eng.tick(arr.data.len() as u64 * 2)?;
+        cx.eng.tick(compared(n, keys.len()))?;
         for (k, _) in &keys {
             cx.eng.tick(sort_cost(k.data.iter()))?;
         }

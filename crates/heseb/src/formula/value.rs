@@ -249,10 +249,9 @@ pub fn num_eq(a: f64, b: f64) -> bool {
 pub fn num_cmp(a: f64, b: f64) -> Ordering {
     if num_eq(a, b) {
         Ordering::Equal
-    } else if a < b {
-        Ordering::Less
     } else {
-        Ordering::Greater
+        // What is no number has its place, too, or sorting would fail.
+        a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
     }
 }
 
@@ -639,6 +638,9 @@ pub fn parse_number(s: &str) -> Option<f64> {
     }
     let finish = |n: f64| {
         let n = if percent { n / 100.0 } else { n };
+        if !n.is_finite() {
+            return None;
+        }
         Some(if neg { -n } else { n })
     };
     if body.contains(',') {

@@ -222,6 +222,8 @@ fn lookup_table(cx: &mut Cx, a: &[Value], vertical: bool) -> R<Value> {
     let full_width = match &a[1] {
         Value::Ref(r) if vertical => r.range.cols() as usize,
         Value::Ref(r) => r.range.rows() as usize,
+        // The rows below that are empty count, too.
+        _ if !vertical => width + blank,
         _ => width,
     };
     if index as usize > full_width {

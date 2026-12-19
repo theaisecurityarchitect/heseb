@@ -1,11 +1,12 @@
 //! Calculates one formula.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, TableRef, UnOp};
-use super::engine::{Engine, MAX_ARRAY_CELLS, R, Stop};
+use super::engine::{Engine, MAX_ARRAY_CELLS, MAX_HELD, R, Stop};
 use super::functions::{self, Kind};
 use super::value::{AreaRef, Array, Lambda, Value, compare_counted, general, length, parse_number};
 use crate::addr::{CellRef, Range};
@@ -33,6 +34,9 @@ pub struct Cx<'e> {
     pub table: Option<u32>,
     scope: Vec<(String, Value)>,
     frames: u32,
+    /// The cells of the arrays that wait for the function they are
+    /// arguments of, all the way up.
+    held: Cell<usize>,
 }
 
 impl<'e> Cx<'e> {
@@ -46,6 +50,7 @@ impl<'e> Cx<'e> {
             table,
             scope: Vec::new(),
             frames: 0,
+            held: Cell::new(0),
         }
     }
 
@@ -69,8 +74,14 @@ impl<'e> Cx<'e> {
             ));
         }
         self.frames += 1;
+        let held = self.held.get();
         let out = self.eval_inside(e);
         self.frames -= 1;
+        // What was held inside is gone but for the result.
+        self.held.set(held);
+        if let Ok(Value::Array(a)) = &out {
+            self.hold(a)?;
+        }
         out
     }
 
@@ -136,7 +147,9 @@ impl<'e> Cx<'e> {
             cur = a;
         }
         let mut acc = self.eval(cur)?;
+        let held = self.held.get();
         for (op, b) in spine.into_iter().rev() {
+            self.held.set(held);
             let rhs = self.eval(b)?;
             acc = self.binary(op, acc, rhs)?;
         }
@@ -275,10 +288,25 @@ impl<'e> Cx<'e> {
     pub fn deref(&self, v: Value) -> R<Value> {
         match v {
             Value::Ref(a) if a.range.area() == 1 => self.eng.cell(a.sheet, a.range.r1, a.range.c1),
-            Value::Ref(a) => Ok(Value::Array(Arc::new(self.eng.to_array(a)?))),
+            Value::Ref(a) => {
+                let a = Arc::new(self.eng.to_array(a)?);
+                self.hold(&a)?;
+                Ok(Value::Array(a))
+            }
             Value::Refs(_) => Ok(Value::Err(ErrKind::Value)),
             other => Ok(other),
         }
+    }
+
+    /// Counts an array that is kept while more are made. One that is used
+    /// elsewhere, too, was counted there.
+    pub fn hold(&self, a: &Arc<Array>) -> R<()> {
+        if Arc::strong_count(a) > 1 {
+            return Ok(());
+        }
+        let cells = self.held.get().saturating_add(a.data.len());
+        self.held.set(cells);
+        self.room(cells)
     }
 
     /// The one value of an argument that takes one. Several are for Excel:
@@ -359,6 +387,40 @@ impl<'e> Cx<'e> {
         }
         self.eng.tick(cells as u64 / 4)?;
         Ok(Arc::new(a.stretched(usize::MAX)))
+    }
+
+    /// An array with at least `rows` rows written out, or all it has.
+    pub fn stretch(&self, a: &Array, rows: usize) -> R<Arc<Array>> {
+        let cells = rows.min(a.height()).saturating_mul(a.cols);
+        if cells > MAX_ARRAY_CELLS.max(a.data.len()) {
+            return Err(Self::too_much());
+        }
+        self.eng.tick(cells as u64 / 4)?;
+        Ok(Arc::new(a.stretched(rows)))
+    }
+
+    /// Asks whether arrays of so many cells may stand side by side.
+    pub fn room(&self, cells: usize) -> R<()> {
+        if cells > MAX_HELD {
+            return Err(Self::too_much());
+        }
+        Ok(())
+    }
+
+    fn too_much() -> Stop {
+        Stop::Unknown("what it works on is larger than Heseb calculates with".into())
+    }
+
+    /// How many values the rows of an array that are not written out hold.
+    fn repeated(v: &Value) -> usize {
+        match v {
+            Value::Array(a) if a.more > 0 => {
+                let last = a.last_row().iter();
+                let some = last.filter(|v| !matches!(v, Value::Empty)).count();
+                some.saturating_mul(a.more)
+            }
+            _ => 0,
+        }
     }
 
     /// An argument as a grid of values, where rows at the end that are the
@@ -444,6 +506,7 @@ impl<'e> Cx<'e> {
     /// turned into a number.
     pub fn numbers(&self, args: &[Value]) -> R<Vec<f64>> {
         let mut out = Vec::new();
+        self.room(args.iter().map(Self::repeated).sum())?;
         for a in args {
             self.each(a, &mut |v, from_range| {
                 match v {
@@ -463,6 +526,7 @@ impl<'e> Cx<'e> {
     /// ranges count as 0 and booleans as 1 and 0.
     pub fn numbers_a(&self, args: &[Value]) -> R<Vec<f64>> {
         let mut out = Vec::new();
+        self.room(args.iter().map(Self::repeated).sum())?;
         for a in args {
             self.each(a, &mut |v, from_range| {
                 match v {
@@ -811,7 +875,10 @@ impl<'e> Cx<'e> {
         }
         let saved = std::mem::replace(&mut self.scope, scope);
         self.frames += CALL_FRAMES;
+        let held = self.held.get();
         let out = self.eval(&l.body);
+        // Whoever calls it again and again looks after the results.
+        self.held.set(held);
         self.frames -= CALL_FRAMES;
         self.scope = saved;
         match out {
@@ -1416,8 +1483,7 @@ impl Engine {
                 }
                 Expr::Name(n) => {
                     if let Some(def) = self.name(n, sheet) {
-                        let home = def.scope.unwrap_or(sheet);
-                        if single && (!def.known || self.may_spill(&def.expr, home)) {
+                        if single && (!def.known || self.name_spills(n, def, sheet)) {
                             return true;
                         }
                     }

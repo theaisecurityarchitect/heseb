@@ -133,6 +133,11 @@ fn gcd(mut a: f64, mut b: f64) -> f64 {
 /// part of the result is how many cells of each argument lie outside, which
 /// are empty.
 pub fn aligned(cx: &Cx, args: &[&Value]) -> R<(Vec<Arc<Array>>, u64)> {
+    let repeated = args.iter().map(|v| match v {
+        Value::Array(a) if a.more > 0 => a.height().saturating_mul(a.cols),
+        _ => 0,
+    });
+    cx.room(repeated.fold(0, usize::saturating_add))?;
     let mut whole = Vec::with_capacity(args.len());
     for v in args {
         whole.push(match v {
@@ -177,11 +182,12 @@ fn aligned_long(cx: &Cx, args: &[&Value]) -> R<(Vec<Arc<Array>>, u64, usize)> {
     if repeats {
         rows = (rows + 1).min(full.0 as usize);
     }
+    cx.room(rows.saturating_mul(cols).saturating_mul(args.len()))?;
     let mut out = Vec::with_capacity(args.len());
     for v in args {
         out.push(match v {
             Value::Ref(a) => Arc::new(cx.eng.dense(*a, rows, cols)?),
-            Value::Array(a) if a.rows < rows => Arc::new(a.stretched(rows)),
+            Value::Array(a) if a.rows < rows => cx.stretch(a, rows)?,
             other => cx.long(other)?,
         });
     }
@@ -943,6 +949,10 @@ pub const FUNCS: &[FuncDef] = &[
         }
         let (rows, cols) = (rows as usize, cols as usize);
         cx.eng.tick((rows * cols) as u64)?;
+        let last = start + step * (rows * cols - 1) as f64;
+        if !last.is_finite() {
+            return Err(ErrKind::Num.into());
+        }
         let data = (0..rows * cols)
             .map(|i| Value::Num(start + step * i as f64))
             .collect();

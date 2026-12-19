@@ -85,10 +85,7 @@ impl Settling<'_> {
                     if !def.known {
                         return Err(Unclear);
                     }
-                    if self
-                        .eng
-                        .may_spill(&def.expr, def.scope.unwrap_or(self.sheet))
-                    {
+                    if self.eng.name_spills(n, def, self.sheet) {
                         self.put(e);
                     }
                 }

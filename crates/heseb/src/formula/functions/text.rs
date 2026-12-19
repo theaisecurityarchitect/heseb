@@ -529,6 +529,14 @@ pub const FUNCS: &[FuncDef] = &[
         let digits = matches!(&v, Value::Num(n) if n.abs() > 1e21);
         cx.eng
             .tick(code.len() as u64 + if digits { 300 } else { 0 })?;
+        // So long that no cell could hold it.
+        if let Value::Text(s) = &v {
+            let marks = code.matches('@').count() as u64;
+            cx.eng.tick(marks.min(4) * s.len() as u64 / 4)?;
+            if marks > 4 && marks * s.len() as u64 > 4 * 4 * MAX_TEXT as u64 {
+                return Err(open_question("for so long a text in this format"));
+            }
+        }
         let show = |v: &Value| crate::numfmt::text_value(&code, v, cx.eng.from_1904);
         // A text that says a number is shown as that number.
         let said = match &v {
