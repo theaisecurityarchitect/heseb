@@ -118,15 +118,17 @@ fn the_tasks_for_models_can_be_done() {
     for task in score::tasks() {
         let id = task["id"].as_str().expect("a name");
         let answer = std::fs::read_to_string(format!("{dir}{id}.json")).expect(id);
-        let given = score::given(&task).expect(id);
-        let file = match (&given, task["given"]["workbook"] == true) {
-            (Some(book), true) => heseb::edit::edit(book, &answer, &limits).expect(id).xlsx,
-            _ => heseb::render(&answer, &limits).expect(id).xlsx,
+        let file = match task["make"]["given.xlsx"].as_str() {
+            Some(name) => {
+                let book = parts::example(name).expect(id);
+                let book = heseb::render(book, &limits).expect(id).xlsx;
+                heseb::edit::edit(&book, &answer, &limits).expect(id).xlsx
+            }
+            None => heseb::render(&answer, &limits).expect(id).xlsx,
         };
         assert_eq!(score::score(&task, &file), Ok(vec![]), "{id}");
         assert_ne!(score::score(&task, &empty), Ok(vec![]), "{id}");
-        if let (Some(text), false) = (&given, task["given"]["workbook"] == true) {
-            let text = std::str::from_utf8(text).expect(id);
+        if let Some(text) = task["give"]["given.json"].as_str() {
             let said = heseb::render(text, &limits).expect_err(id).to_string();
             assert!(said.contains("did you mean \"bold\"?"), "{said}");
         }

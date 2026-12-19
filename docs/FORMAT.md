@@ -258,6 +258,10 @@ result that is an error value, such as `#DIV/0!`, is reported as a warning
 with its cell. What Heseb cannot calculate is reported as a warning too and
 left to Excel, which calculates everything again when it opens the file:
 
+A word that is right in itself but has no effect where it stands, such as an
+axis for a pie chart or `count` for a condition that does not count, gives a
+warning with its path.
+
 - `RAND`, `RANDBETWEEN`, `RANDARRAY`, and `TODAY` and `NOW` without `now`
 - functions that ask a server or read something outside the cells: the
   `CUBE…` functions, `WEBSERVICE`, `IMAGE`, `STOCKHISTORY`, `RTD`,

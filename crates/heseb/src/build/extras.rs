@@ -616,6 +616,23 @@ impl Builder<'_> {
                 }
             }
         };
+        let any = v.allow == Allow::Any;
+        self.idle(
+            path,
+            &[
+                ("error", any && v.error.is_some()),
+                ("error_style", any && v.error_style != ErrorStyle::Stop),
+                ("blank", any && !v.blank),
+            ],
+            "\"allow\": \"any\" refuses nothing",
+            None,
+        );
+        self.idle(
+            path,
+            &[("dropdown", v.allow != Allow::List && !v.dropdown)],
+            "only a list has an arrow",
+            None,
+        );
         let prompt = self.message(v.prompt.as_ref(), &format!("{path}/prompt"));
         let error = self.message(v.error.as_ref(), &format!("{path}/error"));
         Some(PlanValidation {
@@ -670,6 +687,50 @@ impl Builder<'_> {
                 return None;
             }
         }
+        let (locked, hidden) = (c.props.locked.is_some(), c.props.hide_formula.is_some());
+        self.idle(
+            path,
+            &[
+                ("locked", locked),
+                ("hide_formula", hidden),
+                ("script", c.props.script.is_some()),
+                ("shrink", c.props.shrink.is_some()),
+            ],
+            "a conditional format cannot change this",
+            None,
+        );
+        let between = matches!(c.when, Some(When::Between | When::NotBetween));
+        let first = matches!(c.when, Some(When::Top | When::Bottom));
+        let compares = matches!(
+            c.when,
+            Some(
+                When::Equal
+                    | When::NotEqual
+                    | When::Greater
+                    | When::GreaterEqual
+                    | When::Less
+                    | When::LessEqual
+                    | When::Contains
+                    | When::NotContains
+                    | When::BeginsWith
+                    | When::EndsWith
+            )
+        );
+        let icons = c.icons.is_some();
+        self.idle(
+            path,
+            &[
+                ("value", !compares && c.value.is_some()),
+                ("min", !between && c.min.is_some()),
+                ("max", !between && c.max.is_some()),
+                ("count", !first && c.count.is_some()),
+                ("percent", !first && c.percent),
+                ("reverse", !icons && c.reverse),
+                ("icons_only", !icons && c.icons_only),
+            ],
+            "this condition does not ask for it",
+            None,
+        );
         let val = |b: &mut Self, v: &Option<Json>, key: &str| -> Option<String> {
             match v {
                 Some(v) => b.operand(v, Operand::Free, si, at, &format!("{path}/{key}")),
@@ -1104,6 +1165,24 @@ impl Builder<'_> {
                 other => other.clone(),
             };
             self.sheets[si].protect = Some(PlanProtect { password, allow });
+        } else {
+            let s = &self.sheets[si];
+            let mut used: Vec<u32> = s.cells.values().map(|c| c.style).collect();
+            used.extend(s.columns.values().map(|c| c.style));
+            used.extend(s.rows.values().map(|r| r.style));
+            used.sort_unstable();
+            used.dedup();
+            let guarded = |id: &u32| {
+                let look = &self.styles[*id as usize];
+                look.locked == Some(false) || look.hide_formula == Some(true)
+            };
+            if used.iter().any(guarded) {
+                self.warn(
+                    &format!("/sheets/{si}"),
+                    "cells say \"locked\" or \"hide_formula\", which changes nothing as long as the sheet is not protected",
+                    Some("add \"protect\": true to the sheet".into()),
+                );
+            }
         }
     }
 }

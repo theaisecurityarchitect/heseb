@@ -711,6 +711,26 @@ impl Builder<'_> {
         });
     }
 
+    /// Warns of each word that was given where it changes nothing.
+    fn idle(&mut self, path: &str, words: &[(&str, bool)], why: &str, hint: Option<&str>) {
+        for (word, _) in words.iter().filter(|w| w.1) {
+            self.warn(
+                &format!("{path}/{word}"),
+                format!("{why}; \"{word}\" changes nothing"),
+                hint.map(str::to_owned),
+            );
+        }
+    }
+
+    fn idle_collapsed(&mut self, path: &str, collapsed: bool, level: u8) {
+        self.idle(
+            path,
+            &[("collapsed", collapsed && level == 0)],
+            "this belongs to no group",
+            Some("a group is made of neighbours that each say \"level\": 1 or more"),
+        );
+    }
+
     // ----- styles -----
 
     /// The theme, checked.
@@ -1978,6 +1998,7 @@ impl Builder<'_> {
                     None,
                 );
             }
+            self.idle_collapsed(&p, c.collapsed, c.level);
             let style = self.look(&c.style.0, &c.props, &p);
             for col in a..=b {
                 if self.sheets[si].columns.contains_key(&col) {
@@ -2117,6 +2138,7 @@ impl Builder<'_> {
                         );
                     }
                 }
+                self.idle_collapsed(&rp, row.collapsed, row.level);
                 let style = self.look(&row.style.0, &row.props, &rp);
                 if style != 0 {
                     self.row_style[si].insert(r, style);
@@ -2767,6 +2789,26 @@ impl Builder<'_> {
                 c.0.total.is_some() || c.0.total_label.is_some() || c.0.total_formula.is_some()
             })
         });
+        for (ci, c) in t.columns.iter().enumerate() {
+            let cp = format!("{path}/columns/{ci}");
+            self.idle(
+                &cp,
+                &[
+                    ("total", !totals && c.0.total.is_some()),
+                    ("total_label", !totals && c.0.total_label.is_some()),
+                    ("total_formula", !totals && c.0.total_formula.is_some()),
+                ],
+                "the table shows no totals row",
+                Some("leave out \"totals\": false"),
+            );
+            let keyed = t.from.is_some() || t.rows.iter().any(|r| matches!(r, TableRow::Map(_)));
+            self.idle(
+                &cp,
+                &[("field", !keyed && c.0.field.is_some())],
+                "the rows are lists, which go by the order of the columns",
+                None,
+            );
+        }
         // A table always has at least one row of data.
         let body = n_rows.max(1) as u64;
         let height = u64::from(t.header) + body + u64::from(totals);
@@ -3744,6 +3786,103 @@ impl Builder<'_> {
         a
     }
 
+    /// Warns of what is said of axes, gaps and the like where a chart of this
+    /// kind has none.
+    fn idle_chart_words(&mut self, c: &Chart, series: &[PlanSeries], path: &str) {
+        use ChartKind as K;
+        let given = |a: &Axis| *a != Axis::default();
+        let round = matches!(c.kind, K::Pie | K::Doughnut);
+        let second = series.iter().any(|s| s.secondary);
+        if round {
+            self.idle(
+                path,
+                &[
+                    ("x_axis", given(&c.x_axis)),
+                    ("y_axis", given(&c.y_axis)),
+                    ("y2_axis", given(&c.y2_axis)),
+                ],
+                "a pie or doughnut chart has no axes",
+                None,
+            );
+        } else {
+            self.idle(
+                path,
+                &[("y2_axis", !second && given(&c.y2_axis))],
+                "no series uses the second axis",
+                Some("give a series \"axis\": \"secondary\""),
+            );
+            if !matches!(c.kind, K::Scatter | K::Bubble) {
+                let x = &c.x_axis;
+                // A stock chart counts days there, if they are days.
+                let days = series.first().and_then(|s| s.categories);
+                let named = days.is_none_or(|r| {
+                    let cells = &self.sheets[r.sheet].cells;
+                    let col = r.range.c1;
+                    (r.range.r1..=r.range.r2).take(1000).any(|row| {
+                        let cell = cells.get(&(row, col));
+                        matches!(cell.map(|c| &c.content), Some(Content::Text(_)))
+                    })
+                });
+                let names = c.kind != K::Stock || named;
+                self.idle(
+                    &format!("{path}/x_axis"),
+                    &[
+                        ("min", names && x.min.is_some()),
+                        ("max", names && x.max.is_some()),
+                        ("step", names && x.step.is_some()),
+                        ("log", x.log),
+                    ],
+                    "this axis names the categories and does not count",
+                    Some("the values run along \"y_axis\""),
+                );
+            }
+        }
+        let kinds = || series.iter().map(|s| s.kind.unwrap_or(c.kind));
+        let barred = kinds().any(|k| matches!(k, K::Column | K::Bar));
+        self.idle(
+            path,
+            &[
+                ("gap", !barred && c.gap.is_some()),
+                ("overlap", !barred && c.overlap.is_some()),
+            ],
+            "only columns and bars stand apart or over each other",
+            None,
+        );
+        self.idle(
+            path,
+            &[(
+                "markers",
+                c.kind == K::Scatter && c.smooth.is_none() && c.markers == Some(false),
+            )],
+            "without lines a scatter chart has only its points",
+            Some("\"smooth\": false or true draws lines"),
+        );
+        for (i, s) in c.series.iter().enumerate() {
+            let sp = format!("{path}/series/{i}");
+            self.idle(
+                &sp,
+                &[("axis", round && s.axis == AxisSide::Secondary)],
+                "a pie or doughnut chart has no axes",
+                None,
+            );
+            self.idle(
+                &sp,
+                &[
+                    ("smooth", c.kind == K::Scatter && s.smooth.is_some()),
+                    ("markers", c.kind == K::Scatter && s.markers.is_some()),
+                ],
+                "a scatter chart draws all its series alike",
+                Some("say it for the whole chart"),
+            );
+            self.idle(
+                &sp,
+                &[("color", c.kind == K::Stock && s.color.is_some())],
+                "the series of a stock chart are drawn as one",
+                None,
+            );
+        }
+    }
+
     /// Warns of words for lines where a chart has none.
     fn line_words(
         &mut self,
@@ -4144,6 +4283,7 @@ impl Builder<'_> {
             c.markers == Some(true),
             path,
         );
+        self.idle_chart_words(c, &series, path);
         let mut kinds: Vec<ChartKind> = series.iter().filter_map(|s| s.kind).collect();
         kinds.sort_by_key(|k| *k as u8);
         kinds.dedup();

@@ -161,3 +161,101 @@ fn schema_is_made() {
     assert!(text.contains("\"Sheet\""));
     assert!(text.len() > 10_000);
 }
+
+/// What changes nothing is said, each with its path; what does is not.
+#[test]
+fn words_without_effect_are_named() {
+    let told = |sheet: &str| -> Vec<String> {
+        let rows = r#""rows": [["a", 1, 4], ["b", 2, 5]]"#;
+        let p = plan(&format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", {rows}, {sheet} }}] }}"#
+        ));
+        let idle = p
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("changes nothing"));
+        idle.map(|w| w.path.trim_start_matches("/sheets/0").to_owned())
+            .collect()
+    };
+    let chart = |rest: &str| {
+        told(&format!(
+            r#""charts": [{{ "at": "F1", "series": [{{ "values": "B1:B2", "categories": "A1:A2" }}], {rest} }}]"#
+        ))
+    };
+    let c = |words: &[&str]| -> Vec<String> {
+        words.iter().map(|w| format!("/charts/0/{w}")).collect()
+    };
+    assert_eq!(
+        chart(
+            r#""type": "column", "x_axis": { "min": 1, "title": "x" }, "y_axis": { "min": 0 }, "y2_axis": { "title": "z" }, "gap": 50"#
+        ),
+        c(&["y2_axis", "x_axis/min"])
+    );
+    assert_eq!(
+        chart(r#""type": "pie", "y_axis": { "min": 0 }, "gap": 50"#),
+        c(&["y_axis", "gap"])
+    );
+    assert_eq!(chart(r#""type": "line", "overlap": 50"#), c(&["overlap"]));
+    let when = |rest: &str| {
+        told(&format!(
+            r#""conditional": [{{ "range": "B1:B2", {rest} }}]"#
+        ))
+    };
+    let w = |words: &[&str]| -> Vec<String> {
+        words
+            .iter()
+            .map(|w| format!("/conditional/0/{w}"))
+            .collect()
+    };
+    assert_eq!(
+        when(r##""when": "top", "count": 3, "percent": true, "fill": "#ff0000""##),
+        w(&[])
+    );
+    assert_eq!(
+        when(
+            r##""when": "duplicate", "count": 3, "value": 2, "fill": "#ff0000", "locked": false"##
+        ),
+        w(&["locked", "value", "count"])
+    );
+    assert_eq!(when(r#""icons": "3-flags", "reverse": true"#), w(&[]));
+    assert_eq!(
+        told(r#""validations": [{ "range": "B1", "allow": "any", "error_style": "warning" }]"#),
+        ["/validations/0/error_style"]
+    );
+    assert_eq!(
+        told(
+            r#""columns": { "A": { "collapsed": true }, "B:C": { "level": 1, "collapsed": true } }"#
+        ),
+        ["/columns/A/collapsed"]
+    );
+    let free = r#""cells": { "D1": { "value": 1, "locked": false } }"#;
+    assert_eq!(told(free), ["/sheets/0".trim_start_matches("/sheets/0")]);
+    assert!(told(&format!(r#"{free}, "protect": true"#)).is_empty());
+    let table = |rest: &str| {
+        told(&format!(
+            r#""tables": [{{ "name": "T", "at": "H1", "columns": ["M", {{ "name": "V", "total": "sum" }}], "rows": [["a", 1]]{rest} }}]"#
+        ))
+    };
+    assert!(table("").is_empty());
+    assert_eq!(table(r#", "totals": false"#), ["/tables/0/columns/1/total"]);
+}
+
+/// A stock chart has days along its axis, which count, or names.
+#[test]
+fn a_stock_chart_counts_days_only() {
+    let told = |first: &str| {
+        let p = plan(&format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [[{first}, 3, 1, 2], [{first}, 4, 2, 3]],
+            "charts": [{{ "type": "stock", "at": "F1", "x_axis": {{ "step": 2 }}, "series": [
+              {{ "values": "B1:B2", "categories": "A1:A2" }},
+              {{ "values": "C1:C2", "categories": "A1:A2" }},
+              {{ "values": "D1:D2", "categories": "A1:A2" }}] }}] }}] }}"#
+        ));
+        p.warnings
+            .iter()
+            .filter(|w| w.path.ends_with("/step"))
+            .count()
+    };
+    assert_eq!(told(r#"{ "date": "2026-01-05" }"#), 0);
+    assert_eq!(told(r#""Monday""#), 1);
+}

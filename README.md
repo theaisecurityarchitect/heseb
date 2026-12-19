@@ -42,8 +42,9 @@ workbooks to start from in [examples](examples).
 
 A model that cannot read the whole schema at once, which is long, asks for an
 example and the schema of a part. [evals](evals/tasks.json) holds tasks in plain
-words to try models with, and `cargo run --example score -- <task> <file.xlsx>`
-looks whether the workbook they made does what was asked.
+words to try models with. `python3 -I evals/check.py prepare FOLDER` makes a
+folder for each, and `check FOLDER` looks whether the `result.xlsx` a model left
+there does what was asked.
 
 ## Existing workbooks
 

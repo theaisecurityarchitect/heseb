@@ -1,6 +1,6 @@
 //! Looks into a workbook that somebody made for one of the tasks, and says
-//! what is missing: `cargo run --example score -- <task> <file.xlsx>`. With
-//! `given <task> <file>` it writes the file that belongs to the task.
+//! what is missing, a line for each: `score <task> <file.xlsx>`.
+//! `evals/check.py` calls it for all of them.
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
@@ -35,21 +35,6 @@ struct Seen {
 pub fn tasks() -> Vec<Value> {
     let all: Value = serde_json::from_str(TASKS).expect("the tasks are JSON");
     all["tasks"].as_array().expect("a list").clone()
-}
-
-/// The file to lay beside a task, if there is one.
-pub fn given(task: &Value) -> Result<Option<Vec<u8>>, String> {
-    let given = &task["given"];
-    let text = match (given["text"].as_str(), given["example"].as_str()) {
-        (Some(t), _) => t,
-        (_, Some(name)) => heseb::parts::example(name)?,
-        _ => return Ok(None),
-    };
-    if given["workbook"] != true {
-        return Ok(Some(text.as_bytes().to_vec()));
-    }
-    let done = heseb::render(text, &Limits::default()).map_err(|e| e.to_string())?;
-    Ok(Some(done.xlsx))
 }
 
 fn look(xlsx: &[u8]) -> Result<Seen, String> {
@@ -157,9 +142,10 @@ pub fn score(task: &Value, xlsx: &[u8]) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let words = seen.words.to_lowercase();
     for w in task["words"].as_array().into_iter().flatten() {
-        let w = w.as_str().unwrap_or_default();
-        if !w.split('|').any(|w| words.contains(&w.to_lowercase())) {
-            out.push(format!("the word {w} is nowhere"));
+        let ways = w.as_array().map_or(std::slice::from_ref(w), Vec::as_slice);
+        let mut ways = ways.iter().filter_map(Value::as_str);
+        if !ways.any(|w| words.contains(&w.to_lowercase())) {
+            out.push(format!("the workbook does not say {w}"));
         }
     }
     for n in numbers(&task["numbers"]) {
@@ -218,24 +204,16 @@ fn run() -> Result<bool, String> {
         one.ok_or_else(|| format!("no task {id}; there are {}", ids.join(", ")))
     };
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["given", id, path] => {
-            let file = given(&find(id)?)?.ok_or("nothing is given with this task")?;
-            std::fs::write(path, file).map_err(|e| e.to_string())?;
-            Ok(true)
-        }
         [id, path] => {
             let task = find(id)?;
             let xlsx = std::fs::read(path).map_err(|e| e.to_string())?;
             let lacks = score(&task, &xlsx)?;
             for l in &lacks {
-                println!("{id}: {l}");
-            }
-            if lacks.is_empty() {
-                println!("{id}: passed");
+                println!("{l}");
             }
             Ok(lacks.is_empty())
         }
-        _ => Err("usage: score <task> <file.xlsx>, or score given <task> <file>".into()),
+        _ => Err("usage: score <task> <file.xlsx>".into()),
     }
 }
 

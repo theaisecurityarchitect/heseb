@@ -1,5 +1,5 @@
 {
-  "about": "Tasks in plain words for a model that writes workbooks. It may call heseb example, schema, check, render, inspect and edit. What counts is the file it leaves behind, never what it says: evals/score.rs looks into it (cargo run --example score -- <id> <file.xlsx>). words have to stand in it, results have to come out of formulas, numbers may also be typed in, parts have to be there at least so often, charts names kinds of which one has to be there. With change, one cell that holds the first number gets the second, and the new results have to come out: that tells a calculation from typed in numbers. given is a file to lay beside the task: a description, or with workbook one that is rendered first. solutions holds an answer to each that passes.",
+  "about": "Tasks in plain words for a model that writes workbooks with Heseb. It may call heseb example, schema, check, render, inspect and edit. What counts is the file result.xlsx it leaves in the folder of the task, never what it says. evals/check.py prepares the folders and looks at the files, with evals/score.rs: every entry of words has to stand in the workbook (a list is a choice of spellings), results have to come out of formulas, numbers may also be typed in, parts have to be there at least so often, charts names kinds of which one has to be there. With change, one cell that holds the first number gets the second, and the new results have to come out: that tells a calculation from typed in numbers. give holds texts to lay beside the task, make workbooks, by the name of the example they are made of. solutions holds an answer to each that passes.",
   "tasks": [
     { "id": "budget",
       "ask": "Make a monthly budget: Rent 1200, Food 450.50, Transport 89. Put the Total below, calculated by a formula.",
@@ -7,7 +7,7 @@
       "change": { "from": 1200, "to": 1300, "results": [1839.5] } },
     { "id": "rechnung",
       "ask": "Schreibe eine Rechnung als Excel-Datei: 3 Stühle zu je 89,90 Euro und 1 Tisch zu 240 Euro. Darunter Netto, 19 % MwSt und Brutto. Alles soll sich neu rechnen, wenn ich einen Preis ändere.",
-      "words": ["Stuhl|Stühle", "Tisch", "Netto", "MwSt", "Brutto"], "results": [509.7, 96.84, 606.54],
+      "words": [["Stuhl", "Stühle"], "Tisch", "Netto", "MwSt", "Brutto"], "results": [509.7, 96.84, 606.54],
       "change": { "from": 89.9, "to": 100, "results": [540, 102.6, 642.6] } },
     { "id": "sales",
       "ask": "Put these sales into an Excel table (a real one, with a name): January 412, February 388, March 455. It needs a totals row with the sum, and next to it a column chart of the three months.",
@@ -27,11 +27,11 @@
       "change": { "from": 200000, "to": 250000, "results": [2483.87] } },
     { "id": "edit",
       "ask": "The workbook given.xlsx holds a table Orders. Add an order for 1 Shelf at 150 on 15 December 2026, and change nothing else. The totals have to be right afterwards.",
-      "given": { "workbook": true, "example": "table" },
+      "make": { "given.xlsx": "table" },
       "words": ["Desk", "Chair", "Lamp", "Shelf"], "results": [1686.7], "parts": { "tables": 1 } },
     { "id": "mend",
       "ask": "heseb cannot render given.json. Find out why, put it right and render it. The total has to be the sum of the three amounts.",
-      "given": { "text": "{\"heseb\": 1, \"sheets\": [{\"name\": \"Costs\", \"rows\": [[\"Paper\", 12.5], [\"Ink\", 48], [\"Post\", 9.5], [{\"value\": \"Total\", \"blod\": true}, {\"formula\": \"=SUM(B1:B4)\"}]]}]}" },
+      "give": { "given.json": "{\"heseb\": 1, \"sheets\": [{\"name\": \"Costs\", \"rows\": [[\"Paper\", 12.5], [\"Ink\", 48], [\"Post\", 9.5], [{\"value\": \"Total\", \"blod\": true}, {\"formula\": \"=SUM(B1:B4)\"}]]}]}" },
       "words": ["Paper", "Ink", "Post", "Total"], "results": [70] }
   ]
 }

@@ -9,6 +9,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Library API and command line program: `render`, `check`, `schema`
 - [x] For models: schemas and examples of single parts, tasks in plain words
       with checks of the workbook that comes out
+- [x] Warnings, with the path, for words that have no effect where they stand
 - [ ] The tasks tried with a small model
 - [x] A small workbook for the numbers of a chart in a Word document or on a slide
 - [x] Limits for input size, depth, counts and calculation steps; tests with hostile and randomly broken input
