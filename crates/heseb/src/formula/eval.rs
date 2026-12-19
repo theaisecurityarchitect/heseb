@@ -1473,6 +1473,13 @@ impl Engine {
                         }
                     }
                     Some(def) => {
+                        // Older versions of Excel give one number here.
+                        if plain
+                            && matches!(def.name, "ROW" | "COLUMN")
+                            && !asks_for_one_place(def.name, args)
+                        {
+                            return true;
+                        }
                         if single && def.array && !asks_for_one_place(def.name, args) {
                             if !picks_one(def.name, args) {
                                 return true;

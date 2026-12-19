@@ -291,6 +291,9 @@ fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
     } else {
         let cols = parts.iter().map(|p| p.cols).max().unwrap_or(1);
         let rows: usize = parts.iter().map(|p| p.rows).sum();
+        if rows + more > crate::addr::MAX_ROWS as usize {
+            return Err(super::open_question("for more rows than a sheet has"));
+        }
         if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
             return Err(too_large());
         }
@@ -313,6 +316,9 @@ fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
 
 fn flatten(cx: &mut Cx, a: &[Value], to_col: bool) -> R<Value> {
     let ignore = opt_int(cx, a.get(1), 0)?;
+    if !(0..=3).contains(&ignore) {
+        return Err(super::open_question("for a number other than 0 to 3 here"));
+    }
     let by_column = opt_bool(cx, a.get(2), false)?;
     let mut arr = match &a[0] {
         Value::Refs(areas) if areas.len() > 1 => {
@@ -740,7 +746,9 @@ pub const FUNCS: &[FuncDef] = &[
         }
         let (rows, cols) = (arrays[0].rows, arrays[0].cols);
         if arrays.iter().any(|x| x.rows != rows || x.cols != cols) {
-            return Err(ErrKind::Value.into());
+            return Err(super::open_question(
+                "for MAP over lists of different sizes",
+            ));
         }
         let mut data = Vec::with_capacity(rows * cols);
         for i in 0..rows * cols {

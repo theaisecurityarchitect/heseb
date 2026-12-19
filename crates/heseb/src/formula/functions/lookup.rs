@@ -168,16 +168,26 @@ pub fn search_sorted(
         return Ok((0..low).rev().find(|&i| kind(&hay[i]) == k));
     }
     let idx: Vec<usize> = (0..hay.len()).filter(|&i| kind(&hay[i]) == k).collect();
+    // Of equal values, and of those that are not sorted, it is not known
+    // which one Excel takes.
+    for pair in idx.windows(2) {
+        let (o, cost) = compare_counted(&hay[pair[0]], &hay[pair[1]]);
+        work += cost + 1;
+        if o == Ordering::Less {
+            return Err(super::open_question(
+                "for values that are not sorted downwards",
+            ));
+        }
+    }
     let pos = idx.partition_point(|&i| {
         let (o, cost) = compare_counted(&hay[i], needle);
         work += cost;
-        if ascending {
-            o != Ordering::Greater
-        } else {
-            o != Ordering::Less
-        }
+        o != Ordering::Less
     });
     cx.eng.tick(work)?;
+    if pos > 1 && compare_counted(&hay[idx[pos - 2]], &hay[idx[pos - 1]]).0 == Ordering::Equal {
+        return Err(super::open_question("for equal values sorted downwards"));
+    }
     Ok(pos.checked_sub(1).map(|p| idx[p]))
 }
 
@@ -344,6 +354,26 @@ fn xsearch(
         return Err(ErrKind::Value.into());
     }
     cx.eng.tick(hay.len() as u64)?;
+    // Here nothing is looked for as nothing, not as zero.
+    let nothing = matches!(needle, Value::Empty);
+    let no_text = |v: &Value| matches!(v, Value::Text(t) if t.is_empty());
+    if nothing || no_text(needle) {
+        let is = |v: &Value| matches!(v, Value::Empty) || no_text(v);
+        let found = if order < 0 {
+            hay.iter().rposition(is)
+        } else {
+            hay.iter().position(is)
+        };
+        return match found {
+            None if mode == Mode::Exact => Ok(None),
+            // Both are found only as themselves; whether one stands for the
+            // other is not known.
+            Some(i) if mode == Mode::Exact && order.abs() == 1 && no_text(&hay[i]) != nothing => {
+                Ok(Some(i))
+            }
+            _ => Err(super::open_question("for a search for nothing")),
+        };
+    }
     if order.abs() == 2 {
         // Halving only finds what a look at each would in sorted values.
         let wanted = if order > 0 {
@@ -430,6 +460,11 @@ fn index(cx: &mut Cx, a: &[Value]) -> R<Value> {
     if a.len() == 2 && rows == 1 && cols > 1 {
         col = row;
         row = None;
+    }
+    if a.len() == 2 && rows > 1 && cols > 1 && row != Some(0) && matches!(source, Value::Ref(_)) {
+        return Err(super::open_question(
+            "for INDEX with a row but no column in several columns; write 0 for all columns",
+        ));
     }
     let row = row.unwrap_or(0);
     let col = col.unwrap_or(0);

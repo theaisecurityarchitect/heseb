@@ -1236,3 +1236,63 @@ fn as_excel_stored_it() {
         assert!(!run(cells, f).1, "{f}");
     }
 }
+
+#[test]
+fn texts_that_say_numbers_are_shown_as_numbers() {
+    for (f, want) in [
+        (r#"TEXT("12.5","0.00")"#, "12.50"),
+        (r#"TEXT("5","000")"#, "005"),
+        (r#"TEXT(MID("x19900307",2,8),"0000-00-00")"#, "1990-03-07"),
+        (r#"TEXT("1/2/2024","yyyy")"#, "2024"),
+        (r#"TEXT("10:30","h:mm AM/PM")"#, "10:30 AM"),
+        (r#"TEXT("abc","0.00")"#, "abc"),
+        (r#"TEXT("7","@")"#, "7"),
+        (r#"TEXT(4.56,"0.0x")"#, "4.6x"),
+    ] {
+        assert_eq!(one(f), Value::Text(want.into()), "{f}");
+    }
+    assert_eq!(one(r#""$5"+0"#), Value::Num(5.0));
+    assert_eq!(one(r#""$"+0"#), Value::Err(ErrKind::Value));
+}
+
+#[test]
+fn nothing_is_found_as_nothing() {
+    let cells: &[(&str, Value)] = &[
+        ("A1", Value::Num(0.0)),
+        ("A3", Value::Num(3.0)),
+        ("B1", Value::Num(10.0)),
+        ("B2", Value::Num(20.0)),
+        ("B3", Value::Num(30.0)),
+    ];
+    for (f, want) in [
+        ("XLOOKUP(A9,A1:A3,B1:B3)", 20.0),
+        ("XLOOKUP(,A1:A3,B1:B3)", 20.0),
+        ("XMATCH(A9,A1:A3)", 2.0),
+        ("MATCH(A9,A1:A3,0)", 1.0),
+    ] {
+        assert_eq!(run(cells, f), (Value::Num(want), true), "{f}");
+    }
+    assert_eq!(one("XMATCH(\"\",{1,2})"), Value::Err(ErrKind::NA));
+}
+
+#[test]
+fn what_is_not_known_stays_with_excel() {
+    for f in [
+        r#"TEXT("007","@")"#,
+        r#"TEXT(1,"0.0 bbbb")"#,
+        r#"TEXT(-1,"[h]:mm;@")"#,
+        r#"TEXT(0.5,"s.0000")"#,
+        r#""5$"+0"#,
+        r#""€5"+0"#,
+        "MATCH(3,{5,3,3,1},-1)",
+        "MATCH(3,{1,5,3},-1)",
+        "INDEX(A1:B6,3)",
+        "MAP({1,2},{1,2,3},LAMBDA(a,b,a+b))",
+        "TOCOL(A1:A6,5)",
+        "XLOOKUP(\"\",A1:A3,B1:B3)",
+        "XMATCH(A9,{1,2},1)",
+    ] {
+        assert!(!run(&[], f).1, "{f}");
+    }
+    assert_eq!(one("MATCH(3,{5,3,2,2,1},-1)"), Value::Num(2.0));
+}

@@ -151,9 +151,25 @@ impl Settling<'_> {
                     }
                     Kind::Fn { lift, .. } => {
                         for (i, a) in args.iter_mut().enumerate() {
+                            // Whether what is looked through here is one value
+                            // or many is not known.
+                            if def.name == "MATCH"
+                                && i == 1
+                                && matches!(a.unparen(), Expr::Unary(..) | Expr::Binary(..))
+                                && self.eng.takes_one_of_many(a, self.sheet)
+                            {
+                                return Err(Unclear);
+                            }
                             self.settle(a, lifts(lift, i), depth + 1)?;
                         }
                     }
+                }
+                // Older versions of Excel give one number here, not all.
+                if !single
+                    && matches!(def.name, "ROW" | "COLUMN")
+                    && !asks_for_one_place(def.name, args)
+                {
+                    return Err(Unclear);
                 }
                 if single
                     && def.array

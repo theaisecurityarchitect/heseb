@@ -428,6 +428,76 @@ impl Cond {
 struct Section {
     toks: Vec<Tok>,
     cond: Option<Cond>,
+    names: Names,
+}
+
+/// The language a section asks for with `[$-407]`, for its names of months
+/// and days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Names {
+    /// None: that of the workbook.
+    #[default]
+    Own,
+    /// One that Heseb has names for.
+    In(&'static Locale),
+    Unknown,
+}
+
+/// The languages with names of their own.
+const NAMED: [&Locale; 7] = [
+    &Locale::EN,
+    &Locale::DE,
+    &Locale::FR,
+    &Locale::ES,
+    &Locale::IT,
+    &Locale::NL,
+    &Locale::PT,
+];
+
+impl Names {
+    /// Reads what follows `[$-`: the number of a language or its name.
+    fn read(tag: &str) -> Self {
+        let tag = tag.to_ascii_lowercase();
+        if tag.is_empty() {
+            return Self::Own;
+        }
+        if let Ok(code) = u32::from_str_radix(&tag, 16) {
+            // The long date and the time of the system.
+            if matches!(code, 0xf800 | 0xf400) {
+                return Self::Own;
+            }
+            // The lower ten bits are the language, the next six the region;
+            // above them stand other figures and calendars.
+            let lang: &Locale = match (code & 0x3ff, code >> 10) {
+                (0x09, 0..=0x3f) => &Locale::EN,
+                // Austria has another January.
+                (0x07, 1 | 2 | 4 | 5) => &Locale::DE,
+                (0x0c, 0..=0x3f) => &Locale::FR,
+                (0x0a, 0..=0x3f) => &Locale::ES,
+                (0x10, 0..=0x3f) => &Locale::IT,
+                (0x13, 0..=0x3f) => &Locale::NL,
+                (0x16, 1) => &Locale::PT,
+                _ => return Self::Unknown,
+            };
+            return Self::In(lang);
+        }
+        let mut parts = tag.split('-');
+        let (lang, region) = (parts.next(), parts.next());
+        if parts.next().is_some() || matches!((lang, region), (Some("de"), Some("at"))) {
+            return Self::Unknown;
+        }
+        if matches!((lang, region), (Some("pt"), r) if r != Some("br")) {
+            return Self::Unknown;
+        }
+        // A region is two letters; what else may follow is not known.
+        if region.is_some_and(|r| r.len() != 2 || !r.bytes().all(|b| b.is_ascii_lowercase())) {
+            return Self::Unknown;
+        }
+        NAMED
+            .into_iter()
+            .find(|l| Some(l.lang) == lang)
+            .map_or(Self::Unknown, Self::In)
+    }
 }
 
 impl Section {
@@ -472,6 +542,9 @@ const COLORS: [&str; 8] = [
     "black", "blue", "cyan", "green", "magenta", "red", "white", "yellow",
 ];
 
+/// The one fault of a code that Excel surely does not take either.
+const OPEN_QUOTE: &str = "a quote is not closed";
+
 fn parse_section(src: &[char]) -> Result<Section, String> {
     let mut sec = Section::default();
     let mut i = 0;
@@ -500,7 +573,7 @@ fn parse_section(src: &[char]) -> Result<Section, String> {
                     i += 1;
                 }
                 if !closed {
-                    return Err("a quote is not closed".into());
+                    return Err(OPEN_QUOTE.into());
                 }
                 if !matches!(sec.toks.last(), Some(Tok::Lit(_))) {
                     sec.toks.push(Tok::Lit(String::new()));
@@ -539,9 +612,12 @@ fn parse_section(src: &[char]) -> Result<Section, String> {
                 i = end + 1;
                 if let Some(rest) = inner.strip_prefix('$') {
                     // A currency sign with a language: `[$€-407]`.
-                    let sign = rest.split('-').next().unwrap_or("");
+                    let (sign, tag) = rest.split_once('-').unwrap_or((rest, ""));
                     if !sign.is_empty() {
                         sec.toks.push(Tok::Lit(sign.to_owned()));
+                    }
+                    if !tag.is_empty() {
+                        sec.names = Names::read(tag);
                     }
                 } else if !lower.is_empty() && lower.chars().all(|x| x == 'h') {
                     sec.toks.push(Tok::Elapsed('h', lower.len()));
@@ -651,6 +727,11 @@ fn parse_section(src: &[char]) -> Result<Section, String> {
                 let n = run('s');
                 sec.toks.push(Tok::Second(n));
                 i += n;
+            }
+            // For a multiple: `0.0x`.
+            'x' | 'X' => {
+                lit(&mut sec, c);
+                i += 1;
             }
             c if c.is_ascii_alphabetic() => {
                 return Err(format!("the letter {c} must stand in quotes"));
@@ -796,6 +877,17 @@ impl Format {
             })
     }
 
+    /// Whether a short name, or the first letter of one, is asked for in
+    /// another language than English: how Excel shortens there changed.
+    fn shortens(&self) -> bool {
+        self.sections.iter().any(|s| {
+            !matches!(s.names, Names::Own | Names::In(&Locale::EN))
+                && s.toks
+                    .iter()
+                    .any(|t| matches!(t, Tok::Month(3 | 5..) | Tok::Day(3)))
+        })
+    }
+
     /// Shows a value.
     fn render(&self, v: &Value, loc: &Locale, from_1904: bool) -> Result<String, NotShown> {
         match v {
@@ -869,6 +961,10 @@ impl Format {
             .flat_map(|l| [l, l * (1.0 - 1e-12), l * (1.0 + 1e-12)])
             .chain([1e-300, 1e300])
             .any(|x| pick(x) == Some(i));
+        // Nor is it known for a limit below zero.
+        if n < 0.0 && !positive && numeric[i].cond.is_some_and(|c| c.limit() < 0.0) {
+            return Err(NotShown::Unsure);
+        }
         Ok(Some((numeric[i], n < 0.0 && !positive)))
     }
 
@@ -889,7 +985,7 @@ impl Format {
         }
         let shown = if abs { n.abs() } else { n };
         if sec.is_date() {
-            return if abs {
+            return if abs || n < 0.0 && self.sections.len() > 1 {
                 Err(NotShown::Unsure)
             } else {
                 render_date(sec, shown, loc, from_1904)
@@ -1035,6 +1131,25 @@ fn render_date(
         .toks
         .iter()
         .any(|t| matches!(t, Tok::Year(_) | Tok::Month(_) | Tok::Day(_)));
+    let loc = match sec.names {
+        Names::Own => loc,
+        Names::In(names) => &Locale {
+            months: names.months,
+            days: names.days,
+            short_months: names.short_months,
+            short_days: names.short_days,
+            ..*loc
+        },
+        Names::Unknown
+            if sec
+                .toks
+                .iter()
+                .any(|t| matches!(t, Tok::Month(3..) | Tok::Day(3..))) =>
+        {
+            return Err(NotShown::Unsure);
+        }
+        Names::Unknown => loc,
+    };
     let passed = |unit: char| {
         sec.toks
             .iter()
@@ -1054,6 +1169,11 @@ fn render_date(
     }
     // Days count on from 1904, time that passed does not.
     let later = if has_day && from_1904 { FROM_1904 } else { 0.0 };
+    // Parts of a second shown twice.
+    let parts = |w: &&[Tok]| w[0] == Tok::Point && is_digit(&w[1]);
+    if sec.toks.windows(2).filter(parts).count() > 1 {
+        return Err(NotShown::Unsure);
+    }
     if later > 0.0 && (in_hours || in_minutes || in_seconds) {
         return Err(NotShown::Unsure);
     }
@@ -1072,7 +1192,10 @@ fn render_date(
                 _ => after_point = false,
             }
         }
-        n.min(3)
+        if n > 3 {
+            return Err(NotShown::Unsure);
+        }
+        n
     };
     let scale = 10f64.powi(frac_digits as i32);
     // Round once, to what the format shows, and carry into the days.
@@ -1207,7 +1330,11 @@ fn is_digit(t: &Tok) -> bool {
 fn render_number(sec: &Section, n: f64, loc: &Locale) -> Result<String, NotShown> {
     let toks = &sec.toks;
     let mut out = String::new();
-    if n < 0.0 {
+    // Words alone show no sign.
+    let words = toks
+        .iter()
+        .all(|t| matches!(t, Tok::Lit(_) | Tok::Pad | Tok::Fill));
+    if n < 0.0 && !words {
         out.push('-');
     }
     if sec.is_general() {
@@ -1262,12 +1389,23 @@ fn render_number(sec: &Section, n: f64, loc: &Locale) -> Result<String, NotShown
     let grouping =
         matches!((first, last), (Some(a), Some(b)) if int_toks[a..b].contains(&Tok::Group));
     let places = frac_toks.iter().filter(|t| is_digit(t)).count();
+    if places > 15 && frac_toks.contains(&Tok::Digit('#')) {
+        return Err(NotShown::Unsure);
+    }
     let mut exponent = 0;
     if exp.is_some() {
         let step = int_toks.iter().filter(|t| is_digit(t)).count().max(1);
         (d, exponent) = d.scientific(step as i32, places);
     }
     let (int, frac) = d.fixed(places);
+    // Without a place before the point the whole part stands right at it.
+    let loose = if first.is_some() || point.is_none() {
+        String::new()
+    } else if exp.is_some() || places == 0 {
+        return Err(NotShown::Unsure);
+    } else {
+        int.clone()
+    };
     // Zero with an exponent stands on all its places.
     let zeros = exp.is_some() && d.digits.is_empty();
     let shown = place(int_toks, &int, grouping.then_some(loc.group), zeros);
@@ -1279,6 +1417,7 @@ fn render_number(sec: &Section, n: f64, loc: &Locale) -> Result<String, NotShown
             t => t.plain(&mut out),
         }
     }
+    out.push_str(&loose);
     // Zeros at the end are dropped where the format does not ask for them.
     let mut keep = frac.len();
     for t in frac_toks.iter().rev().filter(|t| is_digit(t)) {
@@ -1393,6 +1532,10 @@ fn render_fraction(toks: &[Tok], v: f64, loc: &Locale) -> Result<String, NotShow
         den = 1;
     }
     let num_toks = &toks[num_start..num_end];
+    // How wide a numerator is with fewer places than the denominator.
+    if wild(num_toks) && wild(den_toks) && num_toks.len() < den_toks.len() {
+        return Err(NotShown::Unsure);
+    }
     let mut out = String::new();
     let figures = |n: u64| if n == 0 { String::new() } else { n.to_string() };
     let mut gone = false;
@@ -1467,7 +1610,8 @@ fn render_fraction(toks: &[Tok], v: f64, loc: &Locale) -> Result<String, NotShow
     Ok(out)
 }
 
-/// The fraction closest to `x` whose denominator is at most `max_den`.
+/// The last convergent of `x` whose denominator is at most `max_den`. Excel
+/// does not look for closer ones in between: 0.3 is `1/3` with one place.
 fn best_fraction(x: f64, max_den: u64) -> (u64, u64) {
     // Walk the continued fraction and keep the last one that fits.
     let (mut h0, mut k0, mut h1, mut k1) = (0u64, 1u64, 1u64, 0u64);
@@ -1481,19 +1625,11 @@ fn best_fraction(x: f64, max_den: u64) -> (u64, u64) {
         let h2 = a.saturating_mul(h1).saturating_add(h0);
         let k2 = a.saturating_mul(k1).saturating_add(k0);
         if k2 > max_den {
-            // The best in between: as many steps as still fit.
-            let t = if k1 == 0 { 0 } else { (max_den - k0) / k1 };
-            if t > 0 {
-                let (hm, km) = (t * h1 + h0, t * k1 + k0);
-                if (x - hm as f64 / km as f64).abs() < (x - h1 as f64 / k1.max(1) as f64).abs() {
-                    return (hm, km);
-                }
-            }
             break;
         }
         (h0, k0, h1, k1) = (h1, k1, h2, k2);
         let f = r - a as f64;
-        if f < 1e-12 {
+        if f < 5e-8 {
             break;
         }
         r = 1.0 / f;
@@ -1509,6 +1645,9 @@ pub fn format_value(code: &str, v: &Value, loc: &Locale) -> Option<String> {
 
 /// What the function `TEXT` gives. Days may be counted from 1904.
 pub fn text_value(code: &str, v: &Value, from_1904: bool) -> Result<String, NotShown> {
+    if Format::parse(code).is_ok_and(|f| f.shortens()) {
+        return Err(NotShown::Unsure);
+    }
     show(code, v, &Locale::EN, from_1904)
 }
 
@@ -1519,7 +1658,10 @@ fn show(code: &str, v: &Value, loc: &Locale, from_1904: bool) -> Result<String, 
             _ => String::new(),
         });
     }
-    let format = Format::parse(code).map_err(|_| NotShown::Never)?;
+    let format = Format::parse(code).map_err(|e| match e.as_str() {
+        OPEN_QUOTE => NotShown::Never,
+        _ => NotShown::Unsure,
+    })?;
     format.render(v, loc, from_1904)
 }
 
@@ -1592,6 +1734,58 @@ mod tests {
         assert_eq!(f("[>-5]0\" many\"", -3.0), "-3 many");
         let unsure = text_value("[>5]0", &Value::Num(-3.0), false);
         assert_eq!(unsure, Err(NotShown::Unsure));
+    }
+
+    #[test]
+    fn as_excel_shows_them() {
+        // No place before the point: the whole part stands there all the same.
+        assert_eq!(f(".00", 7.14159), "7.14");
+        assert_eq!(f(".00", 0.5), ".50");
+        assert_eq!(f("$.00", 7.14159), "$7.14");
+        assert_eq!(f(".00%", 0.5), "50.00%");
+        assert_eq!(f(".00;(.00)", -7.14), "(7.14)");
+        assert_eq!(f("0.0x", 5.0), "5.0x");
+        assert_eq!(f("\\r", -1.0), "r");
+        // Fractions are convergents, not the closest ones.
+        assert_eq!(f("# ?/?", 12.3), "12 1/3");
+        assert_eq!(f("# ?/?", -123.456), "-123 1/2");
+        assert_eq!(f("# ??/??", 0.55631), "  5/9 ");
+        assert_eq!(f("# ???/???", 1.11047), "1  19/172");
+        let t = |c: &str, n: f64| text_value(c, &Value::Num(n), false);
+        for c in [
+            ".00E+00",
+            "0\" \"e",
+            "bbbb",
+            "[<=-25]0;[>=25]0;0",
+            "# ?/??",
+            ".",
+        ] {
+            assert_eq!(t(c, -25.0), Err(NotShown::Unsure), "{c}");
+        }
+        assert_eq!(t("0\"", 1.0), Err(NotShown::Never));
+        assert_eq!(t("ss.0 .0", 0.5), Err(NotShown::Unsure));
+    }
+
+    #[test]
+    fn names_in_the_language_of_the_format() {
+        let t = |c: &str| text_value(c, &Value::Num(45_366.0), false);
+        assert_eq!(t("[$-407]d. mmmm yyyy").unwrap(), "15. März 2024");
+        assert_eq!(t("[$-de-DE]dddd").unwrap(), "Freitag");
+        assert_eq!(t("[$-40C]dddd d mmmm").unwrap(), "vendredi 15 mars");
+        assert_eq!(t("[$-409]mmm d").unwrap(), "Mar 15");
+        assert_eq!(t("[$-F800]dddd").unwrap(), "Friday");
+        assert_eq!(t("[$-41D]yyyy-mm-dd").unwrap(), "2024-03-15");
+        for c in [
+            "[$-41D]mmmm",
+            "[$-C07]mmmm",
+            "[$-407]mmm",
+            "[$-816]mmmm",
+            "[$-2010407]mmmm",
+        ] {
+            assert_eq!(t(c), Err(NotShown::Unsure), "{c}");
+        }
+        let cell = format_value("[$-409]mmmm", &Value::Num(45_366.0), &Locale::DE);
+        assert_eq!(cell.unwrap(), "March");
     }
 
     #[test]

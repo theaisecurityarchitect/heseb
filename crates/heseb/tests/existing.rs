@@ -1251,9 +1251,12 @@ fn index_takes_whole_ranges_only_to_pick_from() {
         &with_data(&row("INDEX(A1:A5,MATCH(1,(B1:B5=1)*(C1:C5=2),0))"), ""),
         r#"{ "A1": 8 }"#,
     );
-    // Written plainly, the comparison takes the row it stands in.
-    assert!(cell(&sheet, "F1").contains("<v>8</v>"), "{sheet}");
-    assert!(cell(&sheet, "F2").contains("<v>#N/A</v>"), "{sheet}");
+    // What a plain MATCH looks through in a comparison is left to Excel.
+    for c in ["F1", "F2"] {
+        assert!(!cell(&sheet, c).contains("<v>"), "{sheet}");
+    }
+    let (sheet, _) = data_after(&with_data(&row("SUM(ROW(A1:A3))"), ""), r#"{ "A1": 8 }"#);
+    assert!(!cell(&sheet, "F1").contains("<v>"), "{sheet}");
     let (sheet, _) = data_after(
         &with_data(&row("INDEX(A1:A5,MATCH(1,B1:B5,0))"), ""),
         r#"{ "A1": 8 }"#,

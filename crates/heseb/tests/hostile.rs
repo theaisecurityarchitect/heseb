@@ -2159,7 +2159,7 @@ fn work_found_in_the_seventeenth_review_is_counted() {
         "IF(x>0,REPT(\"0\",32000))%".to_owned(),
         "POISSON.DIST(1000000,1000000,TRUE)".to_owned(),
         format!("TOCOL({big})"),
-        "TOROW(SEQUENCE(1000,1000),x)".to_owned(),
+        "TOROW(SEQUENCE(1000,1000),MOD(x,4))".to_owned(),
         format!("CHOOSEROWS({big},1)"),
         format!("WRAPROWS({big},1000)"),
         format!("IFERROR({big},0)"),

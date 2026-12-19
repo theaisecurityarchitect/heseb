@@ -529,7 +529,26 @@ pub const FUNCS: &[FuncDef] = &[
         let digits = matches!(&v, Value::Num(n) if n.abs() > 1e21);
         cx.eng
             .tick(code.len() as u64 + if digits { 300 } else { 0 })?;
-        match crate::numfmt::text_value(&code, &v, cx.eng.from_1904) {
+        let show = |v: &Value| crate::numfmt::text_value(&code, v, cx.eng.from_1904);
+        // A text that says a number is shown as that number.
+        let said = match &v {
+            Value::Text(s) => parse_number(s).map(Value::Num),
+            _ => None,
+        };
+        let shown = match &said {
+            Some(n) => match show(n) {
+                // Whether `@` shows it as it is written is not known.
+                Ok(s) if code.contains('@') && show(&v).as_ref() != Ok(&s) => Err(NotShown::Unsure),
+                shown => shown,
+            },
+            None => match show(&v) {
+                Ok(s) if !s.is_empty() && matches!(&v, Value::Text(t) if t.is_empty()) => {
+                    Err(NotShown::Unsure)
+                }
+                shown => shown,
+            },
+        };
+        match shown {
             Ok(s) => txt(s),
             Err(NotShown::Never) => Err(ErrKind::Value.into()),
             Err(NotShown::Unsure) => Err(open_question("for this number in this format")),

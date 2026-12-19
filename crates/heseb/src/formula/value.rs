@@ -620,12 +620,15 @@ pub fn parse_number(s: &str) -> Option<f64> {
     } else if let Some(r) = body.strip_prefix('+') {
         body = r.trim_start();
     }
-    for sign in ['$', '€', '£', '¥'] {
-        if let Some(r) = body.strip_prefix(sign) {
-            body = r.trim_start();
-        } else if let Some(r) = body.strip_suffix(sign) {
-            body = r.trim_end();
-        }
+    // Which other signs than that of the country Excel takes is not known.
+    if (body.contains(['€', '£', '¥']) || body.ends_with('$'))
+        && body.bytes().any(|b| b.is_ascii_digit())
+    {
+        written::note_unsure();
+        return None;
+    }
+    if let Some(r) = body.strip_prefix('$') {
+        body = r.trim_start();
     }
     if let Some(r) = body.strip_suffix('%') {
         percent = true;
