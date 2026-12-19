@@ -71,8 +71,9 @@ fn leads_to_the_web(target: &Expr) -> bool {
         .any(|w| s.starts_with(w))
 }
 
-/// What a part of a formula does that reaches out of the workbook.
-fn way_out(e: &Expr) -> Option<&'static str> {
+/// What a part of a formula does that reaches out of the workbook. A name of
+/// the workbook may be called like a function that runs something.
+fn way_out(e: &Expr, is_name: &dyn Fn(&str) -> bool) -> Option<&'static str> {
     match e {
         Expr::Func(name) if name == "HYPERLINK" => Some("HYPERLINK"),
         Expr::Func(name) => functions::reaches_out(name),
@@ -80,7 +81,8 @@ fn way_out(e: &Expr) -> Option<&'static str> {
             .first()
             .is_some_and(|a| !leads_to_the_web(a))
             .then_some("HYPERLINK"),
-        Expr::Call(name, _) => functions::reaches_out(name).or_else(|| functions::runs(name)),
+        Expr::Call(name, _) => functions::reaches_out(name)
+            .or_else(|| functions::runs(name).filter(|_| !is_name(name))),
         _ => None,
     }
 }
@@ -95,6 +97,23 @@ pub struct NameIn<'a> {
     pub expr: Option<&'a Expr>,
     /// Its formula as stored.
     pub text: &'a str,
+}
+
+/// Whether the formula of a name calls what Heseb does not know: no function
+/// of Excel, no name of the workbook and nothing of its own.
+pub fn calls_unknown(expr: &Expr, is_name: &dyn Fn(&str) -> bool) -> bool {
+    let mut bound = HashSet::new();
+    expr.walk(|e| bound.extend(bound_names(e).map(str::to_lowercase)));
+    let mut unknown = false;
+    expr.walk(|e| {
+        if let Expr::Call(name, _) = e {
+            unknown |= functions::lookup(name).is_none()
+                && functions::runs(name).is_none()
+                && !is_name(name)
+                && !bound.contains(&name.to_lowercase());
+        }
+    });
+    unknown
 }
 
 /// Which names of a workbook use which others.
@@ -143,15 +162,27 @@ impl NameGraph {
             out.group.push(g);
         }
         for (i, n) in names.iter().enumerate() {
+            let in_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\' | '?');
+            let words = || n.text.split(|c| !in_name(c)).filter(|w| !w.is_empty());
             if let Some(e) = n.expr {
+                // A parameter is marked in a file. Where its name stands
+                // without the mark too, it counts as the one of the workbook.
+                let mut own: HashSet<String> = HashSet::new();
+                e.walk(|e| own.extend(bound_names(e).map(str::to_lowercase)));
+                if !own.is_empty() {
+                    for w in words() {
+                        own.remove(&w.to_lowercase());
+                    }
+                }
                 e.walk(|e| {
                     if let Expr::Name(used) | Expr::Call(used, _) = e {
-                        out.uses(i, used, n.sheet);
+                        if own.is_empty() || !own.contains(&used.to_lowercase()) {
+                            out.uses(i, used, n.sheet);
+                        }
                     }
                 });
-            } else {
-                let in_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\' | '?');
-                for used in n.text.split(|c| !in_name(c)).filter(|w| !w.is_empty()) {
+            } else if n.text.len() <= 4 * super::parse::MAX_FORMULA_LEN {
+                for used in words() {
                     out.uses(i, used, None);
                 }
             }
@@ -176,6 +207,11 @@ impl NameGraph {
         }
     }
 
+    /// Whether there is a name like this, on whatever sheet.
+    pub fn knows(&self, name: &str) -> bool {
+        self.alike.contains_key(&bare(name).to_lowercase())
+    }
+
     /// What holds for some names and for all that use them.
     pub fn spread<T: Copy>(&self, start: Vec<(usize, T)>) -> Vec<Option<T>> {
         let mut out = vec![None; self.used_by.len()];
@@ -196,10 +232,12 @@ impl NameGraph {
     }
 }
 
-/// The first that a formula does itself to reach out of the workbook.
+/// The first that the formula of a name does itself to reach out of the
+/// workbook. In a name, unlike in a cell, `RUN` and its like may well be the
+/// functions of that name.
 pub fn first_way_out(expr: &Expr) -> Option<&'static str> {
     let mut first = None;
-    expr.walk(|e| first = first.or_else(|| way_out(e)));
+    expr.walk(|e| first = first.or_else(|| way_out(e, &|_| false)));
     first
 }
 
@@ -208,7 +246,7 @@ pub fn first_way_out(expr: &Expr) -> Option<&'static str> {
 pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     expr.walk(|e| {
-        if let Some(what) = way_out(e) {
+        if let Some(what) = way_out(e, &|n| eng.name(n, sheet).is_some()) {
             outside(what, None, eng, &mut out);
             return;
         }
@@ -222,7 +260,7 @@ pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
         }
         if let Some(what) = eng.reaches_by(n, sheet) {
             outside(what, Some(n), eng, &mut out);
-        } else if eng.closed && eng.name(n, sheet).is_some_and(|d| !d.known) {
+        } else if eng.closed && eng.is_unclear(n, sheet) {
             out.push(finding(
                 format!(
                     "Heseb cannot tell whether the name \"{n}\" reaches out of the workbook, which is switched off here"
@@ -269,6 +307,11 @@ pub fn note_text(formula: &str, eng: &Engine) -> Vec<Finding> {
     let mut out = Vec::new();
     if let Some(what) = crate::book::calls_out(formula) {
         outside(what, None, eng, &mut out);
+    } else if eng.closed {
+        out.push(finding(
+            "Heseb cannot read it, so it cannot tell whether it reaches out of the workbook, which is switched off here".into(),
+            None,
+        ));
     }
     out
 }

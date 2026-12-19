@@ -27,7 +27,7 @@ use crate::decode::{Cx, Decode, Defs, decode_object, segment as esc, suggest};
 use crate::formula::Value;
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
 use crate::formula::check::{
-    NameGraph, NameIn, check, first_way_out, name_key, note_copy, note_outside, note_text,
+    NameGraph, NameIn, calls_unknown, check, first_way_out, name_key, note_copy, note_text,
     outside_warning, sound,
 };
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
@@ -1018,6 +1018,16 @@ impl Work<'_, '_> {
                 Some((i, what?))
             });
             let ways = graph.spread(ways.collect());
+            if eng.closed {
+                let is_name = |n: &str| graph.knows(n);
+                let unclear = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.expr.is_none_or(|e| calls_unknown(e, &is_name)));
+                let unclear = graph.spread(unclear.map(|(i, _)| (i, ())).collect());
+                let unclear = names.iter().zip(unclear).filter(|(_, u)| u.is_some());
+                eng.unclear = unclear.map(|(n, _)| name_key(n.name, n.sheet)).collect();
+            }
             let ways = names.iter().zip(ways);
             eng.reaching = ways
                 .filter_map(|(n, what)| Some((name_key(n.name, n.sheet), what?)))
@@ -1217,7 +1227,7 @@ impl Work<'_, '_> {
             // for each of them.
             for (si, text) in std::mem::take(&mut self.wider_rules) {
                 let found = match parse_stored(&text) {
-                    Ok(e) => note_outside(&e, &eng, si as u32),
+                    Ok(e) => note_copy(&e, &eng, si as u32),
                     Err(_) => note_text(&text, &eng),
                 };
                 let sheet = self.book.sheets[si].name.clone();
@@ -2715,7 +2725,7 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
         let mut formulas = 0usize;
         for c in &sheet.cells {
             if let Some(f) = &c.formula {
-                crate::book::outside_calls(&f.text, &mut outside);
+                book.calls_in_cell(&f.text, &mut outside);
             }
             if c.value.is_none() && c.formula.is_none() && c.inline.is_none() {
                 continue;

@@ -121,14 +121,43 @@ impl<'a> Hay<'a> {
 
     /// The first place from `at` on where `needle`, in lower case if that
     /// counts the same, stands as whole characters.
-    fn find(&self, needle: &str, mut at: usize) -> Option<usize> {
-        loop {
-            let i = at + self.low.get(at..)?.find(needle)?;
-            if self.place(i).is_some() && self.place(i + needle.len()).is_some() {
-                return Some(i);
-            }
-            at = i + self.low[i..].chars().next().map_or(1, char::len_utf8);
+    fn find(&self, needle: &str, at: usize) -> Option<usize> {
+        let rest = self.low.get(at..)?;
+        if needle.len() > rest.len() {
+            return None;
         }
+        if self.from.is_none() || needle.is_empty() {
+            return rest.find(needle).map(|i| at + i);
+        }
+        // Hits that begin or end inside of a character do not count. To go
+        // on behind them without starting anew, the text is read once, and
+        // `back` says how much of the needle still fits after each of its
+        // beginnings.
+        let word = needle.as_bytes();
+        let mut back = vec![0usize; word.len()];
+        let mut k = 0;
+        for i in 1..word.len() {
+            while k > 0 && word[i] != word[k] {
+                k = back[k - 1];
+            }
+            k += usize::from(word[i] == word[k]);
+            back[i] = k;
+        }
+        k = 0;
+        for (i, b) in rest.bytes().enumerate() {
+            while k > 0 && (k == word.len() || b != word[k]) {
+                k = back[k - 1];
+            }
+            k += usize::from(b == word[k]);
+            if k == word.len() {
+                let end = at + i + 1;
+                let start = end - word.len();
+                if self.place(start).is_some() && self.place(end).is_some() {
+                    return Some(start);
+                }
+            }
+        }
+        None
     }
 
     /// The text as written between two places.
@@ -470,6 +499,10 @@ pub const FUNCS: &[FuncDef] = &[
     func("TEXT", 2, 2, ALL, |cx, a| {
         let code = cx.text(&a[1])?;
         let v = cx.scalar(&a[0])?;
+        // Hundreds of digits take their time.
+        let digits = matches!(&v, Value::Num(n) if n.abs() > 1e21);
+        cx.eng
+            .tick(code.len() as u64 + if digits { 300 } else { 0 })?;
         match crate::numfmt::format_value(&code, &v, &crate::numfmt::Locale::EN) {
             Some(s) => txt(s),
             None => Err(ErrKind::Value.into()),
@@ -711,7 +744,9 @@ pub const FUNCS: &[FuncDef] = &[
             let mut next: Vec<Option<usize>> = Vec::with_capacity(ds.len());
             for d in &ds {
                 next.push(hay.find(d, 0));
-                cx.eng.tick(s.len() as u64 / 8 + 1)?;
+                // A delimiter longer than the text is not looked for.
+                let long = if d.len() > hay.low.len() { 0 } else { d.len() };
+                cx.eng.tick((s.len() + long) as u64 / 8 + 1)?;
             }
             while parts.len() <= MAX_TEXT {
                 // The delimiter that comes first; of several at one place, the longest.
@@ -721,7 +756,7 @@ pub const FUNCS: &[FuncDef] = &[
                     if next.is_some_and(|p| p < at) {
                         *next = hay.find(d, at);
                         let seen = next.unwrap_or(hay.low.len()).saturating_sub(at);
-                        cx.eng.tick(seen as u64 / 8 + 1)?;
+                        cx.eng.tick((seen + d.len()) as u64 / 8 + 1)?;
                     }
                     if let Some(i) = *next {
                         if best.is_none_or(|(bi, bl)| i < bi || (i == bi && d.len() > bl)) {

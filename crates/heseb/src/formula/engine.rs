@@ -6,7 +6,7 @@
 //! budget, so hostile input cannot keep it busy for ever.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -329,6 +329,9 @@ pub struct Engine {
     /// The names of an existing workbook that reach out of it, as
     /// [`super::check::name_key`] writes them, and by which function.
     pub reaching: HashMap<String, &'static str>,
+    /// Those that Heseb cannot read or that call what it does not know,
+    /// and all that use them.
+    pub unclear: HashSet<String>,
     /// The last regular expression read, and whether without regard to case.
     pub(super) pattern: RefCell<Option<(String, bool, Arc<super::regex::Regex>)>>,
 }
@@ -613,15 +616,26 @@ impl Engine {
         if self.reaching.is_empty() {
             return None;
         }
+        self.reaching.get(&self.key_seen(name, sheet)).copied()
+    }
+
+    /// Whether Heseb cannot tell what a name, as `sheet` sees it, does.
+    pub fn is_unclear(&self, name: &str, sheet: u32) -> bool {
+        !self.unclear.is_empty() && self.unclear.contains(&self.key_seen(name, sheet))
+    }
+
+    /// The key of a name as `sheet` sees it.
+    fn key_seen(&self, name: &str, sheet: u32) -> String {
         let mut key = name.to_lowercase();
         if !key.contains('!') {
-            let here = self.sheets.get(sheet as usize)?.name.to_lowercase();
-            key = format!("{here}!{key}");
+            if let Some(s) = self.sheets.get(sheet as usize) {
+                key = format!("{}!{key}", s.name.to_lowercase());
+            }
         }
         if !self.names.contains_key(&key) {
-            key = key.rsplit('!').next()?.to_owned();
+            key = key.rsplit('!').next().unwrap_or_default().to_owned();
         }
-        self.reaching.get(&key).copied()
+        key
     }
 
     /// All defined names.

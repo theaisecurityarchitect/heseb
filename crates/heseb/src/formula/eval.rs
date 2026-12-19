@@ -293,7 +293,9 @@ impl<'e> Cx<'e> {
 
     /// A number from an argument.
     pub fn num(&self, v: &Value) -> R<f64> {
-        Ok(to_num(&self.scalar(v)?)?)
+        let v = self.scalar(v)?;
+        self.eng.tick(length(&v))?;
+        Ok(to_num(&v)?)
     }
 
     /// A whole number from an argument, cut towards zero.
@@ -307,7 +309,9 @@ impl<'e> Cx<'e> {
 
     /// A text from an argument.
     pub fn text(&self, v: &Value) -> R<String> {
-        Ok(to_text(&self.scalar(v)?)?)
+        let v = self.scalar(v)?;
+        self.eng.tick(length(&v) / 8)?;
+        Ok(to_text(&v)?)
     }
 
     /// A truth value from an argument.
@@ -858,7 +862,9 @@ impl<'e> Cx<'e> {
     /// `CHOOSE`: the value at a place.
     fn call_choose(&mut self, args: &[Expr]) -> R<Value> {
         let i = self.eval(&args[0])?;
-        let i = match to_num(&self.scalar(&i)?) {
+        let i = self.scalar(&i)?;
+        self.eng.tick(length(&i))?;
+        let i = match to_num(&i) {
             Ok(n) => n.trunc(),
             Err(e) => return Ok(Value::Err(e)),
         };

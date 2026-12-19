@@ -264,6 +264,8 @@ const RUNS: &[&str] = &[
     "EXECUTE",
     "FILES",
     "FOPEN",
+    "GET.CELL",
+    "GET.WORKBOOK",
     "IMPORTCSV",
     "IMPORTTEXT",
     "INITIATE",

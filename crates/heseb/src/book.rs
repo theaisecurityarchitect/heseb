@@ -498,6 +498,19 @@ fn flag(attrs: &str, name: &str) -> Option<bool> {
 }
 
 impl<'a> Book<'a> {
+    /// Counts what in the formula of a cell or a rule reaches out of the
+    /// workbook. A name of the workbook may be called like a function that
+    /// runs something.
+    pub fn calls_in_cell(&self, formula: &str, out: &mut Outside) {
+        each_outside(formula, &mut |what| {
+            let own = crate::formula::functions::runs(what).is_some()
+                && self.names.iter().any(|n| n.name.eq_ignore_ascii_case(what));
+            if !own {
+                *out.entry(what.to_owned()).or_default() += 1;
+            }
+        });
+    }
+
     /// What the file holds that reaches out of it or could run, except for
     /// the formulas in its cells. Heseb follows and runs none of it.
     pub fn outside(&mut self) -> Result<Outside, String> {
@@ -537,6 +550,13 @@ impl<'a> Book<'a> {
             let mut in_cells = false;
             while let Some((t, _)) = r.next_token().map_err(|e| bad(&part, e))? {
                 let (name, empty) = match t {
+                    // The values of a scale of colours may be formulas.
+                    Token::Start { name, attrs, .. } if local(name) == "cfvo" => {
+                        if let Some(v) = attr(attrs, "val") {
+                            self.calls_in_cell(&v, &mut out);
+                        }
+                        continue;
+                    }
                     Token::Start { name, empty, .. } => (name, empty),
                     Token::End { name } => {
                         in_cells &= local(name) != "sheetData";
@@ -558,7 +578,7 @@ impl<'a> Book<'a> {
                 };
                 if rule && !empty {
                     let formula = r.text().map_err(|e| bad(&part, e))?;
-                    outside_calls(&formula, &mut out);
+                    self.calls_in_cell(&formula, &mut out);
                 }
             }
         }

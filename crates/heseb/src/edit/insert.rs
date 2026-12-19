@@ -639,6 +639,9 @@ fn moved_rules(
                 }
             }
             "cfvo" => {
+                if let Some(v) = attr(at.attrs, "val").filter(|_| wider) {
+                    follow.wider.borrow_mut().insert((si, v.into_owned()));
+                }
                 let v = attr(at.attrs, "val").and_then(|v| formula(&v));
                 c.attrs.extend(v.map(|v| ("val", v)));
             }

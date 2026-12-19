@@ -2080,7 +2080,7 @@ fn formulas_that_run_or_reach_out_are_listed() {
     .enumerate()
     .map(|(i, t)| row(i + 1, t))
     .collect();
-    let rules = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>WEBSERVICE(A1)=1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="B1"><formula1>IMAGE(A1)=1</formula1></dataValidation></dataValidations><extLst><q:f>STOCKHISTORY(1)</q:f></extLst>"#;
+    let rules = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>WEBSERVICE(A1)=1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="B1"><formula1>IMAGE(A1)=1</formula1></dataValidation></dataValidations><conditionalFormatting sqref="C1"><cfRule type="colorScale" priority="2"><colorScale><cfvo type="formula" val="DETECTLANGUAGE(A1)"/></colorScale></cfRule></conditionalFormatting><extLst><q:f>STOCKHISTORY(1)</q:f></extLst>"#;
     let sheet = format!(
         "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{rows}</sheetData>{rules}</worksheet>"
     );
@@ -2091,7 +2091,7 @@ fn formulas_that_run_or_reach_out_are_listed() {
         }
     }
     let seen = heseb::edit::inspect(&zip_of(&all), &Limits::default()).expect("read");
-    let mut want = serde_json::json!({ "CALL": 1, "PY": 1, "WEBSERVICE": 1, "IMAGE": 1, "STOCKHISTORY": 1, "functions of add-ins": 1,
+    let mut want = serde_json::json!({ "CALL": 1, "PY": 1, "WEBSERVICE": 1, "IMAGE": 1, "STOCKHISTORY": 1, "DETECTLANGUAGE": 1, "functions of add-ins": 1,
         "references to other workbooks": 2, "links to programs (DDE)": 1 });
     if let Some(n) = seen["outside"].get("CUBEVALUE") {
         want["CUBEVALUE"] = n.clone();
@@ -2146,6 +2146,11 @@ fn work_found_in_the_seventeenth_review_is_counted() {
     for f in [
         "DSUM(SEQUENCE(400,400),1,SEQUENCE(400,400))".to_owned(),
         "IFERROR(REPT(\" \",32000)+x,0)".to_owned(),
+        "IFERROR(CHOOSE(REPT(\" \",32000),x),0)".to_owned(),
+        "IFERROR(INDEX(SEQUENCE(9),REPT(\" \",32000)&x),0)".to_owned(),
+        "IFERROR(SEARCH(UNICHAR(775)&REPT(UNICHAR(304),8000),REPT(UNICHAR(304),16000)),0)".to_owned(),
+        "IFERROR(ROWS(TEXTSPLIT(REPT(UNICHAR(304),16000),UNICHAR(775)&REPT(UNICHAR(304),8000),,,1)),0)".to_owned(),
+        "IFERROR(TEXTBEFORE(REPT(UNICHAR(304),16000),UNICHAR(775)&REPT(UNICHAR(304),8000),1,1),0)".to_owned(),
         "IFERROR(x*(REPT(\"0\",32000)&\"1\"),0)".to_owned(),
         "-IF(x>0,REPT(\"0\",32000))".to_owned(),
         "IF(x>0,REPT(\"0\",32000))%".to_owned(),
@@ -2222,6 +2227,8 @@ fn letters_that_change_their_length() {
         ),
         ("TEXTAFTER(\"\u{130}\u{130}xK\",\"X\",1,1)", "K"),
         ("SEARCH(\"x\",\"\u{130}x\")", "2"),
+        ("SEARCH(\"aab\",\"\u{130}aaab\")", "3"),
+        ("TEXTSPLIT(\"\u{130}abababc\",\"AB\",,,1)", "\u{130}|||c"),
         ("SEARCH(\"x*\",\"\u{130}x\")", "2"),
         ("SEARCH(\"\u{3a3}\",\"\u{391}\u{3a3}\")", "2"),
         ("SEARCH(\"b\",\"\u{1f600}ab\",3)", "4"),
@@ -2274,6 +2281,11 @@ fn long_ways_out_are_found() {
         name("Run_three", "Run_two"),
         name("Far", "_xll.FOO(1)"),
         name("Far_two", "Far"),
+        name("Files", "_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)"),
+        name("Row_val", "Invoice!$F1"),
+        name("Row_use", "Row_val*2"),
+        name("Lam", "_xlfn.LAMBDA(_xlpm.Rel,_xlpm.Rel+1)"),
+        name("Own", "_xlfn.LAMBDA(_xlpm.x,MyOwn(_xlpm.x))"),
         name(
             "Page",
             "_xlfn.LAMBDA(_xlpm.u,HYPERLINK(\"https://a.example/\"&amp;_xlpm.u))",
@@ -2297,13 +2309,19 @@ fn long_ways_out_are_found() {
         ("Loc", false),
         ("Invoice!Loc", false),
         ("Page(1)", false),
+        ("Run(1)", true),
+        ("Files(1)", false),
+        ("Row_use", false),
+        ("Lam(1)", false),
+        ("Own(1)", true),
     ] {
         let change = serde_json::json!({ "heseb": 1,
             "cells": { "Invoice": { "H1": { "formula": formula } } } })
         .to_string();
         let done = edit(&file, &change, &Limits::default()).expect(formula);
         let says = |w: &heseb::Problem| w.message.contains("reach out of");
-        assert_eq!(done.warnings.iter().any(says), out, "{formula}");
+        let said = out && formula != "Own(1)";
+        assert_eq!(done.warnings.iter().any(says), said, "{formula}");
         assert_eq!(edit(&file, &change, &closed).is_err(), out, "{formula}");
     }
     // Rows that are repeated, with what stands in them and the rules for them.
@@ -2315,6 +2333,7 @@ fn long_ways_out_are_found() {
         ("MyOwn(A2)", "1", true),
         ("LEN(A2)", "_xlfn.WEBSERVICE(A2)=1", true),
         ("LEN(A2)", "LEN(A2)=1", false),
+        ("LEN(A2)", "MyOwn(A2)", true),
     ] {
         let sheet = format!(
             "<sheetData><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>{{{{it}}}}</t></is></c><c r=\"B2\"><f>{formula}</f></c></row></sheetData><conditionalFormatting sqref=\"A2\"><cfRule type=\"expression\" priority=\"1\"><formula>{rule}</formula></cfRule></conditionalFormatting>"
@@ -2322,7 +2341,7 @@ fn long_ways_out_are_found() {
         let file = template("", &sheet);
         let done = edit(&file, repeat, &Limits::default()).expect(formula);
         let says = |w: &heseb::Problem| w.message.contains("reach out of");
-        let own = formula.contains("MyOwn");
+        let own = formula.contains("MyOwn") || rule.contains("MyOwn");
         assert_eq!(
             done.warnings.iter().any(says),
             out && !own,

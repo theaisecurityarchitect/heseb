@@ -3168,6 +3168,9 @@ fn sheet_rules(
                 c
             }
             "cfvo" => {
+                if let Some(v) = attr(at.attrs, "val").filter(|_| wider) {
+                    follow.wider.borrow_mut().insert((si, v.into_owned()));
+                }
                 let new = attr(at.attrs, "val")
                     .and_then(|v| follow.text(&v, Some(si), false, &|_, _, _| rule));
                 match new {
