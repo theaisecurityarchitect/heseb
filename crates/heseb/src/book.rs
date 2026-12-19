@@ -5,7 +5,7 @@
 //! the tables. For every cell the place in the text of its part is kept,
 //! so that a change touches that cell and nothing else.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
 use crate::package::{Package, PackageLimits, rels_of, resolve};
@@ -369,11 +369,100 @@ pub fn relationships(
     Ok(out)
 }
 
+/// What in a workbook reaches out of it or brings something to run, by its
+/// name, and how often.
+pub type Outside = BTreeMap<String, usize>;
+
+/// Counts the functions in a stored formula that reach out of the workbook.
+pub fn outside_calls(formula: &str, out: &mut Outside) {
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_');
+    let mut rest = formula;
+    while let Some(start) = rest.find(in_word) {
+        let word = &rest[start..];
+        let end = word.find(|c| !in_word(c)).unwrap_or(word.len());
+        rest = &word[end..];
+        // The longest name has 19 characters, with its prefix 25.
+        if end > 40 || rest.starts_with('!') {
+            continue;
+        }
+        let name = word[..end].to_ascii_uppercase();
+        let mut name = name.as_str();
+        for prefix in ["_XLFN.", "_XLWS.", "_XLETA."] {
+            name = name.strip_prefix(prefix).unwrap_or(name);
+        }
+        let what = match crate::formula::functions::reaches_out(name) {
+            Some(what) => what,
+            None if name == "HYPERLINK" => "HYPERLINK",
+            None => continue,
+        };
+        *out.entry(what.to_owned()).or_default() += 1;
+    }
+}
+
+/// What a relationship of a part stands for, if that reaches out of the
+/// workbook or brings something to run.
+fn outside_kind(kind: &str, external: bool, target: &str) -> Option<String> {
+    let kind = kind.rsplit('/').next().unwrap_or(kind);
+    let lower = kind.to_ascii_lowercase();
+    let what = match lower.as_str() {
+        "hyperlink" => {
+            let to = target.trim_start().to_ascii_lowercase();
+            let web = ["https://", "http://", "mailto:", "#"];
+            if !external || web.iter().any(|w| to.starts_with(w)) {
+                return None;
+            }
+            "links to files or programs"
+        }
+        "vbaproject" | "xlmacrosheet" | "xlintlmacrosheet" => "macros",
+        "externallink" => "links to other workbooks or programs",
+        "connections" => "data connections",
+        "oleobject" | "package" => "embedded files",
+        "control" | "activexcontrol" | "activexcontrolbinary" | "ctrlprop" => "controls",
+        "webextension" | "webextensiontaskpanes" => "add-ins",
+        "extensibility" => "buttons of its own",
+        _ if external => "other parts from outside",
+        _ => return None,
+    };
+    Some(what.to_owned())
+}
+
 fn flag(attrs: &str, name: &str) -> Option<bool> {
     attr(attrs, name).map(|v| matches!(v.as_ref(), "1" | "true" | "on"))
 }
 
 impl<'a> Book<'a> {
+    /// What the file holds that reaches out of it or could run, except for
+    /// the formulas in its cells. Heseb follows and runs none of it.
+    pub fn outside(&mut self) -> Result<Outside, String> {
+        let mut out = Outside::new();
+        let all: Vec<String> = self.pkg.names().map(str::to_owned).collect();
+        for part in all {
+            if !part.to_ascii_lowercase().ends_with(".rels") {
+                continue;
+            }
+            let text = self.pkg.read_text(&part)?;
+            let mut r = Reader::new(&text);
+            while let Some((t, _)) = r.next_token().map_err(|e| bad(&part, e))? {
+                let Token::Start { name, attrs, .. } = t else {
+                    continue;
+                };
+                if local(name) != "Relationship" {
+                    continue;
+                }
+                let external = attr(attrs, "TargetMode").as_deref() == Some("External");
+                let kind = attr(attrs, "Type").unwrap_or_default();
+                let target = attr(attrs, "Target").unwrap_or_default();
+                if let Some(what) = outside_kind(&kind, external, &target) {
+                    *out.entry(what).or_default() += 1;
+                }
+            }
+        }
+        for n in &self.names {
+            outside_calls(&n.refers, &mut out);
+        }
+        Ok(out)
+    }
+
     /// Opens a workbook and reads its outline: sheets, names, shared texts
     /// and tables. Cells are read sheet by sheet with [`Book::sheet`].
     pub fn open(source: &'a [u8], limits: &ReadLimits) -> Result<Self, String> {

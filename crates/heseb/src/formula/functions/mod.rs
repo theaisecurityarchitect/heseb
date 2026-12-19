@@ -229,6 +229,30 @@ fn table() -> &'static HashMap<&'static str, FuncDef> {
     })
 }
 
+/// Functions that ask a server, or a program or a cube beside the workbook,
+/// when Excel calculates them. What they are given leaves the workbook.
+const OUTSIDE: &[&str] = &[
+    "COPILOT",
+    "CUBEKPIMEMBER",
+    "CUBEMEMBER",
+    "CUBEMEMBERPROPERTY",
+    "CUBERANKEDMEMBER",
+    "CUBESET",
+    "CUBESETCOUNT",
+    "CUBEVALUE",
+    "DETECTLANGUAGE",
+    "IMAGE",
+    "RTD",
+    "STOCKHISTORY",
+    "TRANSLATE",
+    "WEBSERVICE",
+];
+
+/// The name of a function that reaches out of the workbook by itself.
+pub fn reaches_out(name: &str) -> Option<&'static str> {
+    OUTSIDE.iter().find(|n| **n == name).copied()
+}
+
 /// Finds a function by its name in upper case.
 pub fn lookup(name: &str) -> Option<&'static FuncDef> {
     table().get(name)

@@ -274,6 +274,13 @@ recursion, a possessive group that may be missing), is not valid or searches for
 Excel, with the reason. So is the search for regular expressions with
 `XLOOKUP` and `XMATCH`.
 
+`WEBSERVICE`, `IMAGE`, `RTD`, the `CUBE…` functions, `STOCKHISTORY`,
+`TRANSLATE`, `DETECTLANGUAGE` and `COPILOT` send what they are given out of
+the workbook once Excel calculates them, and `HYPERLINK` may lead to a file or
+a program. A warning names them. With `--closed`, or `closed` in the limits of
+the library, they are errors; `HYPERLINK` is then allowed where its address
+begins with a text such as `"https://"`, `"mailto:"` or `"#"`.
+
 `GROUPBY` and `PIVOTBY` are calculated with one function, such as `SUM` or a
 `LAMBDA` of one parameter: over one column of groups with totals above, below
 or left out, over several columns of groups without totals, sorted by groups

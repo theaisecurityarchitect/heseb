@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use super::ast::{ErrKind, Expr, SheetRef, TableItem};
+use super::ast::{BinOp, ErrKind, Expr, SheetRef, TableItem};
 use super::engine::Engine;
 use super::functions;
 use super::parse::bound_names;
@@ -42,6 +42,51 @@ pub fn check(
 /// the hints an author needs, which takes long in a large workbook.
 pub fn sound(expr: &Expr, eng: &Engine, sheet: u32, cell: CellRef, table: Option<u32>) -> bool {
     look(expr, eng, sheet, cell, table, false).is_empty()
+}
+
+/// Where a link made by a formula leads, if that is to a page, a mail or a
+/// place in the workbook. Anything else may be a file or a program.
+fn leads_to_the_web(target: &Expr) -> bool {
+    let mut first = target.unparen();
+    while let Expr::Binary(BinOp::Concat, a, _) = first {
+        first = a.unparen();
+    }
+    let Expr::Str(s) = first else { return false };
+    let s = s.to_ascii_lowercase();
+    ["https://", "http://", "mailto:", "#"]
+        .iter()
+        .any(|w| s.starts_with(w))
+}
+
+/// Notes that a new formula reaches out of the workbook, and refuses it
+/// where that is not wanted.
+fn outside(what: &'static str, eng: &Engine, out: &mut Vec<Finding>) {
+    *eng.outside.borrow_mut().entry(what).or_default() += 1;
+    if eng.closed {
+        out.push(finding(
+            format!("{what} reaches out of the workbook, which is switched off here"),
+            (what == "HYPERLINK").then(|| {
+                "let its address begin with a text such as \"https://\", \"mailto:\" or \"#\""
+                    .into()
+            }),
+        ));
+    }
+}
+
+/// What to say of the new formulas that reach out of the workbook.
+pub fn outside_warning(eng: &Engine) -> Option<(String, String)> {
+    let seen = eng.outside.borrow();
+    let count: usize = seen.values().sum();
+    let names: Vec<&str> = seen.keys().copied().collect();
+    (count > 0 && !eng.closed).then(|| {
+        (
+            format!(
+                "{count} use(s) of functions that reach out of the workbook once Excel calculates them or a link is clicked: {}",
+                names.join(", ")
+            ),
+            "make sure that the addresses and what is sent to them are wanted".into(),
+        )
+    })
 }
 
 fn look(
@@ -194,6 +239,12 @@ fn look(
                 }
             }
         }
+        Expr::Func(name) if hints && functions::reaches_out(name).is_some() => {
+            if let Some(what) = functions::reaches_out(name) {
+                outside(what, eng, &mut out);
+            }
+        }
+        Expr::Func(name) if hints && name == "HYPERLINK" => outside("HYPERLINK", eng, &mut out),
         Expr::Func(name) if functions::lookup(name).is_none() => out.push(finding(
             format!("{name} is not a function Excel knows"),
             None,
@@ -225,6 +276,13 @@ fn look(
                 ));
                 return;
             };
+            if hints {
+                if let Some(what) = functions::reaches_out(name) {
+                    outside(what, eng, &mut out);
+                } else if name == "HYPERLINK" && args.first().is_some_and(|a| !leads_to_the_web(a)) {
+                    outside("HYPERLINK", eng, &mut out);
+                }
+            }
             let n = args.len();
             // `F()` is written with no argument, not with an empty one.
             if n < def.min as usize || n > def.max as usize {

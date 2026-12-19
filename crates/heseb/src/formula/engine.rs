@@ -322,6 +322,10 @@ pub struct Engine {
     /// Formulas not calculated yet that may fill cells another formula has
     /// already read as empty, with those cells.
     early: RefCell<Early>,
+    /// Whether new formulas that reach out of the workbook are refused.
+    pub closed: bool,
+    /// What the new formulas use that reaches out, and how often.
+    pub outside: RefCell<BTreeMap<&'static str, usize>>,
     /// The last regular expression read, and whether without regard to case.
     pub(super) pattern: RefCell<Option<(String, bool, Arc<super::regex::Regex>)>>,
 }

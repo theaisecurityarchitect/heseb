@@ -444,3 +444,98 @@ fn a_table_in_csv_is_data() {
         .expect("it runs");
     assert!(text(&o.stderr).contains("go with --csv"));
 }
+
+#[test]
+fn nothing_steers_the_terminal() {
+    let dir = scratch("steers");
+    let file = dir.join("a.json");
+    let doc = "{\"heseb\":1,\"sheets\":[{\"name\":\"S\",\"cells\":{\"\\u001b[2J\\u202e\\nwarning: x\":1}}]}";
+    std::fs::write(&file, doc).expect("a file");
+    for json in [false, true] {
+        let mut cmd = heseb();
+        cmd.arg("check").arg(&file);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().expect("runs");
+        let said = text(&out.stderr);
+        assert!(said.contains("[2J"), "{said}");
+        assert!(
+            !said.contains(['\u{1b}', '\u{202e}']) && !said.contains("\nwarning: x"),
+            "{said:?}"
+        );
+    }
+    let out = heseb()
+        .args(["check", "no\u{1b}[31mfile"])
+        .output()
+        .expect("runs");
+    assert!(!text(&out.stderr).contains('\u{1b}'));
+}
+
+/// The file that is there is replaced as a whole, with its rights and behind
+/// a link, and nothing is left beside it.
+#[test]
+fn a_file_is_replaced_as_a_whole() {
+    let dir = scratch("replace");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let input = dir.join("a.json");
+    std::fs::write(
+        &input,
+        r#"{"heseb":1,"sheets":[{"name":"S","cells":{"A1":1}}]}"#,
+    )
+    .expect("a file");
+    let render = |to: &std::path::Path| {
+        let mut cmd = heseb();
+        cmd.arg("render").arg(&input).arg("-o").arg(to);
+        cmd.output().expect("runs")
+    };
+    let place = dir.join("out.xlsx");
+    assert!(render(&place).status.success());
+    let fresh = std::fs::read(&place).expect("written");
+    std::fs::write(&place, "old").expect("a file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(&place, mode(0o640)).expect("rights");
+        let link = dir.join("link.xlsx");
+        std::os::unix::fs::symlink(&place, &link).expect("a link");
+        assert!(render(&link).status.success());
+        assert!(link.is_symlink());
+        let rights = std::fs::metadata(&place).expect("there").permissions();
+        assert_eq!(rights.mode() & 0o777, 0o640);
+        // One that must not be written stays.
+        let kept = dir.join("kept.xlsx");
+        std::fs::write(&kept, "old").expect("a file");
+        std::fs::set_permissions(&kept, mode(0o400)).expect("rights");
+        assert!(!render(&kept).status.success());
+        assert_eq!(std::fs::read(&kept).expect("there"), b"old");
+    }
+    assert!(render(&place).status.success());
+    assert_eq!(std::fs::read(&place).expect("there"), fresh);
+    let left = std::fs::read_dir(&dir).expect("a folder").flatten();
+    for e in left {
+        let name = e.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with('.'), "{name}");
+    }
+}
+
+#[test]
+fn formulas_that_reach_out_can_be_refused() {
+    let doc = r#"{"heseb":1,"sheets":[{"name":"S","cells":{"A1":{"formula":"=IMAGE(\"https://a.example/x\")"}}}]}"#;
+    let run = |closed: bool| {
+        let mut cmd = heseb();
+        cmd.args(["check", "-"]);
+        if closed {
+            cmd.arg("--closed");
+        }
+        with_input(cmd, doc)
+    };
+    let open = run(false);
+    assert!(open.status.success());
+    assert!(text(&open.stderr).contains("reach out of the workbook"));
+    let closed = run(true);
+    assert_eq!(closed.status.code(), Some(1));
+    assert!(text(&closed.stderr).contains("IMAGE reaches out"));
+}

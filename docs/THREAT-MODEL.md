@@ -1,0 +1,101 @@
+# Threat model
+
+Everything Heseb is handed is assumed to be hostile: the description may come
+from an AI agent that was taken over, the data from a customer, the workbook
+from an e-mail. The goal is that Heseb itself does nothing but turn input into
+one file, that it ends in bounded time, and that the file holds no surprise
+for whoever opens it that Heseb could have seen.
+
+## What is worth protecting
+
+- The computer Heseb runs on: its files, its network, its memory and time.
+- The data in the workbook. It must not leave through a formula or a link that
+  nobody wanted.
+- The person who opens the file, and the program that opens it.
+- Right numbers. A wrong result that looks right does harm without any attack.
+- The file that stood in the place of the output.
+
+## Who is trusted
+
+| Party | Trust |
+|---|---|
+| Description, instructions, data, CSV | **None.** |
+| Pictures handed over | **None.** Their format and size are checked, their content is passed on |
+| Existing workbook or template | **None** for Heseb. What it already holds is kept, so whoever opens the result trusts it as before |
+| Whoever calls Heseb | Full trust: chooses the files, the limits and the password |
+| Excel and other programs | Outside of Heseb. They ask before they run macros or fetch data, as far as they do |
+| Dependencies | Trusted at the versions in the lock file |
+
+Heseb has no server, no accounts, no settings and no state. It reads the files
+the caller names, and writes one. The library works on bytes in memory and
+opens no files at all.
+
+## Threats
+
+✅ controlled and tested, ◐ partly, ☐ open.
+
+### The computer Heseb runs on
+
+| ID | Threat | Control | Test | Status |
+|---|---|---|---|---|
+| H1 | Input makes Heseb run something | There is nothing that runs input: no scripts, no macros, no processes. Formulas are calculated by Heseb's own functions | by construction | ✅ |
+| H2 | Input makes Heseb read files or ask the network | No code for the network. A picture is named, and the name is looked up among those handed over, never opened as a path | `pictures_are_handed_over_by_name` | ✅ |
+| H3 | A huge or deeply nested description | Bounds for bytes, depth and every kind of thing, checked before the work is done | `input_size_and_depth`, `counts_are_bounded`, `long_texts_over_ranges_are_bounded` | ✅ |
+| H4 | Data that unfolds: repeats over repeats, huge CSV tables | The bounds of `medu-template` for everything filled in; data is read as it comes in and counted | `data_is_read_as_it_comes_in`, `data_of_odd_shapes_is_bounded`, `odd_data_takes_little` | ✅ |
+| H5 | Formulas that calculate without end, or deep into themselves | One budget of steps for all formulas, bounds for arrays and depth, circles are found first | `calculation_is_bounded`, `long_chains_do_not_exhaust_the_stack`, `formulas_that_go_deep_into_themselves` | ✅ |
+| H6 | Regular expressions that try endlessly, or need much memory | Steps and kept places are bounded; the pattern is measured before it is run | `what_is_not_certain`, `regular_expressions` | ✅ |
+| H7 | A small workbook that unpacks to a huge one | Bounds for each part and for all together, counted while unpacking and not by what the file says | `a_file_that_unfolds_without_end_is_stopped` | ✅ |
+| H8 | A small workbook that is *written* as a huge one, by many entries that share the same bytes. Found while this was written: 4 MB became 240 MB | The entries together may not be larger than the file | `parts_that_share_their_bytes_are_refused` | ✅ |
+| H9 | Tricks of XML: entities that unfold or name files, endless nesting | No entities but the five of XML, no document type, bounds for depth and attributes | `existing_workbooks_that_are_broken` | ✅ |
+| H10 | Work that grows with the file times the changes | Budgets for the work, the new bytes and the copies | `growing_tables_is_bounded`, `putting_rows_in_is_bounded`, `work_by_rows_is_bounded` | ✅ |
+| H11 | Broken input that crashes | Errors instead of panics, no unsafe code (`forbid`), tests with randomly broken input | `broken_examples_never_panic`, `damaged_workbooks_never_crash`, `broken_pictures_never_panic` | ◐ no fuzzing guided by coverage; the crates for ZIP and deflate are not Heseb's |
+| H12 | Input within all bounds that is still heavy | The bounds keep it finite, not small: gigabytes of memory and minutes are possible for the largest | | ◐ run it with a limit of memory and time, or set smaller `Limits` |
+| H13 | An encrypted file that asks for endless hashing | Up to a million rounds | `a_file_cannot_ask_for_endless_work` | ✅ |
+
+### Files and the screen
+
+| ID | Threat | Control | Test | Status |
+|---|---|---|---|---|
+| H14 | The old file is lost because writing breaks off. Found while this was written | The new file is written beside it and then takes its place, with the rights of the old one | `a_file_is_replaced_as_a_whole` | ✅ where a file can be made beside it; otherwise it is written in place |
+| H15 | Somebody plants a link where the file beside it is made | It is only ever made new, never opened | by construction | ✅ |
+| H16 | Names of parts such as `../../x` in a workbook lead a program astray that unpacks the result. Found while this was written | Such workbooks are refused; targets that leave the file are not followed | `names_of_parts_stay_inside`, `targets_stay_inside_the_package` | ✅ |
+| H17 | Characters in the input steer the terminal, or make a line of their own among the messages. Found while this was written | They are written out, in messages and in JSON | `nothing_steers_the_terminal` | ✅ |
+| H18 | Messages quote the input, and an agent that reads them follows what they say | Long quotes are cut | | ☐ treat the messages as data |
+
+### The file that comes out
+
+| ID | Threat | Control | Test | Status |
+|---|---|---|---|---|
+| H19 | Text from the data becomes a formula | A text in a cell is stored as a text. In a formula data may only stand between quotation marks, which it cannot leave | `places_in_a_formula`, `texts_with_teeth` | ✅ |
+| H20 | Such a text becomes a formula later, when somebody saves the sheet as CSV and opens that | Not in Heseb's hands: the text has to stay what it is | | ☐ |
+| H21 | A new formula sends data out when Excel calculates it: `WEBSERVICE`, `IMAGE`, `RTD`, cubes and others. Found while this was written: it was not said | A warning names them, before all others; `--closed`, or `Limits::closed`, refuses them | `what_reaches_out_is_named`, `formulas_that_reach_out_can_be_refused` | ✅ refusing is the caller's choice |
+| H22 | Formulas that start programs: DDE, `CALL`, `EXEC`, other workbooks | Not accepted as formulas | `what_reaches_out_is_named` | ✅ |
+| H23 | A link to a file or a program | Only `https`, `http`, `mailto` and places in the workbook; by `HYPERLINK` as in H21 | `names_and_links_are_checked`, `what_reaches_out_is_named` | ✅ a page on the web may still be a trap |
+| H24 | A template brings macros, connections, outside links or add-ins along | They are kept, as editing has to keep them. `inspect` lists them under `outside`; Heseb runs and follows none | `what_a_workbook_brings_along_is_listed` | ◐ by the kind each part says it has; formulas in rules of a sheet are not looked through |
+| H25 | A formula in a template sends out what is filled in beside it | `inspect` lists such functions in cells and names | `what_reaches_out_is_named` | ◐ somebody has to look |
+| H26 | Wrong results | What is uncertain is left to Excel and said so; results are checked against the documentation and other programs. A formula whose stored result Heseb cannot reproduce keeps it | `documented_values`, `exact_values` | ◐ results were not compared with Excel itself |
+| H27 | More is in the file than is seen: hidden sheets, the source of a pivot table, data behind charts, what a camera wrote into a picture | None: they are part of the format, and pictures are stored as they come | | ☐ leave out what nobody may see |
+| H28 | An encrypted file is read or changed without the password | AES-256 with a key from the system's random numbers; a seal over the content is checked before it is opened | `what_was_changed_is_not_opened` | ✅ as strong as the password |
+| H29 | The password shows up somewhere | It comes from a file, not from the arguments, and is in no message | `workbooks_with_a_password` | ◐ it is not wiped from memory |
+| H30 | The protection of a sheet is taken for secrecy | The docs say that it is none | | ✅ |
+
+### The program itself
+
+| ID | Threat | Control | Test | Status |
+|---|---|---|---|---|
+| H31 | A malicious or faulty dependency | Few of them, a lock file, only crates.io and the sister project, `cargo deny` for known faults and licences | run by hand | ◐ nothing runs it by itself yet |
+
+## What a hijacked agent can still do
+
+With a description alone it can write any workbook: wrong numbers with a
+serious face, a link to a page that lies, hidden sheets. With `--closed` it
+cannot make the workbook send anything by itself. It cannot reach a file it was
+not handed, nor the network, nor anything outside the output.
+
+## Assumptions
+
+- The caller limits memory and time from outside where hostile input is
+  expected, as a sandbox does. The bounds of Heseb are the second line.
+- The folder of the output belongs to the caller.
+- A file from outside is looked at with `inspect` before it is used as a
+  template.

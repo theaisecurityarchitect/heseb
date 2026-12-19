@@ -22,6 +22,13 @@ sheet with the range in use and the number of cells and formulas, the
 defined names with what they stand for, and the tables with their columns.
 A program reads this before it writes its changes.
 
+Under `outside` it counts what reaches out of the workbook or may run: macros,
+links to other workbooks, programs and files, data connections, embedded
+files, controls, add-ins, and functions such as `WEBSERVICE` in cells and
+names. Charts bring embedded files of their own, so not everything there is
+harmful. Heseb follows and runs none of it, and keeps it when the workbook is
+changed. For a workbook from outside this is worth a look.
+
 ## The changes
 
 ```json

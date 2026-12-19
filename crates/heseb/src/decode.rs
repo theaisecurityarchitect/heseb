@@ -9,6 +9,7 @@
 //! cannot drift apart. Decoding collects every problem it finds, each with the
 //! path to the value, the reason and, where one can be guessed, a suggestion.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
@@ -33,12 +34,36 @@ impl fmt::Display for Problem {
         } else {
             &self.path
         };
-        write!(f, "{path}: {}", self.message)?;
+        write!(f, "{}: {}", visible(path), visible(&self.message))?;
         if let Some(hint) = &self.hint {
-            write!(f, " ({hint})")?;
+            write!(f, " ({})", visible(hint))?;
         }
         Ok(())
     }
+}
+
+/// Whether a character steers a terminal or turns the direction of a text,
+/// so that a line shows something else than it says.
+pub fn steers(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A text for a line on a screen, with the characters that steer it written
+/// out.
+pub fn visible(text: &str) -> Cow<'_, str> {
+    if !text.contains(steers) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if steers(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
 }
 
 /// The most problems reported for one workbook. A description that is wrong in

@@ -15,7 +15,8 @@ Usage:
 
 <data> is [--data <data.json>] [--csv <name>=<table.csv>]... [--separator <sign or tab>]
 [--decimal <. or ,>] [--csv-text <name>.<column>]...
-render, edit and inspect also take --password-file <file>.
+render, edit and inspect also take --password-file <file>; render, check and
+edit take --closed.
 
 <input.json> may be - to read standard input; -o - writes to standard output.
 check reads the workbook, checks every formula and calculates it, and
@@ -38,6 +39,10 @@ schema edit prints the schema of the changes.
 --password-file names a file with a password. render and edit encrypt the
 workbook they write with it; edit and inspect open one that is encrypted
 with it.
+--closed refuses new formulas that reach out of the workbook when Excel
+calculates them, such as WEBSERVICE and IMAGE, and links by HYPERLINK to files
+or programs. Without it a warning names them. What an existing workbook
+already holds stays; inspect lists it as outside.
 --json prints problems and warnings as JSON for programs that correct
 their own workbooks.
 
@@ -46,11 +51,26 @@ Exit status: 0 success, 1 the workbook has problems, 2 wrong usage or a file err
 /// The largest file read.
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Prints to standard output. A reader that has gone away is no reason
+/// JSON for a screen. Characters that steer a terminal stand in texts only,
+/// where JSON may write them as numbers.
+fn plain(json: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c != '\n' && heseb::decode::steers(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Prints JSON to standard output. A reader that has gone away is no reason
 /// to crash.
 fn out(text: &str) {
     let mut o = std::io::stdout().lock();
-    let _ = writeln!(o, "{text}");
+    let _ = writeln!(o, "{}", plain(text));
     let _ = o.flush();
 }
 
@@ -99,14 +119,79 @@ fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
             .write_all(bytes)
             .map_err(|e| format!("cannot write standard output: {e}"))
     } else {
-        std::fs::write(output, bytes).map_err(|e| format!("cannot write {output}: {e}"))
+        replace(std::path::Path::new(output), bytes)
+            .map_err(|e| format!("cannot write {output}: {e}"))
     }
+}
+
+/// Writes a file beside its place and then puts it there, so that the file
+/// that was there stays whole if something goes wrong on the way.
+fn replace(output: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    // Where a link leads, the file is replaced and not the link.
+    let place = match std::fs::canonicalize(output) {
+        Ok(p) => p,
+        // A link that leads to nothing yet is followed when it is opened.
+        Err(_) if output.is_symlink() => return std::fs::write(output, bytes),
+        Err(_) => output.to_owned(),
+    };
+    let old = std::fs::metadata(&place).ok();
+    if old.as_ref().is_some_and(|m| !m.is_file()) {
+        // A pipe or a device.
+        return std::fs::write(&place, bytes);
+    }
+    if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let Some(name) = place.file_name() else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    let mut beside = std::ffi::OsString::from(".heseb-");
+    beside.push(std::process::id().to_string());
+    beside.push("-");
+    beside.push(name);
+    let beside = place.with_file_name(beside);
+    let mut options = std::fs::OpenOptions::new();
+    // Never through something that is there already.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if old.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        // As open as the old file only once it has the same rights.
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&beside) {
+        Ok(f) => f,
+        // The file may be written, but none beside it.
+        Err(e)
+            if old.is_some()
+                && matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::InvalidFilename
+                ) =>
+        {
+            return std::fs::write(&place, bytes);
+        }
+        Err(e) => return Err(e),
+    };
+    let done = file
+        .write_all(bytes)
+        .and_then(|()| match &old {
+            Some(m) => file.set_permissions(m.permissions()),
+            None => Ok(()),
+        })
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&beside, &place));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    done
 }
 
 /// Reports an error and gives the exit status for it.
 fn failed(e: &heseb::Error, json: bool) -> ExitCode {
     if json {
-        err!("{}", e.to_json());
+        err!("{}", plain(&e.to_json().to_string()));
     } else {
         err!("{e}");
     }
@@ -129,6 +214,7 @@ struct Args {
     decimal: Option<char>,
     files: Vec<String>,
     password_file: Option<String>,
+    closed: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -147,11 +233,13 @@ fn parse_args() -> Result<Args, String> {
         decimal: None,
         files: Vec::new(),
         password_file: None,
+        closed: false,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
             "-o" | "--output" => out.output = Some(args.next().ok_or("-o needs a file name")?),
             "--json" => out.json = true,
+            "--closed" => out.closed = true,
             "--data" => out.data = Some(args.next().ok_or("--data needs a file name")?),
             "--csv" => out
                 .tables
@@ -334,7 +422,13 @@ fn print_warnings(warnings: &[heseb::Problem]) {
 
 fn run() -> Result<ExitCode, String> {
     let args = parse_args()?;
-    let limits = heseb::Limits::default();
+    let limits = heseb::Limits {
+        closed: args.closed,
+        ..heseb::Limits::default()
+    };
+    if args.closed && !matches!(args.command.as_str(), "render" | "check" | "edit") {
+        return Err(format!("{} does not take --closed", args.command));
+    }
     if let (Some(extra), false) = (&args.second, args.command == "edit") {
         return Err(format!("unexpected argument {extra}"));
     }
@@ -424,7 +518,7 @@ fn run() -> Result<ExitCode, String> {
                             "calculated": plan.calculated,
                             "warnings": heseb::warnings_json(&plan.warnings),
                         });
-                        err!("{report}");
+                        err!("{}", plain(&report.to_string()));
                     } else {
                         print_warnings(&plan.warnings);
                     }
@@ -458,7 +552,7 @@ fn run() -> Result<ExitCode, String> {
                             "left_to_excel": done.left_to_excel,
                             "warnings": heseb::warnings_json(&done.warnings),
                         });
-                        err!("{report}");
+                        err!("{}", plain(&report.to_string()));
                     } else {
                         print_warnings(&done.warnings);
                     }
@@ -479,7 +573,7 @@ fn run() -> Result<ExitCode, String> {
             }
         }
         "help" | "--help" | "-h" => {
-            out(USAGE);
+            let _ = writeln!(std::io::stdout().lock(), "{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!("unknown command {other}")),
@@ -490,7 +584,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
-            err!("heseb: {e}\n\n{USAGE}");
+            err!("heseb: {}\n\n{USAGE}", heseb::decode::visible(&e));
             ExitCode::from(2)
         }
     }

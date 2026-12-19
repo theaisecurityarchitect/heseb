@@ -20,7 +20,7 @@ use crate::decode::{Cx, MAX_PROBLEMS, Problem, segment as esc, suggest};
 use crate::formula::ast::{
     AreaKind, Dialect, ErrKind, Expr, Printer, SheetRef, TableItem, TableRef,
 };
-use crate::formula::check::check;
+use crate::formula::check::{check, outside_warning};
 use crate::formula::engine::{DEFAULT_MAX_STEPS, Engine, Outcome, TableInfo};
 use crate::formula::functions::file_prefix;
 use crate::formula::parse::parse_with;
@@ -91,6 +91,11 @@ pub struct Limits {
     /// The most bytes of all texts, notes, comments and formulas in the
     /// cells, where each cell of a range counts.
     pub text_bytes: u64,
+    /// Whether new formulas may not reach out of the workbook: `WEBSERVICE`,
+    /// `IMAGE` and their like, and `HYPERLINK` to anything but pages, mail
+    /// and places in the workbook. Without it they are allowed, and a
+    /// warning names them.
+    pub closed: bool,
 }
 
 impl Default for Limits {
@@ -113,6 +118,7 @@ impl Default for Limits {
             calc_steps: DEFAULT_MAX_STEPS,
             calc_time: None,
             text_bytes: 512 << 20,
+            closed: false,
         }
     }
 }
@@ -680,6 +686,7 @@ pub fn build(
     };
     b.style_ids
         .insert(format!("{:?}", StyleProps::default()), 0);
+    b.eng.closed = limits.closed;
     let plan = b.run();
     if cx.count() > before { None } else { plan }
 }
@@ -1815,6 +1822,18 @@ impl Builder<'_> {
             },
         };
         self.check_info();
+        if let Some((message, hint)) = outside_warning(&self.eng) {
+            // First, so that no number of others hides it.
+            let (path, hint) = (String::new(), Some(hint));
+            self.warnings.insert(
+                0,
+                Problem {
+                    path,
+                    message,
+                    hint,
+                },
+            );
+        }
         if self.warnings_dropped > 0 {
             self.warnings.push(Problem {
                 path: String::new(),

@@ -9,6 +9,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Library API and command line program: `render`, `check`, `schema`
 - [x] A small workbook for the numbers of a chart in a Word document or on a slide
 - [x] Limits for input size, depth, counts and calculation steps; tests with hostile and randomly broken input
+- [x] A [threat model](THREAT-MODEL.md) with a test for each control; formulas that reach out of the workbook are named or refused
 - [ ] Fuzzing with a coverage-guided fuzzer
 - [x] The same input gives the same bytes
 - [x] Files open in Excel without a repair message (eleven files opened by hand on 2026-12-19: the examples, comments, a password, a pivot table, moved rows, a table of 30,000 rows)

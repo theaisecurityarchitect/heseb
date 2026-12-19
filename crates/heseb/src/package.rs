@@ -90,6 +90,7 @@ impl<'a> Package<'a> {
         }
         let mut order = Vec::with_capacity(zip.len());
         let mut index = BTreeMap::new();
+        let mut packed = 0u64;
         for i in 0..zip.len() {
             let file = zip.by_index_raw(i).map_err(|e| zip_error(&e))?;
             let name = file
@@ -104,7 +105,15 @@ impl<'a> Package<'a> {
                 // Folders carry nothing; they are left out when writing.
                 continue;
             }
-            if name.is_empty() || name.len() > 1024 || name.contains('\0') {
+            // Entries that share their bytes would each be copied in full.
+            packed = packed.saturating_add(file.compressed_size());
+            if packed > source.len() as u64 {
+                return Err("parts of the file lie over each other".into());
+            }
+            // Whoever unpacks the file must not be led out of its folder.
+            let leaves = name.split('/').any(|s| matches!(s, "" | "." | ".."))
+                || name.contains(|c: char| matches!(c, '\\' | ':') || c.is_control());
+            if leaves || name.len() > 1024 {
                 return Err("a part of the file has a name that cannot be used".into());
             }
             // Part names count the same whatever their case.
@@ -384,6 +393,48 @@ mod tests {
             ..PackageLimits::default()
         };
         assert!(Package::open(&file, &tight).is_err());
+    }
+
+    /// Entries of the directory that all name the same bytes: a small file
+    /// that would be written as a huge one.
+    #[test]
+    fn parts_that_share_their_bytes_are_refused() {
+        // Noise, so that it stays as large when packed.
+        let mut seed = 1u32;
+        let noise: Vec<u8> = (0..50_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let file = archive(&[("a0", &noise)]);
+        let end = file.len() - 22;
+        let start = u32::from_le_bytes(file[end + 16..end + 20].try_into().expect("four")) as usize;
+        let entry = &file[start..end];
+        let mut bad = file[..end].to_vec();
+        for i in 1..10u8 {
+            let mut e = entry.to_vec();
+            e[47] = b'0' + i;
+            bad.extend(e);
+        }
+        let size = (bad.len() - start) as u32;
+        bad.extend(&file[end..end + 8]);
+        bad.extend([10, 0, 10, 0]);
+        bad.extend(size.to_le_bytes());
+        bad.extend(&file[end + 16..]);
+        let e = Package::open(&bad, &PackageLimits::default()).expect_err("ten times the same");
+        assert!(e.contains("over each other"), "{e}");
+    }
+
+    #[test]
+    fn names_of_parts_stay_inside() {
+        for name in ["../a", "a/../../b", "a//b", "C:\\a", "a\\b", "a\nb", "./a"] {
+            let file = archive(&[("ok.xml", b"1"), (name, b"2")]);
+            assert!(
+                Package::open(&file, &PackageLimits::default()).is_err(),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

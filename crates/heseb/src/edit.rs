@@ -26,7 +26,7 @@ use crate::build::shift;
 use crate::decode::{Cx, Decode, Defs, decode_object, segment as esc, suggest};
 use crate::formula::Value;
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
-use crate::formula::check::{check, sound};
+use crate::formula::check::{check, outside_warning, sound};
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
@@ -952,6 +952,7 @@ impl Work<'_, '_> {
     /// that read them can be compared as well.
     fn load(&mut self, changed: bool, distrust: &HashSet<Key>) -> Loaded {
         let mut eng = Engine::new();
+        eng.closed = self.limits.closed;
         for s in &self.book.sheets {
             eng.add_sheet(&s.name);
         }
@@ -1177,6 +1178,20 @@ impl Work<'_, '_> {
                         at.insert(key, idx);
                     }
                 }
+            }
+        }
+        if let Some((message, hint)) = outside_warning(&eng) {
+            // First, so that no number of others hides it.
+            if self.warnings.iter().all(|w| w.message != message) {
+                let (path, hint) = (String::new(), Some(hint));
+                self.warnings.insert(
+                    0,
+                    Problem {
+                        path,
+                        message,
+                        hint,
+                    },
+                );
             }
         }
         // The file as it stands is calculated without a clock: what asks
@@ -2639,6 +2654,7 @@ fn finish_workbook(book: &mut Book<'_>, has_formulas: bool) -> Result<(), String
 /// What an existing workbook holds, as JSON: its sheets, names and tables. A program reads this before it writes instructions.
 pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
     let mut book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
+    let mut outside = book.outside().map_err(Error::Input)?;
     let mut sheets = Vec::new();
     for si in 0..book.sheets.len() {
         let entry = book.sheets[si].clone();
@@ -2650,6 +2666,9 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
         let mut used: Option<Range> = None;
         let mut formulas = 0usize;
         for c in &sheet.cells {
+            if let Some(f) = &c.formula {
+                crate::book::outside_calls(&f.text, &mut outside);
+            }
             if c.value.is_none() && c.formula.is_none() && c.inline.is_none() {
                 continue;
             }
@@ -2719,5 +2738,6 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
         "sheets": sheets,
         "names": names,
         "tables": tables,
+        "outside": outside,
     }))
 }

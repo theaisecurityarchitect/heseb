@@ -14,7 +14,8 @@ with in Excel.
   JavaScript, no external program.
 - **Few dependencies.**
 - **Safe with hostile input.** Nothing in the input is executed. No network, no
-  files beyond those handed over, and limits everywhere.
+  files beyond those handed over, and limits everywhere. The
+  [threat model](docs/THREAT-MODEL.md) says what is covered and what is not.
 
 ```sh
 heseb render budget.json -o budget.xlsx   # write the workbook
