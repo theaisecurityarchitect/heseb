@@ -1,0 +1,11 @@
+{ "heseb": 1,
+  "sheets": [{
+    "name": "Plan",
+    "rows": [["How an order runs"]],
+    "shapes": [
+      { "shape": "rounded", "at": "B3", "width": 120, "height": 50, "text": "Order", "fill": "#d9e8f6" },
+      { "shape": "line", "at": "D4", "to": "E4", "end": "arrow" },
+      { "shape": "rounded", "at": "F3", "width": 120, "height": 50, "text": "Delivery", "fill": "#e2f0d9" }
+    ],
+    "text_boxes": [{ "text": "Orders before noon leave the same day.", "at": "B8", "width": 300, "height": 40 }]
+  }] }

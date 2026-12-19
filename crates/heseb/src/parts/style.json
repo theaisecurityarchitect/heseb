@@ -1,0 +1,20 @@
+{ "heseb": 1,
+  "styles": {
+    "default": { "font": "Arial", "size": 10 },
+    "title": { "size": 16, "bold": true, "color": "#0B3954" },
+    "head": { "bold": true, "color": "white", "fill": "#0B3954", "align": "center" },
+    "sum": { "bold": true, "border": { "top": "thin", "bottom": "double" } },
+    "money": { "format": "#,##0.00" }
+  },
+  "sheets": [{
+    "name": "Costs", "gridlines": false, "tab_color": "#0B3954",
+    "columns": { "A": 20, "B": { "width": 14, "style": "money" } },
+    "row_heights": { "1": 28 },
+    "rows": [
+      [{ "value": "Costs in May", "style": "title", "valign": "middle" }],
+      [{ "value": "Kind", "style": "head" }, { "value": "Amount", "style": "head" }],
+      ["Rent", 1200],
+      ["Power", 85.4],
+      [{ "value": "Together", "style": "sum" }, { "formula": "=SUM(B3:B4)", "style": ["money", "sum"] }]
+    ]
+  }] }

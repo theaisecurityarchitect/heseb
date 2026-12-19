@@ -1,0 +1,14 @@
+{ "heseb": 1,
+  "sheets": [
+    { "name": "Data",
+      "tables": [{ "name": "Sales", "at": "A1",
+        "columns": ["Region", "Product", "Amount"],
+        "rows": [
+          ["North", "Desk", 640], ["North", "Chair", 720],
+          ["South", "Desk", 320], ["South", "Lamp", 180], ["North", "Lamp", 90]
+        ] }],
+      "slicers": [{ "table": "Sales", "column": "Region", "at": "E2" }] },
+    { "name": "Summary",
+      "pivots": [{ "source": "Sales", "at": "A3", "rows": ["Region"], "columns": ["Product"],
+        "values": [{ "field": "Amount", "function": "sum", "name": "Revenue", "format": "#,##0" }] }] }
+  ] }

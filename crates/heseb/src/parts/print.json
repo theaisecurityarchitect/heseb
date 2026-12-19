@@ -1,0 +1,10 @@
+{ "heseb": 1, "info": { "title": "Stock list" },
+  "sheets": [{
+    "name": "Stock",
+    "rows": [["Item", "In stock"], ["Desk", 12], ["Chair", 40], ["Lamp", 7]],
+    "print": {
+      "paper": "a4", "orientation": "landscape", "fit": { "width": 1, "height": 0 },
+      "repeat_rows": "1", "margins": { "left": 1.5, "right": 1.5 },
+      "header": { "center": "Stock list" }, "footer": { "right": "Page {page} of {pages}" }
+    }
+  }] }

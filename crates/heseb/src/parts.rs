@@ -1,0 +1,238 @@
+//! The format in parts, for authors who cannot read all of it at once: the
+//! schema with only what one kind of content needs, and a short example of it.
+
+use std::collections::BTreeSet;
+
+use serde_json::{Map, Value, json};
+
+/// One part of the format.
+struct Part {
+    name: &'static str,
+    /// What it is for.
+    about: &'static str,
+    /// What of the workbook belongs to it, besides its sheets.
+    workbook: &'static [&'static str],
+    /// What of a sheet belongs to it, besides its name.
+    sheet: &'static [&'static str],
+    /// Whether every property of the look of a cell is wanted.
+    looks: bool,
+    example: &'static str,
+}
+
+/// The part that changes existing workbooks has a schema of its own.
+const EDIT: &str = "edit";
+
+const PARTS: &[Part] = &[
+    Part {
+        name: "cells",
+        about: "cells with values, dates and formulas, in rows or by their place",
+        workbook: &["names", "currency", "lang", "region"],
+        sheet: &["rows", "cells", "columns", "merge", "freeze"],
+        looks: false,
+        example: include_str!("parts/cells.json"),
+    },
+    Part {
+        name: "style",
+        about: "named styles, borders, fonts, colours and sizes",
+        workbook: &["styles", "theme"],
+        sheet: &[
+            "rows",
+            "cells",
+            "columns",
+            "row_heights",
+            "gridlines",
+            "tab_color",
+        ],
+        looks: true,
+        example: include_str!("parts/style.json"),
+    },
+    Part {
+        name: "table",
+        about: "tables with calculated columns, totals and filters",
+        workbook: &["data", "currency"],
+        sheet: &["tables", "freeze"],
+        looks: false,
+        example: include_str!("parts/table.json"),
+    },
+    Part {
+        name: "chart",
+        about: "charts of every kind and small ones inside cells",
+        workbook: &[],
+        sheet: &["rows", "charts", "sparklines"],
+        looks: false,
+        example: include_str!("parts/chart.json"),
+    },
+    Part {
+        name: "pivot",
+        about: "pivot tables over a table, and slicers for tables",
+        workbook: &[],
+        sheet: &["tables", "pivots", "slicers"],
+        looks: false,
+        example: include_str!("parts/pivot.json"),
+    },
+    Part {
+        name: "conditional",
+        about: "looks that depend on values: colours, bars, icons",
+        workbook: &[],
+        sheet: &["rows", "conditional"],
+        looks: false,
+        example: include_str!("parts/conditional.json"),
+    },
+    Part {
+        name: "validation",
+        about: "rules and lists for what people type, and protected sheets",
+        workbook: &[],
+        sheet: &["rows", "validations", "protect"],
+        looks: false,
+        example: include_str!("parts/validation.json"),
+    },
+    Part {
+        name: "shape",
+        about: "pictures, text boxes, shapes and lines above the cells",
+        workbook: &[],
+        sheet: &["rows", "images", "text_boxes", "shapes"],
+        looks: false,
+        example: include_str!("parts/shape.json"),
+    },
+    Part {
+        name: "print",
+        about: "paper, margins, headers and page breaks",
+        workbook: &["info"],
+        sheet: &["rows", "print"],
+        looks: false,
+        example: include_str!("parts/print.json"),
+    },
+];
+
+/// The changes for the workbook that the example "table" makes.
+const EDIT_EXAMPLE: &str = include_str!("parts/edit.json");
+
+/// What few cells need; "style" has it.
+const RARE_LOOKS: &[&str] = &[
+    "border",
+    "font",
+    "hide_formula",
+    "indent",
+    "locked",
+    "rotate",
+    "script",
+    "shrink",
+    "strike",
+    "underline",
+    "valign",
+    "weight",
+];
+
+/// The names of the parts, each with what it is for.
+pub fn parts() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let edit = (EDIT, "changes to an existing workbook");
+    PARTS.iter().map(|p| (p.name, p.about)).chain([edit])
+}
+
+fn unknown(name: &str) -> String {
+    let names: Vec<&str> = parts().map(|p| p.0).collect();
+    let hint = crate::decode::closest(name, names.iter().copied())
+        .map_or(String::new(), |c| format!("did you mean \"{c}\"? "));
+    let name: String = name.chars().take(60).collect();
+    format!(
+        "there is no part \"{name}\" ({hint}there are: {})",
+        names.join(", ")
+    )
+}
+
+/// A short workbook that shows a part. That of "edit" holds changes for the
+/// workbook that "table" makes.
+pub fn example(name: &str) -> Result<&'static str, String> {
+    if name == EDIT {
+        return Ok(EDIT_EXAMPLE);
+    }
+    let part = PARTS.iter().find(|p| p.name == name);
+    part.map(|p| p.example).ok_or_else(|| unknown(name))
+}
+
+/// The JSON Schema of one part, or of several with commas between them. What
+/// it allows, the whole one allows too.
+pub fn schema_of(names: &str) -> Result<Value, String> {
+    if names == EDIT {
+        return Ok(crate::edit::schema());
+    }
+    let mut wanted: Vec<&Part> = Vec::new();
+    for name in names.split(',').map(str::trim) {
+        match PARTS.iter().find(|p| p.name == name) {
+            Some(p) => wanted.push(p),
+            None if name == EDIT => {
+                return Err("\"edit\" has a schema of its own; ask for it alone".into());
+            }
+            None => return Err(unknown(name)),
+        }
+        if wanted.len() > PARTS.len() {
+            return Err("a part is named more than once".into());
+        }
+    }
+    let mut whole = crate::schema();
+    let Value::Object(mut defs) = whole["$defs"].take() else {
+        return Err("the schema has no parts".into());
+    };
+    let mut keep = |def: &str, test: &dyn Fn(&str) -> bool| {
+        let props = defs.get_mut(def).and_then(|d| d.get_mut("properties"));
+        if let Some(Value::Object(props)) = props {
+            props.retain(|k, _| test(k));
+        }
+    };
+    keep("Workbook", &|k| {
+        matches!(k, "heseb" | "sheets") || wanted.iter().any(|p| p.workbook.contains(&k))
+    });
+    keep("Sheet", &|k| {
+        k == "name" || wanted.iter().any(|p| p.sheet.contains(&k))
+    });
+    if !wanted.iter().any(|p| p.looks) {
+        for def in ["Cell", "Row", "Column", "TableColumn", "Conditional"] {
+            keep(def, &|k| !RARE_LOOKS.contains(&k));
+        }
+    }
+    // Only what is named by what is left.
+    let mut needed = BTreeSet::new();
+    let mut look = vec!["Workbook".to_owned()];
+    while let Some(name) = look.pop() {
+        if let Some(def) = defs.get(&name) {
+            named_in(def, &mut look);
+        }
+        needed.insert(name);
+        look.retain(|n| !needed.contains(n));
+    }
+    let defs: Map<String, Value> = defs
+        .into_iter()
+        .filter(|(k, _)| needed.contains(k))
+        .collect();
+    let others: Vec<&str> = PARTS.iter().map(|p| p.name).collect();
+    Ok(json!({
+        "$schema": whole["$schema"].take(),
+        "title": whole["title"].take(),
+        "description": format!(
+            "Only what belongs to: {names}. There is more; the parts are {}, and several can be asked for together.",
+            others.join(", ")
+        ),
+        "allOf": whole["allOf"].take(),
+        "$defs": defs,
+    }))
+}
+
+/// Adds the names of the definitions a schema refers to.
+fn named_in(schema: &Value, out: &mut Vec<String>) {
+    let mut look = vec![schema];
+    while let Some(v) = look.pop() {
+        match v {
+            Value::Object(map) => {
+                let named = map.get("$ref").and_then(Value::as_str);
+                out.extend(
+                    named
+                        .and_then(|r| r.strip_prefix("#/$defs/"))
+                        .map(String::from),
+                );
+                look.extend(map.values());
+            }
+            Value::Array(list) => look.extend(list),
+            _ => {}
+        }
+    }
+}

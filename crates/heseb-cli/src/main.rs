@@ -1,4 +1,5 @@
-//! The `heseb` command: `render`, `check`, `edit`, `inspect` and `schema`.
+//! The `heseb` command: `render`, `check`, `edit`, `inspect`, `schema`
+//! and `example`.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -11,7 +12,8 @@ Usage:
   heseb check  <input.json> [--file [name=]<file>]... [<data>] [--json]
   heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [<data>] [--json]
   heseb inspect <workbook.xlsx>
-  heseb schema [edit]
+  heseb schema [<part>[,<part>]...]
+  heseb example <part>
 
 <data> is [--data <data.json>] [--csv <name>=<table.csv>]... [--separator <sign or tab>]
 [--decimal <. or ,>] [--csv-text <name>.<column>]...
@@ -35,7 +37,11 @@ the network.
 edit changes an existing workbook or template: the cells the changes name
 get new content, formulas are calculated again, and everything else stays
 as it is. inspect prints what a workbook holds: sheets, names and tables.
-schema edit prints the schema of the changes.
+schema prints the JSON Schema of the format. It is long; with the name of a
+part only what belongs to it: cells, style, table, chart, pivot, conditional,
+validation, shape, print. schema edit prints that of the changes.
+example prints a short workbook that shows a part and can be rendered;
+example edit prints changes for the workbook of example table.
 --password-file names a file with a password. render and edit encrypt the
 workbook they write with it; edit and inspect open one that is encrypted
 with it.
@@ -492,11 +498,19 @@ fn run() -> Result<ExitCode, String> {
         "schema" => {
             let schema = match args.input.as_deref() {
                 None => heseb::schema(),
-                Some("edit") => heseb::edit::schema(),
-                Some(other) => return Err(format!("unknown schema {other}")),
+                Some(parts) => heseb::parts::schema_of(parts)?,
             };
-            let text = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
-            out(&text);
+            // Mostly read by programs and models: no spaces for looks.
+            out(&schema.to_string());
+            Ok(ExitCode::SUCCESS)
+        }
+        "example" => {
+            let names: Vec<&str> = heseb::parts::parts().map(|p| p.0).collect();
+            let part = args
+                .input
+                .as_deref()
+                .ok_or_else(|| format!("example needs the name of a part: {}", names.join(", ")))?;
+            out(heseb::parts::example(part)?.trim_end());
             Ok(ExitCode::SUCCESS)
         }
         "render" | "check" => {
@@ -608,7 +622,9 @@ fn main() -> ExitCode {
         Err(e) => {
             err!("heseb: {}", heseb::decode::visible(&e));
             // What was asked for was right if a file is the trouble.
-            if !e.starts_with("cannot ") {
+            // And where the names of the parts are, the rest only hides them.
+            let said = ["cannot ", "there is no part ", "example needs "];
+            if !said.iter().any(|s| e.starts_with(s)) {
                 err!("\n{USAGE}");
             }
             ExitCode::from(2)

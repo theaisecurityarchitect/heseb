@@ -1,0 +1,16 @@
+{ "heseb": 1,
+  "sheets": [{
+    "name": "Projects",
+    "rows": [
+      ["Project", "Status", "Done", "Balance"],
+      ["Website", "late", 0.4, -1200],
+      ["Shop", "done", 1, 300],
+      ["App", "open", 0.15, 2500]
+    ],
+    "conditional": [
+      { "range": "B2:B4", "when": "=", "value": "late", "fill": "#ffc7ce", "color": "#9c0006" },
+      { "range": "A2:A4", "formula": "=$C2=1", "color": "#808080" },
+      { "range": "C2:C4", "bar": "#5b9bd5" },
+      { "range": "D2:D4", "scale": ["#f8696b", "#ffeb84", "#63be7b"] }
+    ]
+  }] }

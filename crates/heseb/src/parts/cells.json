@@ -1,0 +1,15 @@
+{ "heseb": 1, "currency": "EUR",
+  "names": { "TaxRate": "=0.19" },
+  "sheets": [{
+    "name": "Offer", "freeze": "A2",
+    "columns": { "A": 24, "B:D": 12 },
+    "rows": [
+      [{ "value": "Item", "bold": true }, { "value": "Quantity", "bold": true }, { "value": "Price", "bold": true }, { "value": "Amount", "bold": true }],
+      ["Desk", 2, { "value": 320, "format": "currency" }, { "formula": "=B2*C2", "format": "currency" }],
+      ["Chair", 8, { "value": 89.9, "format": "currency" }, { "formula": "=B3*C3", "format": "currency" }],
+      ["Net", null, null, { "formula": "=SUM(D2:D3)", "format": "currency" }],
+      ["Tax", null, null, { "formula": "=ROUND(D4*TaxRate,2)", "format": "currency" }],
+      ["Total", null, null, { "formula": "=D4+D5", "format": "currency", "bold": true }]
+    ],
+    "cells": { "A8": "Valid until", "B8": { "date": "2027-01-31" } }
+  }] }

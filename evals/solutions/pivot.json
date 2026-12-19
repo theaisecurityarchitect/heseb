@@ -1,0 +1,61 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Data",
+   "tables": [
+    {
+     "name": "Orders",
+     "at": "A1",
+     "columns": [
+      "Region",
+      "Product",
+      "Amount"
+     ],
+     "rows": [
+      [
+       "North",
+       "Desk",
+       640
+      ],
+      [
+       "North",
+       "Chair",
+       720
+      ],
+      [
+       "South",
+       "Desk",
+       320
+      ],
+      [
+       "South",
+       "Lamp",
+       180
+      ],
+      [
+       "North",
+       "Lamp",
+       90
+      ]
+     ]
+    }
+   ]
+  },
+  {
+   "name": "Summary",
+   "pivots": [
+    {
+     "source": "Orders",
+     "at": "A3",
+     "rows": [
+      "Region"
+     ],
+     "values": [
+      "Amount"
+     ]
+    }
+   ]
+  }
+ ]
+}

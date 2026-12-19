@@ -304,14 +304,15 @@ impl Decode for Border {
     }
 
     fn schema(defs: &mut Defs) -> Value {
-        json!({
+        let (style, color) = (BorderStyle::schema(defs), Color::schema(defs));
+        defs.named("BorderLine", |_| json!({
             "description": "A border line: true, \"thin\", \"medium #999999\", or { style, color }. false or \"none\" removes it.",
             "anyOf": [
                 { "type": "boolean" },
                 { "type": "string" },
-                { "type": "object", "properties": { "style": BorderStyle::schema(defs), "color": Color::schema(defs) } }
+                { "type": "object", "properties": { "style": style, "color": color } }
             ]
-        })
+        }))
     }
 }
 
@@ -427,7 +428,7 @@ impl Decode for Borders {
 
     fn schema(defs: &mut Defs) -> Value {
         let b = Border::schema(defs);
-        json!({
+        defs.named("Borders", |_| json!({
             "description": "Borders: one border for all four sides, or an object naming sides: all, x (left and right), y (top and bottom), top, bottom, left, right, diagonal-up, diagonal-down.",
             "anyOf": [b, {
                 "type": "object",
@@ -436,7 +437,7 @@ impl Decode for Borders {
                     "diagonal_up": b, "diagonal_down": b
                 }
             }]
-        })
+        }))
     }
 }
 

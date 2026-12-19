@@ -1,0 +1,3 @@
+{ "heseb": 1,
+  "cells": { "Orders": { "G1": "Checked", "G2": { "date": "2026-12-18" }, "G3": { "formula": "=SUM(Orders[Amount])" } } },
+  "tables": { "Orders": { "add": [{ "Date": { "date": "2026-12-15" }, "Item": "Shelf", "Quantity": 1, "Price": 150 }] } } }

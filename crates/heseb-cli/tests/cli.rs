@@ -256,6 +256,23 @@ fn an_existing_workbook_is_inspected_and_changed() {
         .expect("the command runs");
     let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).expect("JSON");
     assert!(schema.to_string().contains("TaxRate"));
+    let run = |args: &[&str]| heseb().args(args).output().expect("the command runs");
+    let part = run(&["schema", "table,chart"]);
+    assert!(part.status.success() && text(&part.stdout).contains("\"Series\""));
+    assert!(run(&["example", "chart"]).stdout.starts_with(b"{"));
+    for args in [
+        &["schema", "tabel"][..],
+        &["example", "tabel"],
+        &["example"],
+    ] {
+        let o = run(args);
+        let said = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(
+            said.contains("cells, style, table") && !said.contains("Usage"),
+            "{said}"
+        );
+    }
     let extra = heseb()
         .args(["check", "a.json", "b.json"])
         .output()

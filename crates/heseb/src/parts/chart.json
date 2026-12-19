@@ -1,0 +1,21 @@
+{ "heseb": 1,
+  "sheets": [{
+    "name": "Sales",
+    "rows": [
+      ["Month", "Revenue", "Costs"],
+      ["Jan", 412, 301],
+      ["Feb", 388, 295],
+      ["Mar", 455, 310]
+    ],
+    "charts": [
+      { "type": "column", "at": "E2", "width": 480, "height": 280, "title": "Revenue and costs",
+        "series": [
+          { "name": "Revenue", "values": "B2:B4", "categories": "A2:A4" },
+          { "name": "Costs", "values": "C2:C4", "categories": "A2:A4", "type": "line" }
+        ],
+        "y_axis": { "title": "k EUR" }, "legend": "bottom", "alt": "Revenue and costs by month" },
+      { "type": "pie", "at": "E18", "width": 360, "height": 260, "title": "Revenue by month",
+        "data": "A1:B4", "labels": { "percent": true } }
+    ],
+    "sparklines": [{ "at": "B5", "data": "B2:B4" }]
+  }] }

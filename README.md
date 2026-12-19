@@ -21,6 +21,8 @@ with in Excel.
 heseb render budget.json -o budget.xlsx   # write the workbook
 heseb check budget.json                   # only check and calculate it
 heseb schema                              # the JSON Schema of the format
+heseb schema table,chart                  # only what belongs to these parts
+heseb example chart                       # a short workbook that shows one
 heseb render budget.json --data march.json -o march.xlsx  # with rows from elsewhere
 heseb render budget.json --csv costs=costs.csv -o march.xlsx  # or from a table in CSV
 heseb render report.json -o report.xlsx --file logo.png   # with a picture
@@ -37,6 +39,11 @@ heseb render report.json -o report.xlsx --file logo.png   # with a picture
 
 The format is described in [docs/FORMAT.md](docs/FORMAT.md); there are
 workbooks to start from in [examples](examples).
+
+A model that cannot read the whole schema at once, which is long, asks for an
+example and the schema of a part. [evals](evals/tasks.json) holds tasks in plain
+words to try models with, and `cargo run --example score -- <task> <file.xlsx>`
+looks whether the workbook they made does what was asked.
 
 ## Existing workbooks
 

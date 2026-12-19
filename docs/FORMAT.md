@@ -1,7 +1,10 @@
 # The workbook format
 
 A workbook is one JSON object. This page describes version 1 of the format.
-The exact shape, as a JSON Schema, is printed by `heseb schema`.
+The exact shape, as a JSON Schema, is printed by `heseb schema`. `heseb schema
+<part>` prints only what belongs to one part, such as `table` or `table,chart`,
+and `heseb example <part>` a short workbook that shows it; a wrong name lists
+them all.
 
 ```json
 {

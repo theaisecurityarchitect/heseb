@@ -1,0 +1,10 @@
+{ "heseb": 1,
+  "sheets": [{
+    "name": "Tasks",
+    "rows": [["Task", "Status", "Hours", "Due"], ["Write the offer", "open", 3, { "date": "2027-01-15" }]],
+    "validations": [
+      { "range": "B2:B50", "allow": "list", "values": ["open", "doing", "done"], "error": "Please choose from the list." },
+      { "range": "C2:C50", "allow": "decimal", "min": 0, "max": 100 },
+      { "range": "D2:D50", "allow": "date", "min": "2026-01-01", "prompt": { "title": "Due", "text": "A date from 2026 on" } }
+    ]
+  }] }

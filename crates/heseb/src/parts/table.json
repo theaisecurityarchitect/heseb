@@ -1,0 +1,19 @@
+{ "heseb": 1, "currency": "EUR",
+  "sheets": [{
+    "name": "Orders", "freeze": "A2",
+    "tables": [{
+      "name": "Orders", "at": "A1", "style": "medium2",
+      "columns": [
+        { "name": "Date", "format": "date" },
+        { "name": "Item", "total_label": "Total" },
+        { "name": "Quantity", "total": "sum" },
+        { "name": "Price", "format": "currency" },
+        { "name": "Amount", "formula": "=[@Quantity]*[@Price]", "format": "currency", "total": "sum" }
+      ],
+      "rows": [
+        { "Date": { "date": "2026-11-03" }, "Item": "Desk", "Quantity": 2, "Price": 320 },
+        { "Date": { "date": "2026-11-09" }, "Item": "Chair", "Quantity": 8, "Price": 89.9 },
+        { "Date": { "date": "2026-12-01" }, "Item": "Lamp", "Quantity": 5, "Price": 35.5 }
+      ]
+    }]
+  }] }
