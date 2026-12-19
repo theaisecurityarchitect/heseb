@@ -1,6 +1,6 @@
-//! `GROUPBY` and `PIVOTBY`: the plain cases, with one function. What Microsoft
-//! does not say, and what is only known from pictures of rarer layouts, is left
-//! to Excel.
+//! `GROUPBY` and `PIVOTBY`. The layouts are those of results that Excel itself
+//! stored in workbooks; what Microsoft does not say and no such workbook shows
+//! is left to Excel.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -17,25 +17,33 @@ fn missing(v: Option<&Value>) -> bool {
     matches!(v, None | Some(Value::Empty))
 }
 
-/// Where the totals stand.
+/// Which totals there are, and whether they stand before what they sum up.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Totals {
-    None,
-    First,
-    Last,
+struct Totals {
+    /// 0 for none, 1 for the grand total, 2 for subtotals as well.
+    depth: usize,
+    first: bool,
 }
 
-fn totals(cx: &Cx, v: Option<&Value>, levels: usize) -> R<Totals> {
-    let depth = opt_int(cx, v, 1)?;
-    if levels > 1 && (depth != 0 || missing(v)) {
-        return Err(open_question("for totals over several levels"));
+/// Reads which totals are asked for. `valued` says that the groups go by
+/// their results, `rows` that they are the rows of a pivot.
+fn totals(cx: &Cx, v: Option<&Value>, levels: usize, valued: bool, rows: bool) -> R<Totals> {
+    let depth = match (missing(v), levels > 1 && valued) {
+        (true, false) => 1,
+        // Sorted by results, the rows of a pivot get their subtotals unasked.
+        (true, true) if rows && levels == 2 => 2,
+        (true, true) => return Err(open_question("for the totals of groups in this order")),
+        (false, _) => opt_int(cx, v, 1)?,
+    };
+    let first = depth < 0;
+    let depth = usize::try_from(depth.unsigned_abs()).unwrap_or(usize::MAX);
+    if depth > levels.max(1) {
+        return Err(ErrKind::Value.into());
     }
-    match depth {
-        0 => Ok(Totals::None),
-        1 => Ok(Totals::Last),
-        -1 => Ok(Totals::First),
-        _ => Err(ErrKind::Value.into()),
+    if depth > 1 && levels > 2 {
+        return Err(open_question("for subtotals over more than two levels"));
     }
+    Ok(Totals { depth, first })
 }
 
 /// The rows that count, and whether the first one holds headers.
@@ -46,7 +54,8 @@ struct Source {
     show: bool,
 }
 
-/// Reads which rows count. `several` says that there are several levels.
+/// Reads which rows count. `several` says that there are several functions;
+/// then Excel shows headers it finds by itself.
 fn source(
     cx: &Cx,
     values: &Array,
@@ -145,35 +154,90 @@ fn groups(cx: &Cx, keys: &Array, rows: &[usize], down: &[bool]) -> R<Vec<Vec<usi
     Ok(out)
 }
 
-/// What the function gives for some rows of a column.
-fn combine(cx: &mut Cx, f: &Arc<Lambda>, values: &Array, col: usize, rows: &[usize]) -> R<Value> {
+/// Some rows of a column, as the functions get them.
+fn part(cx: &Cx, values: &Array, col: usize, rows: &[usize]) -> R<Value> {
     cx.eng.tick(rows.len() as u64)?;
     let some = rows.iter().map(|r| values.get(*r, col).clone()).collect();
-    let v = cx.apply_lambda(f, vec![Value::Array(Arc::new(Array::column(some)))])?;
-    if matches!(&v, Value::Array(a) if a.data.len() > 1) {
-        return Err(open_question("for a function that gives several values"));
-    }
-    single(cx, v)
+    Ok(Value::Array(Arc::new(Array::column(some))))
 }
 
-/// The function, which takes the values of a group and nothing else.
-fn function(v: &Value) -> R<Arc<Lambda>> {
-    if matches!(v, Value::Array(_)) {
-        return Err(Stop::Unknown(
-            "Heseb calculates this with one function only".into(),
-        ));
+/// One of the functions.
+struct Function {
+    call: Arc<Lambda>,
+    /// The name of a function of Excel, which stands above its results.
+    name: Option<String>,
+    /// Whether it also takes what its values are a part of, as PERCENTOF.
+    shares: bool,
+}
+
+impl Function {
+    fn new(v: &Value) -> R<Self> {
+        let call = lambda(v)?;
+        let (name, takes) = match &*call.body {
+            Expr::Func(name) => {
+                let one = super::lookup(name).is_some_and(|d| d.min <= 1);
+                let takes = match name.as_str() {
+                    "PERCENTOF" => 2,
+                    _ if one => 1,
+                    _ => 0,
+                };
+                (Some(name.to_string()), takes)
+            }
+            _ => (None, call.params.len()),
+        };
+        if !(1..=2).contains(&takes) {
+            return Err(Stop::Unknown(
+                "Heseb calculates this only with functions of one or two arguments".into(),
+            ));
+        }
+        Ok(Function {
+            call,
+            name,
+            shares: takes == 2,
+        })
     }
-    let f = lambda(v)?;
-    let one = match &*f.body {
-        Expr::Func(name) => super::lookup(name).is_some_and(|d| d.min <= 1),
-        _ => f.params.len() == 1,
+
+    /// What it gives for some values out of `whole`.
+    fn of(&self, cx: &mut Cx, some: Value, whole: Option<&Value>) -> R<Value> {
+        let mut args = vec![some];
+        if self.shares {
+            let whole = whole.ok_or_else(|| open_question("for shares here"))?;
+            if let Value::Array(a) = whole {
+                cx.eng.tick(a.data.len() as u64)?;
+            }
+            args.push(whole.clone());
+        }
+        let v = cx.apply_lambda(&self.call, args)?;
+        if matches!(&v, Value::Array(a) if a.data.len() > 1) {
+            return Err(open_question("for a function that gives several values"));
+        }
+        single(cx, v)
+    }
+
+    /// Whether the order of the values shows in what it gives.
+    fn joins(&self) -> bool {
+        matches!(self.name.as_deref(), Some("ARRAYTOTEXT" | "CONCAT"))
+    }
+}
+
+/// The functions, and whether their results stand below each other.
+fn functions(v: &Value) -> R<(Vec<Function>, bool)> {
+    let Value::Array(a) = v else {
+        return Ok((vec![Function::new(v)?], false));
     };
-    if !one {
+    if a.rows > 1 && a.cols > 1 {
+        return Err(open_question("for functions with names of their own"));
+    }
+    if a.data.len() > 100 {
         return Err(Stop::Unknown(
-            "Heseb calculates this only with functions of one argument".into(),
+            "Heseb calculates this with up to 100 functions".into(),
         ));
     }
-    Ok(f)
+    let list: Vec<Function> = a.data.iter().map(Function::new).collect::<R<_>>()?;
+    if list.len() > 1 && list.iter().any(|f| f.name.is_none()) {
+        return Err(open_question("for the name of a LAMBDA among several"));
+    }
+    Ok((list, a.rows > 1))
 }
 
 /// Puts groups in the order of one of their results.
@@ -218,7 +282,7 @@ fn sorting(
             return Err(ErrKind::Value.into());
         }
         if i > keys {
-            if keys > 1 || list.data.len() > 1 {
+            if list.data.len() > 1 {
                 return Err(open_question("for this order"));
             }
             return Ok((down, Some((i - keys - 1, n < 0))));
@@ -250,158 +314,469 @@ fn bounded(rows: usize, cols: usize) -> R<()> {
     Ok(())
 }
 
-fn group_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
-    let (keys, values) = (cx.array(&a[0])?, cx.array(&a[1])?);
-    let f = function(&a[2])?;
-    if keys.rows != values.rows {
-        return Err(ErrKind::Value.into());
-    }
-    let several = keys.cols > 1;
-    if opt_int(cx, a.get(7), 0)? != 0 {
-        return Err(open_question("for groups that do not lie in each other"));
-    }
-    let total = totals(cx, a.get(4), keys.cols)?;
-    let src = source(cx, &values, a.get(3), a.get(6), several)?;
-    let (down, by) = sorting(cx, a.get(5), keys.cols, values.cols)?;
-    let groups = groups(cx, &keys, &src.rows, &down)?;
-    bounded(groups.len() + 2, keys.cols + values.cols)?;
-    let mut out: Vec<Vec<Value>> = Vec::with_capacity(groups.len() + 2);
-    for g in &groups {
-        let mut row: Vec<Value> = (0..keys.cols).map(|c| keys.get(g[0], c).clone()).collect();
-        for c in 0..values.cols {
-            row.push(combine(cx, &f, &values, c, g)?);
-        }
-        out.push(row);
-    }
-    if let Some((c, down)) = by {
-        by_result(cx, &mut out, |row| &row[keys.cols + c], down)?;
-    }
-    if total != Totals::None {
-        let mut row = vec![Value::text("Total")];
-        for c in 0..values.cols {
-            row.push(combine(cx, &f, &values, c, &src.rows)?);
-        }
-        let at = if total == Totals::First { 0 } else { out.len() };
-        out.insert(at, row);
-    }
-    if src.headers && src.show {
-        let empty = |of: &Array| (0..of.cols).any(|c| matches!(of.get(0, c), Value::Empty));
-        if empty(&keys) || empty(&values) {
-            return Err(open_question("for headers that are empty"));
-        }
-        let row = (0..keys.cols)
-            .map(|c| keys.get(0, c).clone())
-            .chain((0..values.cols).map(|c| values.get(0, c).clone()));
-        out.insert(0, row.collect());
-    }
-    Ok(finish(out))
+/// One line of the result along a side: a group, or a total.
+struct Line {
+    labels: Vec<Value>,
+    rows: Vec<usize>,
+    /// Which group of the level above it belongs to; 0 with one level.
+    parent: usize,
 }
 
-/// One line of a pivot: its label, its rows, and the result over all of them.
-struct Line {
-    label: Value,
-    rows: Vec<usize>,
-    all: Value,
+/// What is asked for along one side.
+struct Ask<'a> {
+    keys: &'a Array,
+    order: Option<&'a Value>,
+    totals: Option<&'a Value>,
+    /// Whether these are the rows of a pivot.
+    rows: bool,
+    /// Whether an order by results is known: the other side has totals, or
+    /// there is none.
+    sure: bool,
+}
+
+/// What is counted.
+struct Data<'a> {
+    values: &'a Array,
+    functions: &'a [Function],
+    rows: &'a [usize],
 }
 
 /// The lines along one side, in their order.
-fn lines(
-    cx: &mut Cx,
-    f: &Arc<Lambda>,
-    keys: &Array,
-    values: &Array,
-    rows: &[usize],
-    order: Option<&Value>,
-) -> R<Vec<Line>> {
-    let (down, by) = sorting(cx, order, 1, 1)?;
-    let mut out = Vec::new();
-    for g in groups(cx, keys, rows, &down)? {
-        out.push(Line {
-            label: keys.get(g[0], 0).clone(),
-            all: combine(cx, f, values, 0, &g)?,
-            rows: g,
-        });
+fn lines(cx: &mut Cx, ask: &Ask, data: &Data) -> R<Vec<Line>> {
+    let keys = ask.keys;
+    let (down, by) = sorting(cx, ask.order, keys.cols, data.values.cols)?;
+    let totals = totals(cx, ask.totals, keys.cols, by.is_some(), ask.rows)?;
+    let mut leaves = groups(cx, keys, data.rows, &down)?;
+    if let Some((col, down)) = by {
+        // Excel was seen not to sort within the groups with totals above
+        // them, and where the other side had no totals.
+        if !ask.sure || (keys.cols > 1 && (totals.first || totals.depth < 2)) {
+            return Err(open_question("for groups in this order with these totals"));
+        }
+        leaves = by_results(cx, keys, data, leaves, col, down)?;
     }
-    if let Some((_, down)) = by {
-        by_result(cx, &mut out, |l| &l.all, down)?;
+    if totals.depth > 0 && leaves.len() > 1 && data.functions.iter().any(Function::joins) {
+        return Err(open_question("for the order of texts in a total"));
+    }
+    let blank = |first: Value| {
+        let mut labels = vec![Value::text(""); keys.cols];
+        labels[0] = first;
+        labels
+    };
+    let mut out: Vec<Line> = Vec::with_capacity(leaves.len() + 2);
+    let mut parent = 0;
+    let mut begin = 0;
+    for i in 0..leaves.len() {
+        let g = &leaves[i];
+        out.push(Line {
+            labels: (0..keys.cols).map(|c| keys.get(g[0], c).clone()).collect(),
+            rows: g.clone(),
+            parent,
+        });
+        let same = |next: &Vec<usize>| {
+            keys.cols > 1 && (0..keys.cols - 1).all(|c| keys.get(next[0], c) == keys.get(g[0], c))
+        };
+        if keys.cols == 1 || leaves.get(i + 1).is_some_and(same) {
+            continue;
+        }
+        if totals.depth > 1 {
+            let mut rows = leaves[begin..=i].concat();
+            rows.sort_unstable();
+            let at = if totals.first {
+                out.len() - (i + 1 - begin)
+            } else {
+                out.len()
+            };
+            let labels = blank(keys.get(g[0], 0).clone());
+            out.insert(
+                at,
+                Line {
+                    labels,
+                    rows,
+                    parent,
+                },
+            );
+        }
+        begin = i + 1;
+        parent += 1;
+    }
+    if totals.depth > 0 {
+        let name = ["Total", "Grand Total"][totals.depth - 1];
+        let at = if totals.first { 0 } else { out.len() };
+        let all = Line {
+            labels: blank(Value::text(name)),
+            rows: data.rows.to_vec(),
+            parent: 0,
+        };
+        out.insert(at, all);
+    }
+    cx.eng.tick(out.len() as u64 * keys.cols as u64)?;
+    Ok(out)
+}
+
+/// Puts the groups of each level in the order of their results, those of a
+/// level below within them.
+fn by_results(
+    cx: &mut Cx,
+    keys: &Array,
+    data: &Data,
+    leaves: Vec<Vec<usize>>,
+    col: usize,
+    down: bool,
+) -> R<Vec<Vec<usize>>> {
+    let [f] = data.functions else {
+        return Err(open_question("for the order by one of several functions"));
+    };
+    let whole = part(cx, data.values, col, data.rows)?;
+    let mut sets = vec![leaves];
+    for level in 0..keys.cols {
+        let mut next = Vec::new();
+        for set in sets {
+            cx.eng.tick(set.len() as u64)?;
+            let mut runs: Vec<(Vec<Vec<usize>>, Value)> = Vec::new();
+            for g in set {
+                match runs.last_mut() {
+                    Some((run, _)) if keys.get(run[0][0], level) == keys.get(g[0], level) => {
+                        run.push(g);
+                    }
+                    _ => runs.push((vec![g], Value::Empty)),
+                }
+            }
+            for (run, result) in &mut runs {
+                let mut rows = run.concat();
+                rows.sort_unstable();
+                let some = part(cx, data.values, col, &rows)?;
+                *result = f.of(cx, some, Some(&whole))?;
+            }
+            by_result(cx, &mut runs, |r| &r.1, down)?;
+            next.extend(runs.into_iter().map(|r| r.0));
+        }
+        sets = next;
+    }
+    Ok(sets.into_iter().flatten().collect())
+}
+
+/// What a share is a share of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whole {
+    Column,
+    Row,
+    All,
+    ParentColumn,
+    ParentRow,
+}
+
+/// The header of a column of the data.
+fn header(of: &Array, col: usize) -> R<Value> {
+    match of.get(0, col) {
+        Value::Empty => Err(open_question("for headers that are empty")),
+        v => Ok(v.clone()),
+    }
+}
+
+/// Where the rows of the data go along the columns: for each row the lines.
+fn along(lines: &[Line], height: usize, by: impl Fn(usize, &Line) -> usize) -> Vec<Vec<u32>> {
+    let mut out = vec![Vec::new(); height];
+    for (i, line) in lines.iter().enumerate() {
+        for r in &line.rows {
+            out[*r].push(by(i, line) as u32);
+        }
+    }
+    out
+}
+
+/// The rows of a line, sorted into the lines along the other side.
+fn cut(cx: &Cx, rows: &[usize], along: &[Vec<u32>], count: usize) -> R<Vec<Vec<usize>>> {
+    cx.eng.tick((rows.len() * 3 + count) as u64)?;
+    let mut out = vec![Vec::new(); count];
+    for r in rows {
+        for i in &along[*r] {
+            out[*i as usize].push(*r);
+        }
     }
     Ok(out)
 }
 
-fn pivot_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
-    if matches!(a[0], Value::Empty) || matches!(a[1], Value::Empty) {
-        return Err(open_question("without rows or without columns"));
-    }
-    let (down, across, values) = (cx.array(&a[0])?, cx.array(&a[1])?, cx.array(&a[2])?);
-    let f = function(&a[3])?;
-    if down.rows != values.rows || across.rows != values.rows {
-        return Err(ErrKind::Value.into());
-    }
-    if down.cols > 1 || across.cols > 1 || values.cols > 1 {
-        return Err(open_question("for several levels or several values"));
-    }
-    if !(0..=4).contains(&opt_int(cx, a.get(10), 0)?) {
-        return Err(open_question("for this last argument"));
-    }
-    let row_totals = totals(cx, a.get(5), 1)?;
-    let col_totals = totals(cx, a.get(7), 1)?;
-    let src = source(cx, &values, a.get(4), a.get(9), false)?;
-    if src.show {
-        return Err(open_question("for headers that are shown here"));
-    }
-    let rows = lines(cx, &f, &down, &values, &src.rows, a.get(6))?;
-    let cols = lines(cx, &f, &across, &values, &src.rows, a.get(8))?;
-    bounded(rows.len() + 2, cols.len() + 2)?;
-    cx.eng.tick((rows.len() * cols.len()) as u64)?;
-    // The column each row of the data belongs to.
-    let mut column = vec![0usize; values.rows];
-    for (i, c) in cols.iter().enumerate() {
-        for r in &c.rows {
-            column[*r] = i;
+/// The whole of both functions: rows of groups, columns of groups or none of
+/// them, and for each crossing every column of values with every function.
+struct Table<'a> {
+    down: Option<Ask<'a>>,
+    across: Option<Ask<'a>>,
+    values: &'a Array,
+    functions: &'a Value,
+    headers: Option<&'a Value>,
+    filter: Option<&'a Value>,
+    whole: Whole,
+}
+
+fn table(cx: &mut Cx, t: &Table) -> R<Value> {
+    let values = t.values;
+    let (functions, stacked) = functions(t.functions)?;
+    let (fs, vs) = (functions.len(), values.cols);
+    for side in [&t.down, &t.across].into_iter().flatten() {
+        if side.keys.rows != values.rows {
+            return Err(ErrKind::Value.into());
         }
     }
-    let with = |mut row: Vec<Value>, all: Option<Value>| {
-        if let Some(all) = all {
-            let at = match col_totals {
-                Totals::None => return row,
-                Totals::First => 1,
-                Totals::Last => row.len(),
-            };
-            row.insert(at, all);
-        }
-        row
+    if fs > 1 && vs > 1 {
+        return Err(open_question("for several functions over several columns"));
+    }
+    if stacked && t.across.is_some() {
+        return Err(open_question("for functions below each other here"));
+    }
+    let src = source(cx, values, t.headers, t.filter, fs > 1)?;
+    if stacked && src.headers && missing(t.headers) {
+        return Err(open_question("for headers with functions below each other"));
+    }
+    let data = Data {
+        values,
+        functions: &functions,
+        rows: &src.rows,
     };
-    let label = |v: &str| Value::text(v);
-    let mut head = vec![label("")];
-    head.extend(cols.iter().map(|c| c.label.clone()));
-    let mut out = vec![with(head, Some(label("Total")))];
-    for line in &rows {
-        let mut cells: Vec<Vec<usize>> = vec![Vec::new(); cols.len()];
-        for r in &line.rows {
-            cells[column[*r]].push(*r);
-        }
-        let mut row = vec![line.label.clone()];
-        for cell in &cells {
-            row.push(if cell.is_empty() {
-                label("")
-            } else {
-                combine(cx, &f, &values, 0, cell)?
-            });
-        }
-        out.push(with(row, Some(line.all.clone())));
+    let sums = |side: &Option<Ask>| match side {
+        Some(s) => Ok(missing(s.totals) || opt_int(cx, s.totals, 1)? != 0),
+        None => Ok::<bool, Stop>(false),
+    };
+    let (sums_down, sums_across) = (sums(&t.down)?, sums(&t.across)?);
+    if sums_across && fs * vs > 1 {
+        return Err(open_question("for totals over several columns of values"));
     }
-    if row_totals != Totals::None {
-        let mut row = vec![label("Total")];
-        row.extend(cols.iter().map(|c| c.all.clone()));
-        let all = combine(cx, &f, &values, 0, &src.rows)?;
-        let at = if row_totals == Totals::First {
-            1
-        } else {
-            out.len()
+    if stacked && sums_down {
+        return Err(open_question("for totals of functions below each other"));
+    }
+    let shares = functions.iter().any(|f| f.shares);
+    if shares && t.across.is_some() {
+        if matches!(t.whole, Whole::ParentColumn | Whole::ParentRow) && (sums_down || sums_across) {
+            return Err(open_question("for shares of a parent among totals"));
+        }
+        for side in [&t.down, &t.across].into_iter().flatten() {
+            if sorting(cx, side.order, side.keys.cols, vs)?.1.is_some() {
+                return Err(open_question("for the order of groups by their shares"));
+            }
+        }
+    }
+    let one = |labels: usize| {
+        vec![Line {
+            labels: vec![Value::text(""); labels],
+            rows: src.rows.clone(),
+            parent: 0,
+        }]
+    };
+    let rows = match &t.down {
+        Some(ask) => lines(cx, ask, &data)?,
+        None => one(0),
+    };
+    let cols = match &t.across {
+        Some(ask) => lines(cx, ask, &data)?,
+        None => one(0),
+    };
+    let left = t.down.as_ref().map_or(0, |d| d.keys.cols) + usize::from(stacked);
+    let levels = t.across.as_ref().map_or(0, |a| a.keys.cols);
+    let wide = if stacked { vs } else { fs * vs };
+    bounded(
+        rows.len() * if stacked { fs } else { 1 } + levels + 3,
+        left + cols.len() * wide,
+    )?;
+    let blank = || Value::text("");
+    let mut out: Vec<Vec<Value>> = Vec::new();
+
+    // The headers.
+    let heads = src.headers && src.show;
+    let width = left + cols.len() * wide;
+    if let Some(across) = t.across.as_ref().filter(|_| heads) {
+        if levels > 1 {
+            return Err(open_question("for headers over several levels of columns"));
+        }
+        let mut row = vec![blank(); width];
+        row[left] = header(across.keys, 0)?;
+        out.push(row);
+    }
+    for level in 0..levels {
+        let mut row = vec![blank(); left];
+        for c in &cols {
+            row.extend((0..wide).map(|_| c.labels[level].clone()));
+        }
+        out.push(row);
+    }
+    if fs > 1 && !stacked {
+        let mut row = vec![blank(); left];
+        for _ in &cols {
+            let name = |f: &Function| Value::text(f.name.as_deref().unwrap_or_default());
+            row.extend(functions.iter().map(name));
+        }
+        out.push(row);
+    }
+    if heads {
+        let Some(down) = &t.down else {
+            return Err(open_question("for headers without rows"));
         };
-        out.insert(at, with(row, Some(all)));
+        let mut row = Vec::with_capacity(width);
+        for c in 0..down.keys.cols {
+            row.push(header(down.keys, c)?);
+        }
+        row.resize(left, blank());
+        for _ in &cols {
+            for v in 0..vs {
+                let name = header(values, v)?;
+                row.extend((0..wide / vs).map(|_| name.clone()));
+            }
+        }
+        out.push(row);
+    }
+
+    // The results.
+    let place = along(&cols, values.rows, |i, _| i);
+    let parents = cols.iter().map(|c| c.parent + 1).max().unwrap_or(1);
+    let parent_place = match t.whole {
+        Whole::ParentColumn => along(&cols, values.rows, |_, c| c.parent),
+        _ => Vec::new(),
+    };
+    // The wholes of the columns, for each column of values.
+    let mut whole_of: Vec<Value> = Vec::new();
+    if shares {
+        for c in &cols {
+            for v in 0..vs {
+                whole_of.push(match t.whole {
+                    Whole::Column => part(cx, values, v, &c.rows)?,
+                    Whole::All => part(cx, values, v, &src.rows)?,
+                    _ => Value::Empty,
+                });
+            }
+        }
+    }
+    // The groups above the rows, whose lines stand together.
+    let mut above: Vec<Vec<usize>> = Vec::new();
+    if shares && t.whole == Whole::ParentRow {
+        above.resize(rows.iter().map(|r| r.parent + 1).max().unwrap_or(1), vec![]);
+        for line in &rows {
+            above[line.parent].extend(&line.rows);
+        }
+        above.iter_mut().for_each(|rows| rows.sort_unstable());
+    }
+    let mut last: Option<(usize, Vec<Vec<usize>>)> = None;
+    for line in &rows {
+        let cells = cut(cx, &line.rows, &place, cols.len())?;
+        let mut wholes: Vec<Vec<usize>> = Vec::new();
+        if shares && t.whole == Whole::ParentColumn {
+            wholes = cut(cx, &line.rows, &parent_place, parents)?;
+        }
+        if !above.is_empty() && last.as_ref().is_none_or(|l| l.0 != line.parent) {
+            let sets = cut(cx, &above[line.parent], &place, cols.len())?;
+            last = Some((line.parent, sets));
+        }
+        let mut results: Vec<Vec<Value>> = vec![Vec::with_capacity(cols.len() * vs); fs];
+        for (c, cell) in cells.iter().enumerate() {
+            for v in 0..vs {
+                if cell.is_empty() {
+                    results.iter_mut().for_each(|r| r.push(blank()));
+                    continue;
+                }
+                let whole = match t.whole {
+                    _ if !shares => None,
+                    Whole::Column | Whole::All => Some(whole_of[c * vs + v].clone()),
+                    Whole::Row => Some(part(cx, values, v, &line.rows)?),
+                    Whole::ParentColumn => Some(part(cx, values, v, &wholes[cols[c].parent])?),
+                    Whole::ParentRow => match &last {
+                        Some((_, sets)) => Some(part(cx, values, v, &sets[c])?),
+                        None => None,
+                    },
+                };
+                let some = part(cx, values, v, cell)?;
+                for (f, r) in functions.iter().zip(&mut results) {
+                    r.push(f.of(cx, some.clone(), whole.as_ref())?);
+                }
+            }
+        }
+        if stacked {
+            for (f, r) in functions.iter().zip(results) {
+                let mut row = line.labels.clone();
+                row.push(Value::text(f.name.as_deref().unwrap_or_default()));
+                row.extend(r);
+                out.push(row);
+            }
+        } else {
+            // Either one function or one column of values.
+            let mut row = line.labels.clone();
+            for i in 0..cols.len() * vs {
+                row.extend(results.iter().map(|r| r[i].clone()));
+            }
+            out.push(row);
+        }
     }
     Ok(finish(out))
+}
+
+fn group_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    let (keys, values) = (cx.array(&a[0])?, cx.array(&a[1])?);
+    if opt_int(cx, a.get(7), 0)? != 0 {
+        return Err(open_question("for groups that do not lie in each other"));
+    }
+    let down = Ask {
+        keys: &keys,
+        order: a.get(5),
+        totals: a.get(4),
+        rows: false,
+        sure: true,
+    };
+    table(
+        cx,
+        &Table {
+            down: Some(down),
+            across: None,
+            values: &values,
+            functions: &a[2],
+            headers: a.get(3),
+            filter: a.get(6),
+            whole: Whole::All,
+        },
+    )
+}
+
+fn pivot_by(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    let side = |cx: &Cx, v: &Value| match v {
+        Value::Empty => Ok::<_, Stop>(None),
+        v => cx.array(v).map(Some),
+    };
+    let (down, across) = (side(cx, &a[0])?, side(cx, &a[1])?);
+    if down.is_none() && across.is_none() {
+        return Err(open_question("without rows and without columns"));
+    }
+    let values = cx.array(&a[2])?;
+    let whole = match opt_int(cx, a.get(10), 0)? {
+        0 => Whole::Column,
+        1 => Whole::Row,
+        2 => Whole::All,
+        3 => Whole::ParentColumn,
+        4 => Whole::ParentRow,
+        _ => return Err(open_question("for this last argument")),
+    };
+    if (down.is_none() || across.is_none()) && !matches!(whole, Whole::Column | Whole::All) {
+        return Err(open_question("for this last argument with one side only"));
+    }
+    let sums = |v: Option<&Value>| Ok::<_, Stop>(missing(v) || opt_int(cx, v, 1)? != 0);
+    let (down_sums, across_sums) = (sums(a.get(5))?, sums(a.get(7))?);
+    let table_of = Table {
+        down: down.as_deref().map(|keys| Ask {
+            keys,
+            order: a.get(6),
+            totals: a.get(5),
+            rows: true,
+            sure: across.is_none() || across_sums,
+        }),
+        across: across.as_deref().map(|keys| Ask {
+            keys,
+            order: a.get(8),
+            totals: a.get(7),
+            rows: false,
+            sure: down.is_none() || down_sums,
+        }),
+        values: &values,
+        functions: &a[3],
+        headers: a.get(4),
+        filter: a.get(9),
+        whole,
+    };
+    table(cx, &table_of)
 }
 
 /// The functions of this module.

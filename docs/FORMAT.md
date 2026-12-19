@@ -252,15 +252,15 @@ that its functions exist and get the right number of arguments, that the
 sheets, names, tables and columns it refers to exist, and that formulas do
 not need each other in a circle. Any of these is an error.
 
+A word that is right in itself but has no effect where it stands, such as an
+axis for a pie chart or `count` for a condition that does not count, gives a
+warning with its path.
+
 Every formula is then calculated, and the result is stored with it, so that
 programs that show a workbook without calculating show the right values. A
 result that is an error value, such as `#DIV/0!`, is reported as a warning
 with its cell. What Heseb cannot calculate is reported as a warning too and
 left to Excel, which calculates everything again when it opens the file:
-
-A word that is right in itself but has no effect where it stands, such as an
-axis for a pie chart or `count` for a condition that does not count, gives a
-warning with its path.
 
 - `RAND`, `RANDBETWEEN`, `RANDARRAY`, and `TODAY` and `NOW` without `now`
 - functions that ask a server or read something outside the cells: the
@@ -294,15 +294,17 @@ begins with a text such as `"https://"` or `"mailto:"`, or names a place in
 the workbook as `"#Sheet!A1"`. After a `"#"` the text must hold the sheet
 already if more is joined on: `"#Sheet!A"&B1`.
 
-`GROUPBY` and `PIVOTBY` are calculated with one function, such as `SUM` or a
-`LAMBDA` of one parameter: over one column of groups with totals above, below
-or left out, over several columns of groups without totals, sorted by groups
-or by results, filtered. The total is labelled "Total", and crossings without
-data are empty texts; this is taken from pictures of Excel and has not been
-compared, and an Excel in another language uses its own word once it
-calculates. Subtotals, several functions at once and cases that Microsoft
-does not describe, such as groups with equal results sorted by these results,
-are left to Excel.
+`GROUPBY` and `PIVOTBY` are calculated with one or several functions, such as
+`SUM`, `HSTACK(SUM,AVERAGE)`, `PERCENTOF` or a `LAMBDA` of one or two
+parameters: over one or several columns of groups and of values, with totals,
+subtotals over two levels, shares of rows, columns or parents, sorted by groups
+or by results, filtered. The layout follows results that Excel itself stored:
+87 formulas from practice workbooks of other authors give the same cells. An
+Excel in another language uses its own words for "Total" and "Grand Total" once
+it calculates. What no such workbook shows is left to Excel, with the reason:
+among others totals across several columns of values, totals of functions below
+each other (`VSTACK`), subtotals over three levels, groups that do not lie in
+each other, and groups with equal results sorted by these results.
 
 A `LAMBDA` can be called at once, `LAMBDA(x,x+1)(5)`, can have parameters
 that may be left out, `LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))`, and functions

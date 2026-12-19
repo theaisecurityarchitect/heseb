@@ -537,10 +537,20 @@ fn what_is_not_certain_is_said() {
         "GROUPBY(A1:A3,B1:B3,SUM)",
         "GROUPBY({\"a\";\"A\"},{1;2},SUM)",
         "GROUPBY({\"a\";\"b\"},{1;1},SUM,,,2)",
-        "GROUPBY({\"a\",1;\"b\",2},{1;1},SUM)",
-        "GROUPBY({\"a\";\"b\"},{1;2},HSTACK(SUM,MAX))",
-        "GROUPBY({\"a\";\"b\"},{1;2},PERCENTOF)",
-        "PIVOTBY({\"a\";\"b\"},,{1;2},SUM)",
+        "GROUPBY({\"a\",1,1;\"b\",2,1},{1;1},SUM,,2)",
+        "GROUPBY({\"a\",1;\"a\",2},{1;2},SUM,,-2,3)",
+        "GROUPBY({\"a\",1;\"a\",2},{1;2},SUM,,1,3)",
+        "GROUPBY({\"a\",1;\"a\",2},{1;2},SUM,,,3)",
+        "GROUPBY({\"a\";\"b\"},{1;2},VSTACK(SUM,MAX))",
+        "GROUPBY({\"a\";\"b\"},{1;2},HSTACK(SUM,LAMBDA(x,1)))",
+        "GROUPBY({\"a\";\"b\"},{1,2;2,3},HSTACK(SUM,MAX))",
+        "GROUPBY({1;2},{\"a\";\"b\"},ARRAYTOTEXT)",
+        "PIVOTBY({\"a\";\"b\"},{1;2},{1,3;2,4},SUM)",
+        "PIVOTBY({\"a\";\"b\"},{1;2},{1;2},HSTACK(SUM,MAX))",
+        "PIVOTBY({\"a\";\"b\"},{1;2},{1;2},SUM,,,2,0)",
+        "PIVOTBY({\"a\";\"b\"},{1;2},{1;2},PERCENTOF,,,2)",
+        "PIVOTBY({\"a\";\"b\"},{1;2},{1;2},PERCENTOF,,,,,,,4)",
+        "PIVOTBY(,,{1;2},SUM)",
         "BESSELJ(1E+300,2)",
         "UPPER(\"straße\")",
         "CHISQ.INV(0.5,10000000000)",
@@ -988,13 +998,14 @@ fn regular_expressions() {
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
 
-/// The order, the totals and the layout as the help pages describe them; the
-/// word "Total" and the empty crossings as their pictures show them.
+/// The order, the totals and the layout as in results that Excel stored in
+/// workbooks others give out for practice; the data here is our own.
 #[test]
 fn data_in_groups() {
     let city = r#"{"City";"Rom";"Bonn";"Rom";"Oslo"}"#;
     let year = r#"{"Year";2024;2024;2025;2025}"#;
     let sales = r#"{"Sales";5;7;1;9}"#;
+    let both = &format!("HSTACK({year},{city})");
     for (f, want) in [
         (
             format!("GROUPBY({city},{sales},SUM)"),
@@ -1018,15 +1029,95 @@ fn data_in_groups() {
         ),
         (
             format!("GROUPBY(HSTACK({year},{city}),{sales},SUM,,0,{{-1,2}})"),
-            "Year|City|Sales/2025|Oslo|9/2025|Rom|1/2024|Bonn|7/2024|Rom|5",
+            "2025|Oslo|9/2025|Rom|1/2024|Bonn|7/2024|Rom|5",
         ),
         (
             format!("PIVOTBY({city},{year},{sales},SUM)"),
             "|2024|2025|Total/Bonn|7||7/Oslo||9|9/Rom|5|1|6/Total|12|10|22",
         ),
         (
-            format!("PIVOTBY({city},{year},{sales},SUM,,0,-2,0,-1)"),
-            "|2025|2024/Oslo|9|/Bonn||7/Rom|1|5",
+            format!("PIVOTBY({city},{year},{sales},SUM,,0,-2,,-1)"),
+            "|2025|2024|Total/Oslo|9||9/Bonn||7|7/Rom|1|5|6",
+        ),
+        // Subtotals.
+        (
+            format!("GROUPBY({both},{sales},SUM,3,2)"),
+            "Year|City|Sales/2024|Bonn|7/2024|Rom|5/2024||12/2025|Oslo|9/2025|Rom|1/2025||10/Grand Total||22",
+        ),
+        (
+            format!("GROUPBY({both},{sales},SUM,,-2)"),
+            "Grand Total||22/2024||12/2024|Bonn|7/2024|Rom|5/2025||10/2025|Oslo|9/2025|Rom|1",
+        ),
+        (
+            format!("GROUPBY({both},{sales},SUM,,2,3)"),
+            "2025|Rom|1/2025|Oslo|9/2025||10/2024|Rom|5/2024|Bonn|7/2024||12/Grand Total||22",
+        ),
+        (
+            format!("GROUPBY({both},{sales},SUM)"),
+            "2024|Bonn|7/2024|Rom|5/2025|Oslo|9/2025|Rom|1/Total||22",
+        ),
+        (
+            format!("PIVOTBY({both},,{sales},SUM,,,-3)"),
+            "2024|Bonn|7/2024|Rom|5/2024||12/2025|Oslo|9/2025|Rom|1/2025||10/Grand Total||22",
+        ),
+        // Several functions: their names, and headers that are found.
+        (
+            format!("GROUPBY({city},{sales},HSTACK(SUM,COUNT))"),
+            "|SUM|COUNT/City|Sales|Sales/Bonn|7|1/Oslo|9|1/Rom|6|2/Total|22|4",
+        ),
+        (
+            format!("GROUPBY({city},{sales},HSTACK(SUM,COUNT),1,0)"),
+            "|SUM|COUNT/Bonn|7|1/Oslo|9|1/Rom|6|2",
+        ),
+        (
+            format!("GROUPBY({city},{sales},VSTACK(SUM,COUNT),3,0)"),
+            "City||Sales/Bonn|SUM|7/Bonn|COUNT|1/Oslo|SUM|9/Oslo|COUNT|1/Rom|SUM|6/Rom|COUNT|2",
+        ),
+        (
+            format!("PIVOTBY({city},{year},{sales},HSTACK(SUM,COUNT),,,,0)"),
+            "|Year|||/|2024|2024|2025|2025/|SUM|COUNT|SUM|COUNT/City|Sales|Sales|Sales|Sales/Bonn|7|1||/Oslo|||9|1/Rom|5|1|1|1/Total|12|2|10|2",
+        ),
+        // Several columns, and several levels across.
+        (
+            format!("GROUPBY({city},HSTACK({sales},{sales}),SUM,3,0)"),
+            "City|Sales|Sales/Bonn|7|7/Oslo|9|9/Rom|6|6",
+        ),
+        (
+            format!("PIVOTBY({year},{city},{sales},SUM,3)"),
+            "|City|||/|Bonn|Oslo|Rom|Total/Year|Sales|Sales|Sales|Sales/2024|7||5|12/2025||9|1|10/Total|7|9|6|22",
+        ),
+        (
+            format!("PIVOTBY({year},{both},{sales},SUM)"),
+            "|2024|2024|2025|2025|Total/|Bonn|Rom|Oslo|Rom|/2024|7|5|||12/2025|||9|1|10/Total|7|5|9|1|22",
+        ),
+        (
+            format!("PIVOTBY(,{city},{sales},SUM)"),
+            "Bonn|Oslo|Rom|Total/7|9|6|22",
+        ),
+        // Shares.
+        (
+            format!("GROUPBY({year},{sales},PERCENTOF,,0)"),
+            "2024|0.545454545454545/2025|0.454545454545455",
+        ),
+        (
+            format!("PIVOTBY({city},{year},{sales},PERCENTOF,,0,,0)"),
+            "|2024|2025/Bonn|0.583333333333333|/Oslo||0.9/Rom|0.416666666666667|0.1",
+        ),
+        (
+            format!("PIVOTBY({city},{year},{sales},LAMBDA(a,b,SUM(a)&\" of \"&SUM(b)),,,,,,,1)"),
+            "|2024|2025|Total/Bonn|7 of 7||7 of 7/Oslo||9 of 9|9 of 9/Rom|5 of 6|1 of 6|6 of 6/Total|12 of 22|10 of 22|22 of 22",
+        ),
+        (
+            format!("PIVOTBY({city},{year},{sales},LAMBDA(a,b,SUM(a)&\" of \"&SUM(b)),,0,,0,,,2)"),
+            "|2024|2025/Bonn|7 of 22|/Oslo||9 of 22/Rom|5 of 22|1 of 22",
+        ),
+        (
+            format!("PIVOTBY({both},{city},{sales},LAMBDA(a,b,SUM(a)&\" of \"&SUM(b)),,0,,0,,,4)"),
+            "||Bonn|Oslo|Rom/2024|Bonn|7 of 7||/2024|Rom|||5 of 5/2025|Oslo||9 of 9|/2025|Rom|||1 of 1",
+        ),
+        (
+            format!("PIVOTBY({city},{both},{sales},LAMBDA(a,b,SUM(a)&\" of \"&SUM(b)),,0,,0,,,3)"),
+            "|2024|2024|2025|2025/|Bonn|Rom|Oslo|Rom/Bonn|7 of 7|||/Oslo|||9 of 9|/Rom||5 of 5||1 of 1",
         ),
     ] {
         let text = format!(r#"TEXTJOIN("/",FALSE,BYROW({f},LAMBDA(r,TEXTJOIN("|",FALSE,r))))"#);
@@ -1036,6 +1127,8 @@ fn data_in_groups() {
         format!("GROUPBY({city},{sales},SUM,,2)"),
         format!("GROUPBY({city},{{1;2}},SUM)"),
         format!("GROUPBY({city},{sales},SUM,,,3)"),
+        format!("GROUPBY({both},{sales},SUM,,3)"),
+        format!("PIVOTBY({city},{year},{sales},SUM,,2)"),
         format!("GROUPBY({city},{sales},SUM,,,,{{TRUE}})"),
     ] {
         assert_eq!(one(&f), Value::Err(ErrKind::Value), "{f}");

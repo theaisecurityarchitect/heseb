@@ -2513,3 +2513,32 @@ fn no_function_works_uncounted() {
     });
     assert_eq!(slow, 0);
 }
+
+/// Groups cost what they read: shares, many crossings and deep levels cannot
+/// make a short formula run for long or take all the memory.
+#[test]
+fn groups_count_as_work() {
+    let n = "SEQUENCE(60000)";
+    for formula in [
+        format!("ROWS(GROUPBY({n},{n},PERCENTOF))"),
+        format!("ROWS(PIVOTBY({n},{n},{n},SUM))"),
+        format!("ROWS(PIVOTBY({n},MOD({n},9),{n},PERCENTOF,,0,,0,,,4))"),
+        format!("ROWS(PIVOTBY({n},HSTACK(MOD({n},9),MOD({n},7)),{n},PERCENTOF,,0,,0,,,3))"),
+        format!("ROWS(PIVOTBY(,{n},{n},SUM))"),
+        "ROWS(GROUPBY(SEQUENCE(900,900),SEQUENCE(900),SUM,,0))".to_owned(),
+        "ROWS(GROUPBY(SEQUENCE(60,16000),SEQUENCE(60),SUM))".to_owned(),
+        format!("ROWS(GROUPBY(HSTACK(MOD({n},300),{n}),{n},SUM,,2,-3))"),
+        "ROWS(GROUPBY(SEQUENCE(3000),SEQUENCE(3000,300),SUM))".to_owned(),
+    ] {
+        let start = std::time::Instant::now();
+        let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S",
+            "cells": { "A1": { "formula": formula } } }] });
+        heseb::render(&doc.to_string(), &Limits::default()).expect(&formula);
+        assert!(
+            start.elapsed().as_secs() < 30,
+            "{formula}: {:?}",
+            start.elapsed()
+        );
+        println!("{formula}: {:?}", start.elapsed());
+    }
+}
