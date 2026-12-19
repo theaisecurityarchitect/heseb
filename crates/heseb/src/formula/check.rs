@@ -100,15 +100,37 @@ pub struct NameIn<'a> {
     pub text: &'a str,
 }
 
+/// The name that a part of a formula calls, in capitals. The reader takes a
+/// call of a parameter for one of its value.
+fn called(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Call(name, _) => Some(name.to_ascii_uppercase()),
+        Expr::Apply(f, _) => match &**f {
+            Expr::Name(name) => Some(name.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What a call reaches that looks like one of a parameter and is none.
+fn run_by(e: &Expr, bound: bool) -> Option<&'static str> {
+    match e {
+        Expr::Apply(..) if !bound => functions::runs(&called(e)?),
+        _ => None,
+    }
+}
+
 /// Whether the formula of a name calls what Heseb does not know: no function
 /// of Excel, no name of the workbook and nothing of its own.
-pub fn calls_unknown(expr: &Expr, is_name: &dyn Fn(&str) -> bool) -> bool {
+/// `text` is the formula as stored.
+pub fn calls_unknown(expr: &Expr, text: &str, is_name: &dyn Fn(&str) -> bool) -> bool {
     let mut unknown = false;
-    walk_bound(expr, |e, bound| {
-        if let Expr::Call(name, _) = e {
-            unknown |= functions::lookup(name).is_none()
-                && functions::runs(name).is_none()
-                && !is_name(name)
+    walk_bound(expr, &unmarked(text), |e, bound| {
+        if let Some(name) = called(e) {
+            unknown |= functions::lookup(&name).is_none()
+                && functions::runs(&name).is_none()
+                && !is_name(&name)
                 && !bound;
         }
     });
@@ -136,6 +158,26 @@ pub fn name_key(name: &str, sheet: Option<&str>) -> String {
     }
 }
 
+/// The words of a formula that may be names.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\' | '?');
+    text.split(move |c| !in_name(c)).filter(|w| !w.is_empty())
+}
+
+/// The words of a stored formula, in lower case, that do not carry the mark
+/// of a parameter. Where the name of a parameter is among them, it may stand
+/// for the one of the workbook.
+fn unmarked(text: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    if !lower.contains("_xlpm.") && !lower.contains("let(") && !lower.contains("lambda(") {
+        return HashSet::new();
+    }
+    words(&lower)
+        .filter(|w| !w.starts_with("_xlpm."))
+        .map(|w| super::parse::strip_prefixes(w).to_owned())
+        .collect()
+}
+
 fn bare(name: &str) -> &str {
     name.rsplit_once('!').map_or(name, |(_, n)| n)
 }
@@ -161,16 +203,14 @@ impl NameGraph {
             out.group.push(g);
         }
         for (i, n) in names.iter().enumerate() {
-            let in_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\' | '?');
-            let words = || n.text.split(|c| !in_name(c)).filter(|w| !w.is_empty());
             if let Some(e) = n.expr {
                 // A parameter is marked in a file. Where its name stands
                 // without the mark too, it counts as the one of the workbook.
                 let mut own: HashSet<String> = HashSet::new();
                 e.walk(|e| own.extend(bound_names(e).map(str::to_lowercase)));
                 if !own.is_empty() {
-                    for w in words() {
-                        own.remove(&w.to_lowercase());
+                    for w in unmarked(n.text) {
+                        own.remove(&w);
                     }
                 }
                 e.walk(|e| {
@@ -181,7 +221,7 @@ impl NameGraph {
                     }
                 });
             } else if n.text.len() <= 4 * super::parse::MAX_FORMULA_LEN {
-                for used in words() {
+                for used in words(n.text) {
                     out.uses(i, used, None);
                 }
             }
@@ -240,15 +280,18 @@ impl NameGraph {
 /// The first that the formula of a name does itself to reach out of the
 /// workbook. In a name, unlike in a cell, `RUN` and its like may well be the
 /// functions of that name.
-pub fn first_way_out(expr: &Expr) -> Option<&'static str> {
+pub fn first_way_out(expr: &Expr, text: &str) -> Option<&'static str> {
     let mut first = None;
-    expr.walk(|e| first = first.or_else(|| way_out(e, &|_| false)));
+    walk_bound(expr, &unmarked(text), |e, bound| {
+        first = first.or_else(|| way_out(e, &|_| false).or_else(|| run_by(e, bound)));
+    });
     first
 }
 
 /// Calls `f` with every part of a formula, and whether it is a name to which
-/// LET or LAMBDA gives a meaning at that place. No recursion.
-fn walk_bound<'a>(expr: &'a Expr, mut f: impl FnMut(&'a Expr, bool)) {
+/// LET or LAMBDA gives a meaning at that place. Names in `open` never count as
+/// such. No recursion.
+fn walk_bound<'a>(expr: &'a Expr, open: &HashSet<String>, mut f: impl FnMut(&'a Expr, bool)) {
     struct Scope {
         name: String,
         outer: Option<Rc<Scope>>,
@@ -260,16 +303,27 @@ fn walk_bound<'a>(expr: &'a Expr, mut f: impl FnMut(&'a Expr, bool)) {
         })),
         _ => outer.clone(),
     };
+    // Anything else in the place of a parameter is looked at like the rest.
+    let is_parameter = |e: &Expr| matches!(e, Expr::Name(_) | Expr::Optional(_));
     let mut stack: Vec<(&Expr, Option<Rc<Scope>>)> = vec![(expr, None)];
     while let Some((e, scope)) = stack.pop() {
         let mut bound = false;
-        if let (Expr::Name(n) | Expr::Call(n, _), Some(_)) = (e, &scope) {
+        let name = match e {
+            Expr::Name(n) | Expr::Call(n, _) => Some(n),
+            Expr::Apply(f, _) => match &**f {
+                Expr::Name(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(n), Some(_)) = (name, &scope) {
             let n = n.to_lowercase();
             let mut at = scope.as_deref();
             while let Some(s) = at {
                 bound |= s.name == n;
                 at = s.outer.as_deref();
             }
+            bound &= !open.contains(&n);
         }
         f(e, bound);
         match e {
@@ -285,12 +339,17 @@ fn walk_bound<'a>(expr: &'a Expr, mut f: impl FnMut(&'a Expr, bool)) {
                     if let Some(value) = pair.get(1) {
                         stack.push((value, scope.clone()));
                     }
+                    if pair.len() == 1 || !is_parameter(&pair[0]) {
+                        stack.push((&pair[0], scope.clone()));
+                    }
                     scope = bind(&pair[0], &scope);
                 }
                 stack.push((&args[args.len() - 1], scope));
             }
             Expr::Call(name, args) if name.eq_ignore_ascii_case("LAMBDA") && !args.is_empty() => {
                 let (params, body) = args.split_at(args.len() - 1);
+                let odd = params.iter().filter(|p| !is_parameter(p));
+                stack.extend(odd.map(|p| (p, scope.clone())));
                 let inner = params.iter().fold(scope, |s, p| bind(p, &s));
                 stack.push((&body[0], inner));
             }
@@ -308,9 +367,18 @@ fn walk_bound<'a>(expr: &'a Expr, mut f: impl FnMut(&'a Expr, bool)) {
 /// Notes what in a new formula reaches out of the workbook, also through the
 /// names of the workbook. Where that is not wanted, it is a finding.
 pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
+    note_open(expr, &HashSet::new(), eng, sheet)
+}
+
+fn note_open(expr: &Expr, open: &HashSet<String>, eng: &Engine, sheet: u32) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
-    walk_bound(expr, |e, bound| {
+    walk_bound(expr, open, |e, bound| {
         if let Some(what) = way_out(e, &|n| eng.name(n, sheet).is_some()) {
+            outside(what, None, eng, &mut out);
+            return;
+        }
+        let own = || called(e).is_some_and(|n| eng.name(&n, sheet).is_some());
+        if let Some(what) = run_by(e, bound).filter(|_| !own()) {
             outside(what, None, eng, &mut out);
             return;
         }
@@ -341,18 +409,20 @@ pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
 
 /// The same for a copy of a formula of the file, which is not checked any
 /// further: where nothing may reach out, it may not call what Heseb does not
-/// know either.
-pub fn note_copy(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
-    let mut out = note_outside(expr, eng, sheet);
+/// know either. `text` is the formula as it stays in the file, if it is not
+/// written anew.
+pub fn note_copy(expr: &Expr, text: Option<&str>, eng: &Engine, sheet: u32) -> Vec<Finding> {
+    let open = text.map(unmarked).unwrap_or_default();
+    let mut out = note_open(expr, &open, eng, sheet);
     if !eng.closed {
         return out;
     }
-    walk_bound(expr, |e, bound| {
-        let Expr::Call(name, _) = e else { return };
+    walk_bound(expr, &open, |e, bound| {
+        let Some(name) = called(e) else { return };
         let known = bound
-            || functions::lookup(name).is_some()
-            || functions::runs(name).is_some()
-            || eng.name(name, sheet).is_some();
+            || functions::lookup(&name).is_some()
+            || functions::runs(&name).is_some()
+            || eng.name(&name, sheet).is_some();
         if !known && out.len() < 10 {
             out.push(finding(
                 format!(

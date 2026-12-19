@@ -2378,6 +2378,42 @@ fn long_ways_out_are_found() {
             assert_eq!(edit(&file, repeat, &closed).is_err(), out, "{rows} {r}");
         }
     }
+    // A name without the mark of a parameter is the one of the workbook, and
+    // what stands in the place of a parameter is looked at too.
+    for (r, out) in [
+        ("_xlfn.LET(_xlpm.Rel,1,Rel)=1", true),
+        ("_xlfn.LET(_xlpm.Rel,1,_xlfn.Rel)=1", true),
+        ("_xlfn.LAMBDA(_xlpm.Rel,Rel)(A2)=1", true),
+        ("_xlfn.LET(_xlpm.Unk,1,Unk(A2))=1", true),
+        ("_xlfn.LET(_xlpm.MyOwn,1,MyOwn(A2))=1", true),
+        ("_xlfn.LET(_xlpm.CALL,1,CALL(A2,\"b\",\"J\"))=1", true),
+        ("Dll=1", true),
+        ("Fine=1", false),
+        (
+            "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x),_xlpm.f(A2))=1",
+            false,
+        ),
+        ("_xlfn.LET(_xlfn.WEBSERVICE(A2),1,2)=1", true),
+        ("_xlfn.LET(_xlpm.a,1,Rel,2)=1", true),
+        ("_xlfn.LAMBDA(Rel(1),1)(1)=1", true),
+        ("_xlfn.LET(_xlpm.Rel,1,_xlpm.Rel)=1", false),
+        ("_xlfn.LAMBDA(_xlpm.Rel,_xlpm.Rel)(A2)=1", false),
+        ("_xlfn.LET(_xlpm.x,A2,_xlpm.x+1)=1", false),
+    ] {
+        let names = names.clone()
+            + &name("Unk", "_xlfn.LET(_xlpm.MyOwn,1,MyOwn(1))")
+            + &name("Dll", "_xlfn.LET(_xlpm.CALL,1,CALL(\"a\",\"b\",\"J\"))")
+            + &name(
+                "Fine",
+                "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x),_xlpm.f(1))",
+            );
+        let file = template(
+            &names,
+            &format!("<sheetData>{filled}</sheetData>{}", rule(r)),
+        );
+        edit(&file, repeat, &Limits::default()).expect(r);
+        assert_eq!(edit(&file, repeat, &closed).is_err(), out, "{r}");
+    }
 }
 
 /// A sheet with as many links as Excel allows is read again.

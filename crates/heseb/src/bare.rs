@@ -44,7 +44,7 @@ fn profile(d: &[u8]) -> Option<Vec<u8>> {
         let name = d.get(at..at + 4)?;
         let (from, len) = (four(at + 4)?, four(at + 8)?);
         let part = d.get(from..from.checked_add(len)?)?;
-        if KEEP.iter().any(|k| *k == name) {
+        if KEEP.iter().any(|k| *k == name) && tags.iter().all(|t: &(&[u8], _, _)| t.0 != name) {
             tags.push((name, from, part));
         }
     }
@@ -63,6 +63,10 @@ fn profile(d: &[u8]) -> Option<Vec<u8>> {
         let place = match there {
             Some(a) => a.2,
             None => {
+                // Parts that lie over each other could make much of little.
+                if data.len() + part.len() > d.len() {
+                    return None;
+                }
                 let place = start + data.len();
                 data.extend_from_slice(part);
                 data.resize(data.len().next_multiple_of(4), 0);
@@ -119,6 +123,7 @@ fn png(d: &[u8]) -> Option<Vec<u8>> {
     const END: &[u8] = &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
     let mut out = d.get(..8)?.to_vec();
     let mut pixels = false;
+    let mut profiles = 0;
     let mut at = 8usize;
     while let Some(head) = d.get(at..at + 8) {
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -138,8 +143,12 @@ fn png(d: &[u8]) -> Option<Vec<u8>> {
         };
         pixels |= kind == b"IDAT";
         if kind == b"iCCP" {
-            let new = png_profile(&whole[8..8 + len]);
-            out.extend(new.map(|p| chunk(b"iCCP", &p)).unwrap_or_default());
+            // There is one, and reading it takes time.
+            profiles += 1;
+            if profiles == 1 {
+                let new = png_profile(&whole[8..8 + len]);
+                out.extend(new.map(|p| chunk(b"iCCP", &p)).unwrap_or_default());
+            }
             at = end;
             continue;
         }
@@ -214,7 +223,8 @@ fn jpeg_profile(d: &[u8]) -> Option<Vec<u8>> {
     let sound = |(i, p): (usize, &(u8, u8, &[u8]))| {
         usize::from(p.0) == i + 1 && usize::from(p.1) == parts.len()
     };
-    if parts.is_empty() || !parts.iter().enumerate().all(sound) {
+    // One that stands alone is whole, whatever its number.
+    if parts.is_empty() || parts.len() > 1 && !parts.iter().enumerate().all(sound) {
         return None;
     }
     let whole: Vec<u8> = parts.iter().flat_map(|p| p.2).copied().collect();
@@ -259,7 +269,7 @@ fn jpeg(d: &[u8]) -> Option<Vec<u8>> {
                 out.extend_from_slice(&[0xff, 0xee, 0, 14]);
                 out.extend_from_slice(&body[..12]);
             }
-            0xdd if body.len() != 2 => {}
+            0xdc | 0xdd if body.len() != 2 => {}
             // Other parts of programs, comments, and what nobody defined.
             0xe0..=0xff | 0x00..=0xbf | 0xc8 | 0xd0..=0xd9 | 0xde | 0xdf => {}
             _ => out.extend_from_slice(&d[start..end]),
@@ -267,11 +277,11 @@ fn jpeg(d: &[u8]) -> Option<Vec<u8>> {
         at = end;
         if marker == 0xda {
             // The pixels, up to the next part.
-            pixels = true;
             let rest = d.get(at..)?;
             let next = (0..rest.len().saturating_sub(1))
                 .find(|&i| rest[i] == 0xff && !matches!(rest[i + 1], 0 | 0xd0..=0xd7 | 0xff));
             let next = next.unwrap_or(rest.len());
+            pixels |= next > 0;
             out.extend_from_slice(&rest[..next]);
             at += next;
         }
@@ -412,6 +422,22 @@ fn bmp(d: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = d[..end].to_vec();
+    // Between the headers with their colours and the pixels nothing is said.
+    let header = four(14)? as usize;
+    let masks = match (header, four(30)?) {
+        (40, 3) => 12,
+        (40, 6) => 16,
+        _ => 0,
+    };
+    let colours = match (bits, four(46)? as usize) {
+        (1..=8, 0) => 1usize << bits,
+        (1..=8, n) => n.min(1 << bits),
+        _ => 0,
+    };
+    let start = start as usize;
+    let told = (14 + header + masks + colours * 4).min(start);
+    out[told..start].fill(0);
+    out[(14 + header).min(14 + 124)..14 + header].fill(0);
     let space = 14 + 56;
     if four(14)? == 124 && matches!(d.get(space..space + 4)?, b"DEBM" | b"KNIL") {
         let from = 14 + four(126)? as usize;
@@ -640,5 +666,89 @@ mod tests {
         v5.extend(SECRET);
         v5[2] = v5.len() as u8;
         check(&v5, false);
+    }
+
+    #[test]
+    fn a_small_profile_does_not_become_large() {
+        // Many parts that lie over each other.
+        let count = 200u32;
+        let len = 100_000u32;
+        let names: Vec<[u8; 4]> = [b"rTRC", b"gTRC", b"bTRC", b"A2B0", b"A2B1"]
+            .map(|n| *n)
+            .to_vec();
+        let make = |name: &dyn Fn(u32) -> [u8; 4]| {
+            let mut p = vec![0; 128];
+            p[36..40].copy_from_slice(b"acsp");
+            p.extend(count.to_be_bytes());
+            for i in 0..count {
+                p.extend(name(i));
+                p.extend((132 + 12 * count + i).to_be_bytes());
+                p.extend(len.to_be_bytes());
+            }
+            p.resize(p.len() + (len + count) as usize, 0);
+            p
+        };
+        let same = make(&|_| *b"A2B0");
+        let new = profile(&same).expect("the first counts");
+        assert!(new.len() <= same.len());
+        assert!(profile(&make(&|i| names[i as usize % names.len()])).is_none());
+
+        let mut zip =
+            flate2::write::ZlibEncoder::new(b"a\0\0".to_vec(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut zip, &screen()).expect("packed");
+        let icc = chunk(b"iCCP", &zip.finish().expect("packed"));
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        png.extend(icc.repeat(20));
+        png.extend(chunk(b"IDAT", &[7; 50]));
+        let out = bare(&png, ImageFormat::Png).expect("pixels");
+        assert_eq!(out.windows(4).filter(|w| *w == b"iCCP").count(), 1);
+    }
+
+    #[test]
+    fn odd_photos_and_bitmaps() {
+        let part = |marker: u8, body: &[u8]| {
+            let mut p = vec![0xff, marker];
+            p.extend((body.len() as u16 + 2).to_be_bytes());
+            p.extend(body);
+            p
+        };
+        let mut d = vec![0xff, 0xd8];
+        d.extend(part(0xe0, b"JFIF\0\x01\x01\x01\0\x96\0\x96\0\0"));
+        d.extend(part(0xe0, b"JFIF\0\x01\x01\x01\0\x48\0\x48\0\0"));
+        // Its number is wrong, but there is no other.
+        d.extend(part(
+            0xe2,
+            &[b"ICC_PROFILE\0\0\x01".as_slice(), &screen()].concat(),
+        ));
+        d.extend(part(0xdc, SECRET));
+        d.extend(part(0xc0, &[8, 1, 0xe0, 2, 0x80, 1, 1, 0x11, 0]));
+        d.extend(part(0xda, &[1, 1, 0, 0, 0, 0]));
+        assert!(
+            bare(&d, ImageFormat::Jpeg).is_none(),
+            "nothing of the pixels is there"
+        );
+        d.extend([1, 2, 3]);
+        check(&d, true);
+        assert!((probe(&d).expect("sound").dpi_x - 150.0).abs() < 1e-9);
+        let out = bare(&d, ImageFormat::Jpeg).expect("pixels");
+        assert!(out.windows(ICC.len()).any(|w| w == ICC));
+
+        // Two colours, and something between them and the pixels.
+        let mut d = b"BM\0\0\0\0\0\0\0\0".to_vec();
+        for n in [82u32, 40, 8, 1] {
+            d.extend(n.to_le_bytes());
+        }
+        d.extend([1, 0, 1, 0]);
+        d.resize(54, 0);
+        d.extend([9, 8, 7, 0, 6, 5, 4, 0]);
+        d.extend(SECRET);
+        d.resize(82, 0);
+        d.extend([0xaa, 0, 0, 0]);
+        d[2] = d.len() as u8;
+        check(&d, false);
+        let out = bare(&d, ImageFormat::Bmp).expect("pixels");
+        assert_eq!(out[..62], d[..62]);
+        assert_eq!(out[82..], d[82..]);
     }
 }

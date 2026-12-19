@@ -1012,7 +1012,7 @@ impl Work<'_, '_> {
         if changed {
             let ways = names.iter().enumerate().filter_map(|(i, n)| {
                 let what = match n.expr {
-                    Some(e) => first_way_out(e),
+                    Some(e) => first_way_out(e, n.text),
                     None => crate::book::calls_out(n.text),
                 };
                 Some((i, what?))
@@ -1021,7 +1021,7 @@ impl Work<'_, '_> {
             if eng.closed {
                 let unclear = names.iter().enumerate().filter(|(_, n)| {
                     let is_name = |name: &str| graph.knows(name, n.sheet);
-                    n.expr.is_none_or(|e| calls_unknown(e, &is_name))
+                    n.expr.is_none_or(|e| calls_unknown(e, n.text, &is_name))
                 });
                 let unclear = graph.spread(unclear.map(|(i, _)| (i, ())).collect());
                 let unclear = names.iter().zip(unclear).filter(|(_, u)| u.is_some());
@@ -1173,7 +1173,7 @@ impl Work<'_, '_> {
                         let table = eng.table_at(key.0 as u32, cell);
                         if let Some(from) = from {
                             // A copy is one more formula that asks outside.
-                            for f in note_copy(&e, &eng, key.0 as u32) {
+                            for f in note_copy(&e, None, &eng, key.0 as u32) {
                                 self.err(&path, f.message, f.hint);
                             }
                             // It stands in the file already, and is treated
@@ -1226,7 +1226,7 @@ impl Work<'_, '_> {
             // for each of them.
             for (si, text) in std::mem::take(&mut self.wider_rules) {
                 let found = match parse_stored(&text) {
-                    Ok(e) => note_copy(&e, &eng, si as u32),
+                    Ok(e) => note_copy(&e, Some(&text), &eng, si as u32),
                     Err(_) => note_text(&text, &eng),
                 };
                 let sheet = self.book.sheets[si].name.clone();

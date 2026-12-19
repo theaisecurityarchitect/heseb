@@ -165,6 +165,7 @@ pub fn probe(d: &[u8]) -> Result<Probe, &'static str> {
         let mut size = None;
         let mut dpi: (f64, f64) = (96.0, 96.0);
         let mut scan = false;
+        let mut noted = false;
         while at < d.len() {
             let marker = be16(d, at).ok_or(TRUNCATED)?;
             if marker == 0xffff {
@@ -187,7 +188,9 @@ pub fn probe(d: &[u8]) -> Result<Probe, &'static str> {
                 let w = be16(d, at + 7).ok_or(TRUNCATED)?;
                 size = Some((w, h));
             }
-            if marker == 0xffe0 && d.get(at + 4..at + 9) == Some(b"JFIF\0") && len >= 14 {
+            let jfif = marker == 0xffe0 && d.get(at + 4..at + 9) == Some(b"JFIF\0") && len >= 14;
+            // The first such part counts.
+            if jfif && !std::mem::replace(&mut noted, true) {
                 let unit = *d.get(at + 11).ok_or(TRUNCATED)?;
                 let x = f64::from(be16(d, at + 12).ok_or(TRUNCATED)?);
                 let y = f64::from(be16(d, at + 14).ok_or(TRUNCATED)?);
