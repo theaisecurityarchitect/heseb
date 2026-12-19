@@ -86,9 +86,6 @@ pub const FUNCS: &[FuncDef] = &[
         Value::Err(e) => Ok(Value::Err(*e)),
         _ => Err(ErrKind::Value.into()),
     }),
-    func_e("ISOMITTED", 1, 1, NONE, |_, a| {
-        Ok(Value::Bool(matches!(a[0], Value::Empty)))
-    }),
     func("ISEVEN", 1, 1, ALL, |cx, a| {
         Ok(Value::Bool(cx.num(&a[0])?.trunc() % 2.0 == 0.0))
     }),

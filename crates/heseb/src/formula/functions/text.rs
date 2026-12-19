@@ -512,6 +512,58 @@ pub const FUNCS: &[FuncDef] = &[
             other => txt(to_text(&other)?),
         }
     }),
+    func("ARRAYTOTEXT", 1, 2, 0b10, |cx, a| {
+        let strict = match a.get(1) {
+            Some(v) => match cx.num(v)?.trunc() {
+                0.0 => false,
+                1.0 => true,
+                _ => return Err(ErrKind::Value.into()),
+            },
+            None => false,
+        };
+        let arr = cx.array(&a[0])?;
+        cx.eng.tick(arr.data.len() as u64 / 4 + 1)?;
+        let mut out = String::new();
+        if strict {
+            out.push('{');
+        }
+        for (i, v) in arr.data.iter().enumerate() {
+            if i > 0 {
+                out.push_str(match (strict, i % arr.cols) {
+                    (false, _) => ", ",
+                    (true, 0) => ";",
+                    (true, _) => ",",
+                });
+            }
+            match v {
+                Value::Text(s) if strict => {
+                    out.push('"');
+                    out.push_str(&s.replace('"', "\"\""));
+                    out.push('"');
+                }
+                Value::Err(e) => out.push_str(e.as_str()),
+                v => out.push_str(&to_text(v)?),
+            }
+            if out.len() > MAX_TEXT * 4 {
+                return Err(ErrKind::Value.into());
+            }
+        }
+        if strict {
+            out.push('}');
+        }
+        txt(out)
+    }),
+    func("ENCODEURL", 1, 1, ALL, |cx, a| {
+        let mut out = String::new();
+        for b in cx.text(&a[0])?.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(char::from(b));
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        txt(out)
+    }),
     func("TEXTBEFORE", 2, 6, 0b01_1111, |cx, a| {
         before_after(cx, a, true)
     }),

@@ -12,6 +12,8 @@ use crate::addr::{CellRef, Range};
 
 /// How deep names and `LAMBDA` calls may nest.
 const MAX_CALL_DEPTH: u32 = 48;
+/// Stands behind a parameter that was left out. No name is written so.
+const LEFT_OUT: &str = "?";
 
 /// The state of the calculation of one formula.
 pub struct Cx<'e> {
@@ -118,6 +120,16 @@ impl<'e> Cx<'e> {
                 Ok(acc)
             }
             Expr::Call(name, args) => self.call(name, args),
+            Expr::Apply(f, args) => {
+                let f = self.eval(f)?;
+                self.call_value(&f, args)
+            }
+            Expr::Func(_) => Ok(Value::Lambda(Arc::new(Lambda {
+                params: Vec::new(),
+                body: Arc::new(e.clone()),
+                scope: Vec::new(),
+            }))),
+            Expr::Optional(_) => Ok(Value::Err(ErrKind::Name)),
         }
     }
 
@@ -532,13 +544,29 @@ impl<'e> Cx<'e> {
         if args.len() < def.min as usize || args.len() > def.max as usize {
             return Ok(Value::Err(ErrKind::Value));
         }
+        if matches!(def.kind, Kind::Special) {
+            return match self.special(name, args) {
+                Err(Stop::Err(e)) => Ok(Value::Err(e)),
+                other => other,
+            };
+        }
+        if matches!(def.kind, Kind::Unsupported) {
+            return Err(unsupported(name));
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(match self.eval(a) {
+                Err(Stop::Err(e)) => return Ok(Value::Err(e)),
+                other => other?,
+            });
+        }
+        self.call_known(def, vals)
+    }
+
+    /// Calls a function with the values of its arguments.
+    fn call_known(&mut self, def: &functions::FuncDef, args: Vec<Value>) -> R<Value> {
         let out = match def.kind {
-            Kind::Unsupported => {
-                return Err(Stop::Unknown(format!(
-                    "Heseb cannot calculate the function {name}"
-                )));
-            }
-            Kind::Special => self.special(name, args),
+            Kind::Unsupported | Kind::Special => return Err(unsupported(def.name)),
             Kind::Fn {
                 f,
                 lift,
@@ -546,8 +574,7 @@ impl<'e> Cx<'e> {
             } => {
                 let mut vals = Vec::with_capacity(args.len());
                 let mut lifted = false;
-                for (i, a) in args.iter().enumerate() {
-                    let mut v = self.eval(a)?;
+                for (i, mut v) in args.into_iter().enumerate() {
                     if lift >> i.min(31) & 1 == 1 {
                         v = self.deref(v)?;
                         lifted |= matches!(v, Value::Array(_));
@@ -619,9 +646,12 @@ impl<'e> Cx<'e> {
             Value::Lambda(l) => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.eval(a)?);
+                    vals.push(match a {
+                        Expr::Missing => None,
+                        a => Some(self.eval(a)?),
+                    });
                 }
-                self.apply_lambda(l, vals)
+                self.run_lambda(l, vals)
             }
             Value::Err(e) => Ok(Value::Err(*e)),
             _ => Ok(Value::Err(ErrKind::Name)),
@@ -630,7 +660,25 @@ impl<'e> Cx<'e> {
 
     /// Calls a function made with `LAMBDA`.
     pub fn apply_lambda(&mut self, l: &Lambda, args: Vec<Value>) -> R<Value> {
-        if args.len() > l.params.len() {
+        self.run_lambda(l, args.into_iter().map(Some).collect())
+    }
+
+    /// The same with arguments of which some may be left out.
+    fn run_lambda(&mut self, l: &Lambda, args: Vec<Option<Value>>) -> R<Value> {
+        if let Expr::Func(name) = &*l.body {
+            let Some(def) = functions::lookup(name) else {
+                return Ok(Value::Err(ErrKind::Name));
+            };
+            if args.len() < def.min as usize || args.len() > def.max as usize {
+                return Ok(Value::Err(ErrKind::Value));
+            }
+            let args = args
+                .into_iter()
+                .map(|a| a.unwrap_or(Value::Empty))
+                .collect();
+            return self.call_known(def, args);
+        }
+        if args.len() > l.params.len() || l.params[args.len()..].iter().any(|p| !p.1) {
             return Ok(Value::Err(ErrKind::Value));
         }
         if self.depth >= MAX_CALL_DEPTH {
@@ -638,9 +686,15 @@ impl<'e> Cx<'e> {
         }
         let mut scope = l.scope.clone();
         let mut args = args.into_iter();
-        for p in &l.params {
-            // A parameter left out is empty; ISOMITTED can ask for it.
-            scope.push((p.clone(), args.next().unwrap_or(Value::Empty)));
+        for (p, _) in &l.params {
+            match args.next().flatten() {
+                Some(v) => scope.push((p.clone(), v)),
+                // It is empty; ISOMITTED sees the mark behind it.
+                None => {
+                    scope.push((p.clone(), Value::Empty));
+                    scope.push((LEFT_OUT.into(), Value::Empty));
+                }
+            }
         }
         let saved = std::mem::replace(&mut self.scope, scope);
         self.depth += 1;
@@ -815,13 +869,23 @@ impl<'e> Cx<'e> {
                 self.scope.truncate(before);
                 out
             }
+            "ISOMITTED" => Ok(Value::Bool(match &args[0] {
+                Expr::Name(n) => self
+                    .scope
+                    .iter()
+                    .rposition(|(k, _)| k.eq_ignore_ascii_case(n))
+                    .and_then(|i| self.scope.get(i + 1))
+                    .is_some_and(|(k, _)| k == LEFT_OUT),
+                _ => false,
+            })),
             "LAMBDA" => {
                 let mut params = Vec::new();
                 for p in &args[..args.len() - 1] {
-                    let Expr::Name(n) = p else {
-                        return Ok(Value::Err(ErrKind::Value));
-                    };
-                    params.push(n.clone());
+                    params.push(match p {
+                        Expr::Name(n) => (n.clone(), false),
+                        Expr::Optional(n) => (n.clone(), true),
+                        _ => return Ok(Value::Err(ErrKind::Value)),
+                    });
                 }
                 Ok(Value::Lambda(Arc::new(Lambda {
                     params,
@@ -859,6 +923,13 @@ impl<'e> Cx<'e> {
                         }
                     }
                     Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
+                    Expr::Apply(a, args) => {
+                        stack.push(a);
+                        stack.extend(args.iter());
+                    }
+                    Expr::Func(name) if matches!(name.as_str(), "INDIRECT" | "OFFSET") => {
+                        return true;
+                    }
                     // Between the two ends there may be cells neither names.
                     Expr::Binary(BinOp::Range, ..) => return true,
                     Expr::Binary(_, a, b) => stack.extend([&**a, &**b]),
@@ -933,6 +1004,10 @@ impl<'e> Cx<'e> {
                         }
                     }
                     Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
+                    Expr::Apply(a, args) => {
+                        stack.push(a);
+                        stack.extend(args.iter());
+                    }
                     Expr::Binary(_, a, b) => {
                         stack.push(a);
                         stack.push(b);
@@ -949,12 +1024,18 @@ impl<'e> Cx<'e> {
                     | Expr::Str(_)
                     | Expr::Bool(_)
                     | Expr::Error(_)
+                    | Expr::Optional(_)
+                    | Expr::Func(_)
                     | Expr::Missing => {}
                 }
             }
         }
         Ok(())
     }
+}
+
+fn unsupported(name: &str) -> Stop {
+    Stop::Unknown(format!("Heseb cannot calculate the function {name}"))
 }
 
 impl Engine {
@@ -1045,7 +1126,15 @@ impl Engine {
                         }
                     }
                 },
-                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {}
+                // Nobody looks into what is called.
+                Expr::Apply(..) => return true,
+                Expr::Num(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Error(_)
+                | Expr::Optional(_)
+                | Expr::Func(_)
+                | Expr::Missing => {}
             }
         }
         false
@@ -1192,7 +1281,15 @@ impl Engine {
                         }
                     }
                 },
-                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {}
+                // Nobody looks into what is called.
+                Expr::Apply(..) => return true,
+                Expr::Num(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Error(_)
+                | Expr::Optional(_)
+                | Expr::Func(_)
+                | Expr::Missing => {}
             }
         }
         false

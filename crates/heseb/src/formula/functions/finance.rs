@@ -2,7 +2,7 @@
 
 use super::{ALL, FuncDef, MANY, func};
 use crate::formula::ast::ErrKind;
-use crate::formula::engine::R;
+use crate::formula::engine::{R, Stop};
 use crate::formula::eval::{Cx, finite};
 use crate::formula::value::Value;
 
@@ -15,6 +15,10 @@ fn opt(cx: &Cx, a: &[Value], i: usize, default: f64) -> R<f64> {
         Some(Value::Empty) | None => Ok(default),
         Some(v) => cx.num(v),
     }
+}
+
+fn too_large() -> Stop {
+    Stop::Unknown("the numbers are too large for Heseb to calculate with".into())
 }
 
 /// Whether payments fall at the start of a period.
@@ -332,7 +336,7 @@ pub const FUNCS: &[FuncDef] = &[
         {
             return Err(ErrKind::Num.into());
         }
-        cx.eng.tick(period as u64 + 1)?;
+        cx.eng.tick((period as u64).saturating_add(1))?;
         let mut book = cost;
         let mut dep = 0.0;
         let mut p = 0.0;
@@ -341,11 +345,12 @@ pub const FUNCS: &[FuncDef] = &[
             book -= dep;
             p += 1.0;
             if p > 1e6 {
-                return Err(ErrKind::Num.into());
+                return Err(too_large());
             }
         }
         ok(dep)
     }),
+    func("VDB", 5, 7, ALL, vdb),
     func("DB", 4, 5, ALL, |cx, a| {
         let (cost, salvage, life, period) = (
             cx.num(&a[0])?,
@@ -365,7 +370,7 @@ pub const FUNCS: &[FuncDef] = &[
             return Err(ErrKind::Num.into());
         }
         let rate = super::math::round_half(1.0 - (salvage / cost).powf(1.0 / life), 3);
-        cx.eng.tick(period as u64 + 1)?;
+        cx.eng.tick((period as u64).saturating_add(1))?;
         let mut total = 0.0;
         let mut dep = cost * rate * month / 12.0;
         let mut p = 1.0;
@@ -457,6 +462,62 @@ pub const FUNCS: &[FuncDef] = &[
     func("BITOR", 2, 2, ALL, |cx, a| bits(cx, a, |x, y| x | y)),
     func("BITXOR", 2, 2, ALL, |cx, a| bits(cx, a, |x, y| x ^ y)),
 ];
+
+/// Depreciation over any stretch of time, by the declining balance and, as
+/// soon as that gives more, in equal parts.
+fn vdb(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    let (cost, salvage, life) = (cx.num(&a[0])?, cx.num(&a[1])?, cx.num(&a[2])?);
+    let (start, end) = (cx.num(&a[3])?, cx.num(&a[4])?);
+    let factor = opt(cx, a, 5, 2.0)?;
+    let never_switch = match a.get(6) {
+        Some(Value::Empty) | None => false,
+        Some(v) => cx.boolean(v)?,
+    };
+    if cost < 0.0
+        || salvage < 0.0
+        || life <= 0.0
+        || start < 0.0
+        || end < start
+        || end > life
+        || factor < 0.0
+    {
+        return Err(ErrKind::Num.into());
+    }
+    if life > 1e6 {
+        return Err(too_large());
+    }
+    if start.fract() != 0.0 {
+        // Excel then no longer counts by whole periods; how exactly is not
+        // written down anywhere.
+        return Err(Stop::Unknown(
+            "Heseb calculates VDB only from the start of a period".into(),
+        ));
+    }
+    cx.eng.tick((end as u64).saturating_add(1))?;
+    let mut book = cost;
+    let mut total = 0.0;
+    let mut p = 0.0;
+    let mut equal: Option<f64> = None;
+    while p < end {
+        let left = (book - salvage).max(0.0);
+        let declining = (book * factor / life).min(left);
+        let dep = match equal {
+            Some(e) => e,
+            None if !never_switch && left / (life - p) > declining => {
+                let e = left / (life - p);
+                equal = Some(e);
+                e
+            }
+            None => declining,
+        };
+        if p >= start {
+            total += dep * (end - p).min(1.0);
+        }
+        book -= dep;
+        p += 1.0;
+    }
+    ok(total)
+}
 
 fn bits(cx: &mut Cx, a: &[Value], f: fn(u64, u64) -> u64) -> R<Value> {
     let (x, y) = (cx.num(&a[0])?, cx.num(&a[1])?);

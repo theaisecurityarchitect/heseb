@@ -388,6 +388,56 @@ fn dims(cx: &Cx, v: &Value) -> R<(f64, f64)> {
     })
 }
 
+/// A range without the empty rows and columns at its edges: 0 trims none, 1
+/// those in front, 2 those behind, 3 both.
+fn trim_range(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    let area = match &a[0] {
+        Value::Ref(r) => *r,
+        Value::Err(e) => return Err((*e).into()),
+        _ => return Err(ErrKind::Value.into()),
+    };
+    let mode = |v: Option<&Value>| -> R<(bool, bool)> {
+        let n = match v {
+            Some(Value::Empty) | None => 3,
+            Some(v) => cx.int(v)?,
+        };
+        if !(0..=3).contains(&n) {
+            return Err(ErrKind::Value.into());
+        }
+        Ok((n & 1 == 1, n & 2 == 2))
+    };
+    let (rows, cols) = (mode(a.get(1))?, mode(a.get(2))?);
+    let mut used: Option<Range> = None;
+    cx.eng.visit(area, &mut |r, c, v| {
+        if !matches!(v, Value::Empty) {
+            let u = used.get_or_insert(Range {
+                r1: r,
+                c1: c,
+                r2: r,
+                c2: c,
+            });
+            u.r1 = u.r1.min(r);
+            u.c1 = u.c1.min(c);
+            u.r2 = u.r2.max(r);
+            u.c2 = u.c2.max(c);
+        }
+        Ok(())
+    })?;
+    let Some(used) = used else {
+        return Err(ErrKind::Ref.into());
+    };
+    let full = area.range;
+    Ok(Value::Ref(AreaRef {
+        sheet: area.sheet,
+        range: Range {
+            r1: if rows.0 { used.r1 } else { full.r1 },
+            c1: if cols.0 { used.c1 } else { full.c1 },
+            r2: if rows.1 { used.r2 } else { full.r2 },
+            c2: if cols.1 { used.c2 } else { full.c2 },
+        },
+    }))
+}
+
 pub const FUNCS: &[FuncDef] = &[
     func("VLOOKUP", 3, 4, 0b1101, |cx, a| lookup_table(cx, a, true)),
     func("HLOOKUP", 3, 4, 0b1101, |cx, a| lookup_table(cx, a, false)),
@@ -496,6 +546,7 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func_a("INDEX", 2, 4, NONE, index),
     func_a("OFFSET", 3, 5, NONE, offset),
+    func_a("TRIMRANGE", 1, 3, NONE, trim_range),
     func_a("INDIRECT", 1, 2, NONE, |cx, a| {
         let text = cx.text(&a[0])?;
         if !opt_bool(cx, a.get(1), true)? {

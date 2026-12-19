@@ -86,6 +86,18 @@ impl Criteria {
         }
     }
 
+    /// Reads a condition of a database function. There a text without an
+    /// operator asks for what begins with it.
+    pub fn of_database(v: &Value) -> Self {
+        let mut c = Self::new(v);
+        if let (Value::Text(s), Op::Eq, Operand::Text(pattern)) = (v, c.op, &mut c.operand) {
+            if !s.starts_with('=') {
+                pattern.push('*');
+            }
+        }
+        c
+    }
+
     /// Whether a cell meets the condition.
     pub fn matches(&self, v: &Value) -> bool {
         let by_order = |o: Ordering| match self.op {

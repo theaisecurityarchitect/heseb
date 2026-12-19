@@ -1,6 +1,7 @@
 //! Counting, averages, spread, ranks and simple regression.
 
 use super::math::{aligned, matching};
+use super::special::{beta_shares, binomial_density, erfc, gamma_shares, poisson_density};
 use super::{ALL, FuncDef, MANY, NONE, func, func_a};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::R;
@@ -11,7 +12,7 @@ fn ok(n: f64) -> R<Value> {
     Ok(Value::Num(finite(n)?))
 }
 
-fn mean(v: &[f64]) -> f64 {
+pub fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
 }
 
@@ -20,7 +21,7 @@ fn devsq(v: &[f64]) -> f64 {
     v.iter().map(|x| (x - m) * (x - m)).sum()
 }
 
-fn variance(v: &[f64], sample: bool) -> Result<f64, ErrKind> {
+pub fn variance(v: &[f64], sample: bool) -> Result<f64, ErrKind> {
     let n = v.len();
     if n == 0 || (sample && n < 2) {
         return Err(ErrKind::Div0);
@@ -28,7 +29,7 @@ fn variance(v: &[f64], sample: bool) -> Result<f64, ErrKind> {
     Ok(devsq(v) / if sample { n - 1 } else { n } as f64)
 }
 
-fn sorted(mut v: Vec<f64>) -> Vec<f64> {
+pub fn sorted(mut v: Vec<f64>) -> Vec<f64> {
     v.sort_by(f64::total_cmp);
     v
 }
@@ -111,41 +112,12 @@ fn line(ys: &[f64], xs: &[f64]) -> Result<(f64, f64), ErrKind> {
 }
 
 /// The standard normal distribution.
-fn phi(x: f64) -> f64 {
+pub fn phi(x: f64) -> f64 {
     0.5 * erfc(-x / std::f64::consts::SQRT_2)
 }
 
-/// The complementary error function.
-fn erfc(x: f64) -> f64 {
-    let ax = x.abs();
-    let r = if ax < 2.0 {
-        // A series of positive terms, so nothing cancels:
-        // erf(x) = 2/sqrt(pi) * exp(-x*x) * sum of 2^n x^(2n+1) / (1*3*...*(2n+1)).
-        let mut term = ax;
-        let mut sum = ax;
-        let mut n = 0.0;
-        while term > sum * 1e-17 && n < 200.0 {
-            n += 1.0;
-            term *= 2.0 * ax * ax / (2.0 * n + 1.0);
-            sum += term;
-        }
-        1.0 - 2.0 / std::f64::consts::PI.sqrt() * (-ax * ax).exp() * sum
-    } else {
-        // A continued fraction, from the far end to the front:
-        // erfc(x) = exp(-x*x)/sqrt(pi) / (x + (1/2)/(x + 1/(x + (3/2)/(x + ...)))).
-        let mut f = ax;
-        let mut k = 80.0;
-        while k >= 1.0 {
-            f = ax + (k / 2.0) / f;
-            k -= 1.0;
-        }
-        (-ax * ax).exp() / std::f64::consts::PI.sqrt() / f
-    };
-    if x < 0.0 { 2.0 - r } else { r }
-}
-
 /// The inverse of the standard normal distribution.
-fn phi_inv(p: f64) -> Result<f64, ErrKind> {
+pub fn phi_inv(p: f64) -> Result<f64, ErrKind> {
     if p <= 0.0 || p >= 1.0 {
         return Err(ErrKind::Num);
     }
@@ -773,19 +745,14 @@ fn confidence(cx: &mut Cx, a: &[Value]) -> R<Value> {
 
 fn poisson(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let (x, m) = (cx.num(&a[0])?.trunc(), cx.num(&a[1])?);
-    if x < 0.0 || m < 0.0 || x > 1e6 {
+    if x < 0.0 || m < 0.0 {
         return Err(ErrKind::Num.into());
     }
-    let cumulative = cx.boolean(&a[2])?;
-    let mut term = (-m).exp();
-    let mut sum = term;
-    let mut k = 0.0;
-    while k < x {
-        k += 1.0;
-        term *= m / k;
-        sum += term;
-    }
-    ok(if cumulative { sum } else { term })
+    ok(if cx.boolean(&a[2])? {
+        gamma_shares(cx, x + 1.0, m)?.1
+    } else {
+        poisson_density(x, m)
+    })
 }
 
 fn expon(cx: &mut Cx, a: &[Value]) -> R<Value> {
@@ -806,35 +773,14 @@ fn binom(cx: &mut Cx, a: &[Value]) -> R<Value> {
         cx.num(&a[1])?.trunc(),
         cx.num(&a[2])?,
     );
-    if k < 0.0 || k > n || !(0.0..=1.0).contains(&p) || n > 1e6 {
+    if k < 0.0 || k > n || !(0.0..=1.0).contains(&p) {
         return Err(ErrKind::Num.into());
     }
-    let cumulative = cx.boolean(&a[3])?;
-    // Terms in logarithms, so that large counts neither overflow nor vanish.
-    let ln_term = |i: f64| -> f64 {
-        let mut c = 0.0;
-        let mut j = 0.0;
-        while j < i {
-            c += ((n - j) / (j + 1.0)).ln();
-            j += 1.0;
-        }
-        let lp = if i == 0.0 { 0.0 } else { i * p.ln() };
-        let lq = if n - i == 0.0 {
-            0.0
-        } else {
-            (n - i) * (1.0 - p).ln()
-        };
-        c + lp + lq
-    };
-    if !cumulative {
-        return ok(ln_term(k).exp());
-    }
-    cx.eng.tick((k as u64).saturating_mul(k as u64) / 2 + 1)?;
-    let mut sum = 0.0;
-    let mut i = 0.0;
-    while i <= k {
-        sum += ln_term(i).exp();
-        i += 1.0;
-    }
-    ok(sum.min(1.0))
+    ok(if !cx.boolean(&a[3])? {
+        binomial_density(k, n, p, 1.0 - p)
+    } else if k == n {
+        1.0
+    } else {
+        beta_shares(cx, k + 1.0, n - k, p, 1.0 - p)?.1
+    })
 }

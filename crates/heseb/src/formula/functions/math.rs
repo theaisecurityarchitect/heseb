@@ -960,6 +960,19 @@ pub const FUNCS: &[FuncDef] = &[
     func("RAND", 0, 0, ALL, |_, _| {
         Err(Stop::Unknown("RAND gives a new number every time".into()))
     }),
+    func_a("RANDARRAY", 0, 5, NONE, |_, _| {
+        Err(Stop::Unknown(
+            "RANDARRAY gives new numbers every time".into(),
+        ))
+    }),
+    func("PERCENTOF", 2, 2, NONE, |cx, a| {
+        let sum = |v: &[Value]| -> R<f64> { Ok(cx.numbers(v)?.iter().sum()) };
+        let (part, all) = (sum(&a[..1])?, sum(&a[1..])?);
+        if all == 0.0 {
+            return Err(ErrKind::Div0.into());
+        }
+        ok(part / all)
+    }),
     func("RANDBETWEEN", 2, 2, ALL, |_, _| {
         Err(Stop::Unknown(
             "RANDBETWEEN gives a new number every time".into(),

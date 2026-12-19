@@ -671,11 +671,11 @@ fn three_d_references() {
 #[test]
 fn unknown_functions_are_said() {
     let mut bk = Book::new();
-    bk.f("A1", "CONVERT(1,\"m\",\"ft\")")
+    bk.f("A1", "WEBSERVICE(\"x\")")
         .f("A2", "NOSUCHFUNCTION(1)")
         .calc();
     assert!(
-        matches!(&bk.eng.formulas[0].outcome, Outcome::Unknown(why) if why.contains("CONVERT"))
+        matches!(&bk.eng.formulas[0].outcome, Outcome::Unknown(why) if why.contains("WEBSERVICE"))
     );
     assert_eq!(bk.get("A2"), Value::Err(ErrKind::Name));
 }

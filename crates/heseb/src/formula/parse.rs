@@ -342,8 +342,23 @@ pub fn parse(src: &str) -> Result<Expr, ParseError> {
         toks,
         i: 0,
         depth: 0,
+        applied: 0,
+        handed_over: false,
     };
-    let e = p.expr(0).map_err(shift)?;
+    let mut e = p.expr(0).map_err(shift)?;
+    if p.handed_over {
+        // `SUM` handed over is the function, unless LET or LAMBDA gave that
+        // name to something else.
+        let mut bound: Vec<String> = Vec::new();
+        e.walk(|e| bound.extend(bound_names(e).map(str::to_ascii_uppercase)));
+        e.walk_mut(&mut |e| {
+            if let Expr::Func(n) = e {
+                if bound.contains(n) {
+                    *e = Expr::Name(std::mem::take(n));
+                }
+            }
+        });
+    }
     p.skip_space();
     match &p.toks[p.i].tok {
         Tok::End => Ok(e),
@@ -395,6 +410,66 @@ struct Parser {
     toks: Vec<Lexed>,
     i: usize,
     depth: usize,
+    /// How many results were called like functions.
+    applied: usize,
+    /// Whether a function was handed over by its name.
+    handed_over: bool,
+}
+
+/// The names `LET` and `LAMBDA` give to values, for a call of one of them.
+pub fn bound_names(e: &Expr) -> impl Iterator<Item = &str> {
+    let (args, step): (&[Expr], usize) = match e {
+        Expr::Call(name, args) if name.eq_ignore_ascii_case("LET") => (args, 2),
+        Expr::Call(name, args) if name.eq_ignore_ascii_case("LAMBDA") => (args, 1),
+        _ => (&[], 1),
+    };
+    args[..args.len().saturating_sub(1)]
+        .iter()
+        .step_by(step)
+        .filter_map(|a| match a {
+            Expr::Name(n) | Expr::Optional(n) => Some(n.as_str()),
+            _ => None,
+        })
+}
+
+/// Turns the names of functions into those functions, where a function is
+/// expected.
+fn hand_over(e: &mut Expr) -> bool {
+    match e {
+        Expr::Name(n) => {
+            let upper = n.to_ascii_uppercase();
+            let known = super::functions::lookup(&upper).is_some();
+            if known {
+                *e = Expr::Func(upper);
+            }
+            known
+        }
+        // Several at once, as GROUPBY takes them.
+        Expr::Call(name, args) if matches!(name.as_str(), "HSTACK" | "VSTACK") => {
+            let mut any = false;
+            for a in args {
+                if matches!(a, Expr::Name(_)) {
+                    any |= hand_over(a);
+                }
+            }
+            any
+        }
+        _ => false,
+    }
+}
+
+/// Whether what an expression gives may be a function to call.
+fn gives_function(e: &Expr) -> bool {
+    match e.unparen() {
+        Expr::Apply(..) => true,
+        Expr::Call(name, _) => {
+            matches!(
+                name.as_str(),
+                "LAMBDA" | "LET" | "IF" | "IFS" | "CHOOSE" | "SWITCH"
+            ) || super::functions::lookup(name).is_none()
+        }
+        _ => false,
+    }
 }
 
 impl Parser {
@@ -588,6 +663,20 @@ impl Parser {
 
     fn postfix(&mut self) -> Result<Expr, ParseError> {
         let mut e = self.primary()?;
+        while *self.raw(0) == Tok::LParen && gives_function(&e) {
+            let pos = self.pos();
+            self.i += 1;
+            self.applied += 1;
+            if self.applied > MAX_NESTING {
+                return Err(ParseError::new(
+                    pos,
+                    format!("more than {MAX_NESTING} results are called like functions"),
+                ));
+            }
+            self.enter()?;
+            let args = self.args("it", pos)?;
+            e = Expr::Apply(Box::new(e), args);
+        }
         if *self.raw(0) == Tok::Hash {
             self.i += 1;
             e = Expr::Unary(UnOp::Spill, Box::new(e));
@@ -763,6 +852,14 @@ impl Parser {
         if let Some(e) = self.area(&id, None) {
             return Ok(e);
         }
+        // A function handed over as a value, as a file writes it.
+        if let Some(n) = id
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("_xleta."))
+            .and_then(|_| id.get(7..))
+        {
+            return Ok(Expr::Func(n.to_ascii_uppercase()));
+        }
         if id.contains('$') {
             return Err(
                 ParseError::new(pos, format!("\"{id}\" is not a cell reference"))
@@ -910,11 +1007,52 @@ impl Parser {
         } else {
             name.to_ascii_uppercase()
         };
+        let mut args = self.args(&name, pos)?;
+        let takes_function = match name.as_str() {
+            "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" => {
+                args.len().checked_sub(1)
+            }
+            "GROUPBY" => Some(2),
+            "PIVOTBY" => Some(3),
+            _ => None,
+        };
+        if let Some(a) = takes_function.and_then(|i| args.get_mut(i)) {
+            self.handed_over |= hand_over(a);
+        }
+        if name == "LAMBDA" {
+            let last = args.len().saturating_sub(1);
+            for a in &mut args[..last] {
+                let optional = match a {
+                    // `[y]` reads like a column of the table at hand.
+                    Expr::Table(t) if t.table.is_empty() && t.items.is_empty() => {
+                        match &t.columns {
+                            Some((a, b)) if a == b && is_plain_name(a) => Some(a.clone()),
+                            _ => None,
+                        }
+                    }
+                    Expr::Name(n) => n
+                        .get(..6)
+                        .filter(|p| p.eq_ignore_ascii_case("_xlop."))
+                        .and_then(|_| n.get(6..))
+                        .filter(|n| is_plain_name(n))
+                        .map(str::to_owned),
+                    _ => None,
+                };
+                if let Some(n) = optional {
+                    *a = Expr::Optional(n);
+                }
+            }
+        }
+        Ok(Expr::Call(name, args))
+    }
+
+    /// The arguments of a call, behind its opening parenthesis.
+    fn args(&mut self, name: &str, pos: usize) -> Result<Vec<Expr>, ParseError> {
         let mut args = Vec::new();
         if *self.peek() == Tok::RParen {
             self.next();
             self.depth -= 1;
-            return Ok(Expr::Call(name, args));
+            return Ok(args);
         }
         loop {
             if matches!(self.peek(), Tok::Comma | Tok::RParen) {
@@ -952,8 +1090,18 @@ impl Parser {
             }
         }
         self.depth -= 1;
-        Ok(Expr::Call(name, args))
+        Ok(args)
     }
+}
+
+/// Whether a text can be the name of a parameter: a word that is neither a
+/// cell nor a number.
+fn is_plain_name(s: &str) -> bool {
+    s.chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !matches!(parse_cell_prefix(s), Some((_, "")))
 }
 
 fn external(pos: usize) -> ParseError {

@@ -210,9 +210,22 @@ not need each other in a circle. Any of these is an error.
 Every formula is then calculated, and the result is stored with it, so that
 programs that show a workbook without calculating show the right values. A
 result that is an error value, such as `#DIV/0!`, is reported as a warning
-with its cell. What Heseb cannot calculate (a few rarely used functions,
-`RAND()`, and `TODAY()` without `now`) is reported as a warning too and left
-to Excel, which calculates everything again when it opens the file.
+with its cell. What Heseb cannot calculate is reported as a warning too and
+left to Excel, which calculates everything again when it opens the file:
+
+- `RAND`, `RANDBETWEEN`, `RANDARRAY`, and `TODAY` and `NOW` without `now`
+- functions that ask a server or read something outside the cells: the
+  `CUBE…` functions, `WEBSERVICE`, `IMAGE`, `STOCKHISTORY`, `RTD`,
+  `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, `CELL`, `GETPIVOTDATA`
+- `GROUPBY`, `PIVOTBY`, the `REGEX…` and `FORECAST.ETS…` functions,
+  `ODDFPRICE`, `ODDFYIELD`, `FILTERXML`, `EUROCONVERT`, and the functions for
+  Japanese and Thai text
+- `VDB` from the middle of a period, `CONVERT` with the units `u` and `eV`,
+  and `LINEST` and its relatives when the variables depend on each other
+
+A `LAMBDA` can be called at once, `LAMBDA(x,x+1)(5)`, can have parameters
+that may be left out, `LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))`, and functions
+that take a `LAMBDA` also take the name of a function, `BYROW(B2:D9,SUM)`.
 
 Formulas can refer to cells and ranges (`B2`, `$B$2`, `B2:C9`, `B:B`), other
 sheets (`Data!B2`, `'My sheet'!B2`, `Jan:Dec!B2`), names, and tables

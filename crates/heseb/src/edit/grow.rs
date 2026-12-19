@@ -341,7 +341,10 @@ fn alike(a: &Expr, b: &Expr) -> Option<Vec<Area>> {
                     && p.area.range.c1 == q.area.range.c1
                     && p.area.range.c2 == q.area.range.c2
             }
-            (Expr::Name(p), Expr::Name(q)) => p == q,
+            (Expr::Name(p), Expr::Name(q))
+            | (Expr::Optional(p), Expr::Optional(q))
+            | (Expr::Func(p), Expr::Func(q)) => p == q,
+            (Expr::Apply(_, m), Expr::Apply(_, n)) => m.len() == n.len(),
             (Expr::Table(p), Expr::Table(q)) => p == q,
             (Expr::Unary(p, _), Expr::Unary(q, _)) => p == q,
             (Expr::Binary(p, ..), Expr::Binary(q, ..)) => p == q,

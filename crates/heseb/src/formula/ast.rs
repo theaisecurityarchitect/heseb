@@ -387,8 +387,14 @@ pub enum Expr {
     Unary(UnOp, Box<Expr>),
     /// An operator with two operands.
     Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// A parameter of a `LAMBDA` that may be left out, written `[name]`.
+    Optional(String),
+    /// A function handed over as a value, as `SUM` in `BYROW(A1:C9,SUM)`.
+    Func(String),
     /// A function call.
     Call(String, Vec<Expr>),
+    /// A call of what another expression gives, as in `LAMBDA(x,x+1)(5)`.
+    Apply(Box<Expr>, Vec<Expr>),
     /// A constant array, `{1,2;3,4}`, by rows.
     Array(Vec<Vec<Expr>>),
     /// An expression in parentheses.
@@ -414,7 +420,10 @@ impl Clone for Expr {
             Self::Ref(r) => Self::Ref(r.clone()),
             Self::Name(n) => Self::Name(n.clone()),
             Self::Table(t) => Self::Table(t.clone()),
+            Self::Optional(n) => Self::Optional(n.clone()),
+            Self::Func(n) => Self::Func(n.clone()),
             Self::Call(n, args) => Self::Call(n.clone(), args.clone()),
+            Self::Apply(f, args) => Self::Apply(f.clone(), args.clone()),
             Self::Array(rows) => Self::Array(rows.clone()),
             // The others are on the left side, which ended here.
             _ => Self::Missing,
@@ -436,7 +445,10 @@ impl PartialEq for Expr {
         while let Some(pair) = stack.pop() {
             let same = match pair {
                 (Self::Num(a), Self::Num(b)) => a == b,
-                (Self::Str(a), Self::Str(b)) | (Self::Name(a), Self::Name(b)) => a == b,
+                (Self::Str(a), Self::Str(b))
+                | (Self::Name(a), Self::Name(b))
+                | (Self::Optional(a), Self::Optional(b))
+                | (Self::Func(a), Self::Func(b)) => a == b,
                 (Self::Bool(a), Self::Bool(b)) => a == b,
                 (Self::Error(a), Self::Error(b)) => a == b,
                 (Self::Missing, Self::Missing) => true,
@@ -458,6 +470,11 @@ impl PartialEq for Expr {
                 (Self::Call(n, a), Self::Call(m, b)) => {
                     stack.extend(a.iter().zip(b));
                     n == m && a.len() == b.len()
+                }
+                (Self::Apply(f, a), Self::Apply(g, b)) => {
+                    stack.push((f, g));
+                    stack.extend(a.iter().zip(b));
+                    a.len() == b.len()
                 }
                 (Self::Array(a), Self::Array(b)) => {
                     stack.extend(a.iter().flatten().zip(b.iter().flatten()));
@@ -487,6 +504,10 @@ impl Expr {
                     stack.push(a);
                 }
                 Self::Call(_, args) => stack.extend(args.iter().rev()),
+                Self::Apply(a, args) => {
+                    stack.extend(args.iter().rev());
+                    stack.push(a);
+                }
                 Self::Array(rows) => stack.extend(rows.iter().flatten().rev()),
                 _ => {}
             }
@@ -505,6 +526,10 @@ impl Expr {
                     stack.push(a);
                 }
                 Self::Call(_, args) => stack.extend(args.iter_mut().rev()),
+                Self::Apply(a, args) => {
+                    stack.extend(args.iter_mut().rev());
+                    stack.push(a);
+                }
                 Self::Array(rows) => stack.extend(rows.iter_mut().flatten().rev()),
                 _ => {}
             }
@@ -599,6 +624,31 @@ impl Printer<'_> {
                     None => out.push_str(n),
                 }
             }
+            Expr::Optional(n) => {
+                if self.dialect == Dialect::File {
+                    out.push_str("_xlop.");
+                    out.push_str(n);
+                } else {
+                    let _ = write!(out, "[{n}]");
+                }
+            }
+            Expr::Func(n) => {
+                if self.dialect == Dialect::File {
+                    out.push_str("_xleta.");
+                }
+                out.push_str(n);
+            }
+            Expr::Apply(f, args) => {
+                self.expr(f, out, scopes);
+                out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    self.expr(a, out, scopes);
+                }
+                out.push(')');
+            }
             Expr::Table(t) => self.table(t, out),
             Expr::Unary(op, a) => match op {
                 UnOp::Neg => {
@@ -681,7 +731,7 @@ impl Printer<'_> {
                             _ => i + 1 < args.len(),
                         };
                     if is_binder {
-                        if let Expr::Name(n) = a {
+                        if let Expr::Name(n) | Expr::Optional(n) = a {
                             scopes.push(n.clone());
                         }
                     }

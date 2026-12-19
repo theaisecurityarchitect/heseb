@@ -245,7 +245,8 @@ fn wrap(cx: &mut Cx, a: &[Value], by_rows: bool) -> R<Value> {
     if n < 1 {
         return Err(ErrKind::Num.into());
     }
-    let n = n as usize;
+    // One line that is not full is handed back as it is, not filled up.
+    let n = (n as usize).min(arr.data.len());
     let pad = match a.get(2) {
         Some(v) => cx.scalar(v)?,
         None => Value::Err(ErrKind::NA),

@@ -29,6 +29,7 @@ use crate::formula::check::{check, sound};
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
+use crate::formula::parse::bound_names;
 use crate::formula::{Value, parse};
 use crate::model::DataSet;
 use crate::object;
@@ -736,7 +737,12 @@ impl Work<'_, '_> {
                 let mut bytes = 0usize;
                 e.walk(|e| {
                     bytes += std::mem::size_of::<Expr>() + 16;
-                    if let Expr::Str(s) | Expr::Name(s) | Expr::Call(s, _) = e {
+                    if let Expr::Str(s)
+                    | Expr::Name(s)
+                    | Expr::Optional(s)
+                    | Expr::Func(s)
+                    | Expr::Call(s, _) = e
+                    {
                         bytes += s.len();
                     }
                 });
@@ -1336,6 +1342,7 @@ impl Reach<'_> {
             let mut inner: HashSet<String> = HashSet::new();
             e.walk(|e| {
                 nodes += 1;
+                inner.extend(bound_names(e).map(str::to_lowercase));
                 match e {
                     Expr::Ref(r) => {
                         let s = match &r.sheet {
@@ -1363,6 +1370,12 @@ impl Reach<'_> {
                             _ => ok = false,
                         }
                     }
+                    Expr::Func(name)
+                        if matches!(name.as_str(), "INDIRECT" | "OFFSET" | "CELL" | "INFO")
+                            || clock && matches!(name.as_str(), "TODAY" | "NOW") =>
+                    {
+                        ok = false;
+                    }
                     // What these read is decided while they are calculated.
                     Expr::Binary(BinOp::Range, ..) | Expr::Unary(UnOp::Spill, _) => ok = false,
                     Expr::Call(name, args) => {
@@ -1382,17 +1395,6 @@ impl Reach<'_> {
                                         (Expr::Table(_), Expr::Table(_)) => true,
                                         _ => false,
                                     };
-                                }
-                            }
-                            "LET" | "LAMBDA" => {
-                                // LET names every second argument but the
-                                // last, LAMBDA every one but the last.
-                                let step = if upper == "LET" { 2 } else { 1 };
-                                let last = args.len().saturating_sub(1);
-                                for a in args[..last].iter().step_by(step) {
-                                    if let Expr::Name(n) = a {
-                                        inner.insert(n.to_lowercase());
-                                    }
                                 }
                             }
                             // A name can hold a function.

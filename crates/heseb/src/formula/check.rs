@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use super::ast::{ErrKind, Expr, SheetRef, TableItem};
 use super::engine::Engine;
 use super::functions;
+use super::parse::bound_names;
 use crate::addr::CellRef;
 use crate::decode::closest;
 
@@ -55,27 +56,7 @@ fn look(
     // Names bound by LET and LAMBDA anywhere in the formula.
     let mut bound: HashSet<String> = HashSet::new();
     expr.walk(|e| {
-        if let Expr::Call(name, args) = e {
-            match name.as_str() {
-                "LET" => {
-                    for pair in args.chunks(2) {
-                        if pair.len() == 2 {
-                            if let Expr::Name(n) = &pair[0] {
-                                bound.insert(n.to_ascii_lowercase());
-                            }
-                        }
-                    }
-                }
-                "LAMBDA" => {
-                    for p in &args[..args.len().saturating_sub(1)] {
-                        if let Expr::Name(n) = p {
-                            bound.insert(n.to_ascii_lowercase());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        bound.extend(bound_names(e).map(str::to_ascii_lowercase));
     });
     let is_bound = |n: &str| !bound.is_empty() && bound.contains(&n.to_ascii_lowercase());
     let sheet_names: Vec<&str> = if hints {
@@ -213,6 +194,10 @@ fn look(
                 }
             }
         }
+        Expr::Func(name) if functions::lookup(name).is_none() => out.push(finding(
+            format!("{name} is not a function Excel knows"),
+            None,
+        )),
         Expr::Call(name, args) => {
             if is_bound(name) {
                 return;
@@ -259,6 +244,16 @@ fn look(
                             out.push(finding(
                                 "in LET, each value needs a name in front of it that is not a cell reference".into(),
                                 None,
+                            ));
+                        }
+                    }
+                }
+                "LAMBDA" => {
+                    for p in &args[..n.saturating_sub(1)] {
+                        if !matches!(p, Expr::Name(_) | Expr::Optional(_)) {
+                            out.push(finding(
+                                "in LAMBDA, each argument but the last is a name that is not a cell reference".into(),
+                                Some("write LAMBDA(x,x+1), and [x] for one that may be left out".into()),
                             ));
                         }
                     }

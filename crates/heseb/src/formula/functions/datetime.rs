@@ -38,7 +38,7 @@ fn hms(cx: &Cx, v: &Value) -> R<(u32, u32, u32)> {
 }
 
 /// The day a number of months after a date, kept inside the month.
-fn add_months(serial: f64, months: i64, to_end: bool) -> Result<f64, ErrKind> {
+pub fn add_months(serial: f64, months: i64, to_end: bool) -> Result<f64, ErrKind> {
     let (y, m, d) = ymd_from_serial(serial).ok_or(ErrKind::Num)?;
     let total = y * 12 + i64::from(m) - 1 + months;
     let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
@@ -144,7 +144,7 @@ fn work_day(cx: &Cx, start: f64, days: i64, free: &[bool; 7], holidays: &[f64]) 
     Ok(d)
 }
 
-fn days360(start: f64, end: f64, european: bool) -> Result<f64, ErrKind> {
+pub fn days360(start: f64, end: f64, european: bool) -> Result<f64, ErrKind> {
     let (y1, m1, mut d1) = ymd_from_serial(start).ok_or(ErrKind::Num)?;
     let (y2, m2, mut d2) = ymd_from_serial(end).ok_or(ErrKind::Num)?;
     if european {
@@ -172,7 +172,7 @@ fn days360(start: f64, end: f64, european: bool) -> Result<f64, ErrKind> {
     )
 }
 
-fn year_frac(start: f64, end: f64, basis: i64) -> Result<f64, ErrKind> {
+pub fn year_frac(start: f64, end: f64, basis: i64) -> Result<f64, ErrKind> {
     let (a, b) = if start <= end {
         (start, end)
     } else {

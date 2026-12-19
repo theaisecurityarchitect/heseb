@@ -85,8 +85,8 @@ impl Array {
 /// A function made with `LAMBDA`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lambda {
-    /// The names of the parameters.
-    pub params: Vec<String>,
+    /// The names of the parameters, and whether each may be left out.
+    pub params: Vec<(String, bool)>,
     /// What it calculates.
     pub body: Arc<Expr>,
     /// The names that were bound where it was made.
