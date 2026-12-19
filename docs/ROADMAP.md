@@ -14,7 +14,8 @@ An item is ticked when it works, is tested and is documented.
 - [ ] Files open without a repair message in Excel, LibreOffice and Numbers (so far only checked by reading the files back and in Quick Look)
 - [x] Rows of tables from JSON data handed over by the caller, for new and for existing workbooks
 - [ ] The same from CSV
-- [ ] Large tables written in a stream with little memory (so far a cell needs about 800 bytes, half a million rows of five columns 2 GB)
+- [x] Large sheets written without a second copy of their cells: half a million rows of five columns take 415 MB at the most (about 170 bytes a cell), with a formula in every row 880 MB
+- [ ] Input read in a stream, for tables beyond 64 MB of JSON
 
 ## 2. Cells
 - [x] Text, numbers, dates, times, durations, booleans, errors, links, rich text

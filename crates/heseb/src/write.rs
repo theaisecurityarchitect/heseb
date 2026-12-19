@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+mod bulk;
 mod comments;
 mod post;
 
@@ -557,6 +558,7 @@ impl Places {
 
 struct Writer<'a> {
     plan: &'a Plan,
+    bulk: &'a bulk::Bulk,
     formats: Formats<'a>,
 }
 
@@ -993,7 +995,7 @@ impl Writer<'_> {
         // their ranges with zeros, which the values then replace.
         for (&(r, c), cell) in &s.cells {
             if let Content::Formula(f) = &cell.content {
-                if f.dynamic {
+                if f.dynamic && !self.bulk.has(si, r) {
                     let c16 = c as u16;
                     let range = f.spill.unwrap_or(Range {
                         r1: r,
@@ -1016,6 +1018,9 @@ impl Writer<'_> {
             }
         }
         for (&(r, c), cell) in &s.cells {
+            if self.bulk.has(si, r) {
+                continue;
+            }
             let c16 = c as u16;
             let link = cell.extra.as_ref().and_then(|e| e.link.as_ref());
             if let Some(l) = link {
@@ -1401,11 +1406,18 @@ fn text_box(theme: &PlanTheme, t: &PlanTextBox) -> xl::Shape {
 
 /// Writes the plan as the bytes of an XLSX file.
 pub fn write(plan: &Plan) -> Result<Vec<u8>, String> {
-    let bytes = write_inner(plan).map_err(|e| e.to_string())?;
-    post::finish(plan, bytes)
+    // Should the writer ever change its form, it writes everything itself.
+    write_from(plan, bulk::LARGE).or_else(|_| write_from(plan, usize::MAX))
 }
 
-fn write_inner(plan: &Plan) -> R<Vec<u8>> {
+/// Writes the workbook. Sheets with that many cells are large.
+fn write_from(plan: &Plan, large: usize) -> Result<Vec<u8>, String> {
+    let bulk = bulk::Bulk::new(plan, large);
+    let bytes = write_inner(plan, &bulk).map_err(|e| e.to_string())?;
+    post::finish(plan, bytes, &bulk)
+}
+
+fn write_inner(plan: &Plan, bulk: &bulk::Bulk) -> R<Vec<u8>> {
     let mut wb = xl::Workbook::new();
     let info = &plan.info;
     let serial = plan.created.unwrap_or(FIXED_CREATED);
@@ -1460,6 +1472,7 @@ fn write_inner(plan: &Plan) -> R<Vec<u8>> {
     }
     let mut w = Writer {
         plan,
+        bulk,
         formats: Formats {
             plan,
             made: HashMap::new(),

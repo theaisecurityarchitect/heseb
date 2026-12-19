@@ -60,7 +60,7 @@ pub struct SheetData {
     /// The name of the sheet.
     pub name: String,
     /// Cells by column, then by row.
-    cols: BTreeMap<u32, BTreeMap<u32, Slot>>,
+    cols: BTreeMap<u32, crate::sorted::Sorted<u32, Slot>>,
     /// The number of rows in use.
     pub used_rows: u32,
     /// The number of columns in use.

@@ -13,6 +13,7 @@ pub mod formula;
 pub mod model;
 pub mod numfmt;
 pub mod package;
+pub mod sorted;
 mod steps;
 pub mod style;
 pub mod write;

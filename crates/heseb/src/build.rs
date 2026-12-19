@@ -411,7 +411,7 @@ pub struct PlanSheet {
     /// The name.
     pub name: String,
     /// The cells by row and column, from 0.
-    pub cells: BTreeMap<(u32, u32), PlanCell>,
+    pub cells: crate::sorted::Sorted<(u32, u32), PlanCell>,
     /// The columns that differ from the default.
     pub columns: BTreeMap<u32, PlanColumn>,
     /// The rows that differ from the default.

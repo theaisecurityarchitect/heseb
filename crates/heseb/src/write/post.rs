@@ -884,7 +884,11 @@ fn results(xml: &str) -> String {
 }
 
 /// Adds to the written file what the writer left out.
-pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+pub(super) fn finish(
+    plan: &Plan,
+    bytes: Vec<u8>,
+    bulk: &super::bulk::Bulk,
+) -> Result<Vec<u8>, String> {
     let splits = plan.sheets.iter().any(|s| s.split != Default::default());
     let tables = plan
         .sheets
@@ -904,8 +908,8 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .any(|p| p.body.is_some());
     let comments = super::comments::any(plan);
     let marks = plan.sheets.iter().any(has_marks);
-    if !(plan.theme.is_set() || splits || tables || charts || shapes || pivots || comments || marks)
-    {
+    let more = plan.theme.is_set() || splits || tables || charts || shapes;
+    if !(more || pivots || comments || marks || bulk.any()) {
         return Ok(bytes);
     }
     // The file is our own; it may be as large as it came out.
@@ -920,6 +924,9 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         let part = "xl/theme/theme1.xml";
         let xml = theme(&plan.theme, pkg.read_text(part)?)?;
         pkg.write(part, xml.into_bytes());
+    }
+    if bulk.any() {
+        bulk.put(plan, &mut pkg)?;
     }
     for (i, s) in plan.sheets.iter().enumerate() {
         if has_marks(s) {
