@@ -32,8 +32,9 @@ fn headers(cx: &Cx, table: &Array) -> R<HashMap<String, usize>> {
 /// The values of the field in the rows that meet the conditions. Without a
 /// field, `TRUE` for each such row.
 fn chosen(cx: &Cx, a: &[Value]) -> R<Vec<Value>> {
-    let table: Arc<Array> = cx.array(&a[0])?;
-    let conditions: Arc<Array> = cx.array(&a[2])?;
+    let table: Arc<Array> = cx.long(&a[0])?;
+    // An empty row among them, however many there are, lets all through.
+    let conditions: Arc<Array> = cx.long(&a[2])?;
     let names = headers(cx, &table)?;
     let column = match cx.scalar(&a[1])? {
         Value::Empty => None,
@@ -51,7 +52,7 @@ fn chosen(cx: &Cx, a: &[Value]) -> R<Vec<Value>> {
         }
     };
     // Each row of conditions is one way to be chosen; all in it must hold.
-    if conditions.rows < 2 {
+    if conditions.height() < 2 {
         return Err(ErrKind::Value.into());
     }
     let mut ways: Vec<Vec<(usize, Criteria)>> = Vec::new();
@@ -85,7 +86,12 @@ fn chosen(cx: &Cx, a: &[Value]) -> R<Vec<Value>> {
         let fits = ways.iter().any(|w| w.iter().all(&mut holds));
         cx.eng.tick(work)?;
         if fits {
-            out.push(column.map_or(Value::Bool(true), |c| table.get(r, c).clone()));
+            let v = column.map_or(Value::Bool(true), |c| table.get(r, c).clone());
+            if r + 1 == table.rows && table.more > 0 {
+                cx.eng.tick(table.more as u64)?;
+                out.extend(std::iter::repeat_n(v.clone(), table.more));
+            }
+            out.push(v);
         }
     }
     Ok(out)

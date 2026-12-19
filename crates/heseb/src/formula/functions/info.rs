@@ -2,6 +2,7 @@
 //! their arguments.
 
 use super::{ALL, FuncDef, MANY, NONE, func, func_e};
+use crate::addr::CellRef;
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::R;
 use crate::formula::eval::{Cx, to_bool};
@@ -78,11 +79,10 @@ pub const FUNCS: &[FuncDef] = &[
         Ok(Value::Bool(matches!(a[0], Value::Ref(_) | Value::Refs(_))))
     }),
     func_e("ISFORMULA", 1, 1, NONE, |cx, a| match &a[0] {
-        Value::Ref(r) => Ok(Value::Bool(
-            cx.eng.sheets[r.sheet as usize]
-                .slot(r.range.r1, r.range.c1)
-                .is_some_and(|s| s.formula.is_some()),
-        )),
+        Value::Ref(r) => {
+            let first = CellRef::new(r.range.r1, r.range.c1);
+            Ok(Value::Bool(cx.eng.formula_at(r.sheet, first)?.is_some()))
+        }
         Value::Err(e) => Ok(Value::Err(*e)),
         _ => Err(ErrKind::Value.into()),
     }),

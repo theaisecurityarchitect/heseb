@@ -33,6 +33,9 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+/// How many days later a count from 1904 begins.
+pub const FROM_1904: f64 = 1462.0;
+
 const EPOCH_1900: i64 = -25_569; // 1899-12-30 as days from 1970-01-01
 
 /// Whether a year is a leap year.
@@ -55,8 +58,20 @@ pub const fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
+thread_local! {
+    /// Whether a day was turned into its number or back.
+    static USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a day was turned into its number or back since this was asked
+/// last.
+pub fn take_used() -> bool {
+    USED.replace(false)
+}
+
 /// The serial number of a real date. `None` before 1900 or after 9999.
 pub fn serial_from_ymd(y: i64, m: u32, d: u32) -> Option<f64> {
+    USED.set(true);
     if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
         return None;
     }
@@ -85,6 +100,13 @@ pub fn serial_from_loose(y: i64, m: i64, d: i64) -> Option<f64> {
 /// The year, month and day of a serial number. Day 60 gives 29 February
 /// 1900, as Excel shows it, and day 0 gives 0 January 1900.
 pub fn ymd_from_serial(serial: f64) -> Option<(i64, u32, u32)> {
+    USED.set(true);
+    shown_day(serial)
+}
+
+/// The same for showing a day, when the caller minds from where days are
+/// counted.
+pub fn shown_day(serial: f64) -> Option<(i64, u32, u32)> {
     if !(0.0..MAX_SERIAL + 1.0).contains(&serial) {
         return None;
     }
@@ -101,6 +123,12 @@ pub fn ymd_from_serial(serial: f64) -> Option<(i64, u32, u32)> {
 
 /// The day of the week of a serial number: 0 is Sunday.
 pub fn weekday(serial: f64) -> u32 {
+    USED.set(true);
+    shown_weekday(serial)
+}
+
+/// The same for showing a day.
+pub fn shown_weekday(serial: f64) -> u32 {
     // Serial 1 is shown as a Sunday, as Excel does.
     ((serial.floor() as i64 + 6).rem_euclid(7)) as u32
 }

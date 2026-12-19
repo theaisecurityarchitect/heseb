@@ -208,7 +208,7 @@ impl Function {
             args.push(whole.clone());
         }
         let v = cx.apply_lambda(&self.call, args)?;
-        if matches!(&v, Value::Array(a) if a.data.len() > 1) {
+        if matches!(&v, Value::Array(a) if a.several()) {
             return Err(open_question("for a function that gives several values"));
         }
         single(cx, v)
@@ -301,6 +301,7 @@ fn finish(rows: Vec<Vec<Value>>) -> Value {
         rows: rows.len(),
         cols: rows[0].len(),
         data: rows.into_iter().flatten().collect(),
+        more: 0,
     }
     .into_value()
 }

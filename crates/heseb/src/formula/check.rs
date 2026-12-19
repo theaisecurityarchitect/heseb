@@ -535,7 +535,8 @@ fn look(
                 Some("join shorter texts with &, or put the text into a cell".into()),
             ));
         }
-        Expr::Error(ErrKind::Ref) => out.push(finding(
+        // In a stored formula it is the error it says.
+        Expr::Error(ErrKind::Ref) if hints => out.push(finding(
             "the formula holds #REF!, a reference to something that is gone".into(),
             None,
         )),

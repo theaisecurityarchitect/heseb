@@ -9,6 +9,7 @@ use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::Cx;
 use crate::formula::value::Value;
+use crate::formula::written::{self, Written};
 
 fn ok(n: f64) -> R<Value> {
     Ok(Value::Num(n))
@@ -232,23 +233,22 @@ fn iso_week(serial: f64) -> Result<f64, ErrKind> {
     Ok(((thursday - jan1) / 7.0).floor() + 1.0)
 }
 
-fn parse_date_text(s: &str) -> Option<f64> {
-    if let Some(n) = date::parse_iso(s) {
-        return Some(n);
+/// The month and the day of a text such as `March 1`. Excel adds this year,
+/// which changes neither.
+fn without_year(v: &Value) -> Option<(u32, u32)> {
+    match v {
+        Value::Text(s) => written::month_and_day(s),
+        _ => None,
     }
-    // Month, day and year with slashes, as Excel reads it in English.
-    let mut it = s.trim().split('/');
-    let (m, d, y) = (it.next()?, it.next()?, it.next()?);
-    if it.next().is_some() {
-        return None;
+}
+
+/// The date and the time that a text says.
+fn written(s: &str) -> R<f64> {
+    match written::read(s) {
+        Written::Is(n) => Ok(n),
+        Written::No => Err(ErrKind::Value.into()),
+        Written::Unsure => Err(super::open_question("for a date written like this")),
     }
-    let y: i64 = y.trim().parse().ok()?;
-    let y = match y {
-        0..=29 => y + 2000,
-        30..=99 => y + 1900,
-        _ => y,
-    };
-    serial_from_ymd(y, m.trim().parse().ok()?, d.trim().parse().ok()?)
 }
 
 pub const FUNCS: &[FuncDef] = &[
@@ -271,8 +271,18 @@ pub const FUNCS: &[FuncDef] = &[
         ok((secs % 86_400) as f64 / 86_400.0)
     }),
     func("YEAR", 1, 1, ALL, |cx, a| ok(ymd(cx, &a[0])?.0 as f64)),
-    func("MONTH", 1, 1, ALL, |cx, a| ok(f64::from(ymd(cx, &a[0])?.1))),
-    func("DAY", 1, 1, ALL, |cx, a| ok(f64::from(ymd(cx, &a[0])?.2))),
+    func("MONTH", 1, 1, ALL, |cx, a| {
+        ok(f64::from(match without_year(&a[0]) {
+            Some((m, _)) => m,
+            None => ymd(cx, &a[0])?.1,
+        }))
+    }),
+    func("DAY", 1, 1, ALL, |cx, a| {
+        ok(f64::from(match without_year(&a[0]) {
+            Some((_, d)) => d,
+            None => ymd(cx, &a[0])?.2,
+        }))
+    }),
     func("HOUR", 1, 1, ALL, |cx, a| ok(f64::from(hms(cx, &a[0])?.0))),
     func("MINUTE", 1, 1, ALL, |cx, a| {
         ok(f64::from(hms(cx, &a[0])?.1))
@@ -431,11 +441,11 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("DATEVALUE", 1, 1, ALL, |cx, a| {
         let s = cx.text(&a[0])?;
-        ok(parse_date_text(&s).ok_or(ErrKind::Value)?.floor())
+        ok(written(&s)?.floor())
     }),
     func("TIMEVALUE", 1, 1, ALL, |cx, a| {
         let s = cx.text(&a[0])?;
-        let n = date::parse_iso(&s).ok_or(ErrKind::Value)?;
+        let n = written(&s)?;
         ok(n - n.floor())
     }),
 ];

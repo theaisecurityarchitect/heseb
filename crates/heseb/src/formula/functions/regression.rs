@@ -264,6 +264,7 @@ fn estimate(cx: &mut Cx, a: &[Value], logarithms: bool) -> R<Value> {
             rows: 1,
             cols: k + 1,
             data,
+            more: 0,
         }
         .into_value());
     }
@@ -308,6 +309,7 @@ fn estimate(cx: &mut Cx, a: &[Value], logarithms: bool) -> R<Value> {
         rows: 5,
         cols: k + 1,
         data,
+        more: 0,
     }
     .into_value())
 }
@@ -348,7 +350,7 @@ fn predict(cx: &mut Cx, a: &[Value], logarithms: bool) -> R<Value> {
             }
         })
         .collect();
-    Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+    Ok(Value::Array(Arc::new(Array::new(rows, cols, data))))
 }
 
 pub const FUNCS: &[FuncDef] = &[

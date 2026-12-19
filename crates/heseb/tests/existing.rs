@@ -822,8 +822,8 @@ fn formulas_of_one_cell_stay_in_it() {
     let (s, _) = data_after(&with_data(rows, ""), r#"{ "A2": 5 }"#);
     assert!(cell(&s, "D1").contains("<v>1</v>"), "{s}");
     assert!(cell(&s, "B1").contains("<v>1</v>"), "{s}");
-    assert!(!cell(&s, "C2").contains("<v>"), "{s}");
-    assert!(!cell(&s, "D2").contains("<v>"), "{s}");
+    assert!(cell(&s, "C2").contains("<v>5</v>"), "{s}");
+    assert!(cell(&s, "D2").contains("<v>10</v>"), "{s}");
     assert!(cell(&s, "E2").contains("<v>12</v>"), "{s}");
 }
 
@@ -1244,14 +1244,16 @@ fn new_formulas_that_cannot_be_calculated_are_stored_as_arrays() {
 fn index_takes_whole_ranges_only_to_pick_from() {
     let row = |f: &str| {
         format!(
-            r#"<row r="1"><c r="A1"><v>7</v></c><c r="B1"><v>1</v></c><c r="C1"><v>2</v></c><c r="F1"><f>{f}</f></c></row>"#
+            r#"<row r="1"><c r="A1"><v>7</v></c><c r="B1"><v>1</v></c><c r="C1"><v>2</v></c><c r="F1"><f>{f}</f></c></row><row r="2"><c r="F2"><f>{f}</f></c></row>"#
         )
     };
     let (sheet, _) = data_after(
         &with_data(&row("INDEX(A1:A5,MATCH(1,(B1:B5=1)*(C1:C5=2),0))"), ""),
         r#"{ "A1": 8 }"#,
     );
-    assert!(!cell(&sheet, "F1").contains("<v>"), "{sheet}");
+    // Written plainly, the comparison takes the row it stands in.
+    assert!(cell(&sheet, "F1").contains("<v>8</v>"), "{sheet}");
+    assert!(cell(&sheet, "F2").contains("<v>#N/A</v>"), "{sheet}");
     let (sheet, _) = data_after(
         &with_data(&row("INDEX(A1:A5,MATCH(1,B1:B5,0))"), ""),
         r#"{ "A1": 8 }"#,
@@ -1846,8 +1848,8 @@ fn rules_that_name_their_own_row_give_no_warning() {
 
 #[test]
 fn what_looks_for_a_place_in_whole_columns_is_not_kept() {
-    // Heseb does not calculate in a workbook that counts from 1904.
-    let file = small_book(r#", "G1": { "formula": "=MATCH(\"x\",A:A,0)" }"#);
+    // Heseb does not calculate with days in a workbook that counts from 1904.
+    let file = small_book(r#", "G1": { "formula": "=IF(YEAR(9)>0,MATCH(\"x\",A:A,0))" }"#);
     let mut parts: Vec<(String, Vec<u8>)> = unzip(&file).into_iter().collect();
     for p in &mut parts {
         if p.0 == "xl/workbook.xml" {
@@ -2211,4 +2213,65 @@ fn calls_of_named_functions_keep_their_mark() {
         ),
         "{s}"
     );
+}
+
+#[test]
+fn what_asks_for_the_formula_of_a_cell_is_calculated_again() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><f>1+1</f><v>2</v></c><c r="B1" t="str"><f>_xlfn.FORMULATEXT(A1)</f><v>=1+1</v></c>"#,
+        r#"<c r="C1" t="b"><f>_xlfn.ISFORMULA(A1)</f><v>1</v></c></row>"#,
+        // Asks for the column it stands in, which is no circle.
+        r#"<row r="2"><c r="A2"><f>CELL("width",A:A)</f><v>10</v></c></row>"#
+    );
+    let (sheet, _) = data_after(&with_data(rows, ""), r#"{ "A1": { "formula": "=2+2" } }"#);
+    assert!(cell(&sheet, "B1").contains("<v>=2+2</v>"), "{sheet}");
+    let (sheet, done) = data_after(&with_data(rows, ""), r#"{ "A1": 5 }"#);
+    assert!(cell(&sheet, "C1").contains("<v>0</v>"), "{sheet}");
+    assert!(!cell(&sheet, "A2").contains("<v>0</v>"), "{sheet}");
+    assert!(
+        done.warnings.iter().all(|w| !w.message.contains("circ")),
+        "{:?}",
+        done.warnings
+    );
+}
+
+#[test]
+fn only_formulas_with_days_wait_where_they_count_from_1904() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>A1*2</f><v>4</v></c>"#,
+        r#"<c r="C1"><f>YEAR(A1)</f><v>1904</v></c>"#,
+        r#"<c r="D1" t="str"><f>TEXT(A1,"yyyy-mm-dd")</f><v>1904-01-03</v></c></row>"#
+    );
+    let mut parts: Vec<(String, Vec<u8>)> = unzip(&with_data(rows, "")).into_iter().collect();
+    for p in &mut parts {
+        if p.0 == "xl/workbook.xml" {
+            let t = String::from_utf8(p.1.clone()).unwrap();
+            let at = t.find("<sheets").unwrap();
+            let t = format!("{}<workbookPr date1904=\"1\"/>{}", &t[..at], &t[at..]);
+            p.1 = t.into_bytes();
+        }
+    }
+    let (sheet, _) = data_after(&fixture::zip_of(&parts), r#"{ "A1": 3 }"#);
+    assert!(cell(&sheet, "B1").contains("<v>6</v>"), "{sheet}");
+    assert!(!cell(&sheet, "C1").contains("<v>"), "{sheet}");
+    assert!(cell(&sheet, "D1").contains("<v>1904-01-04</v>"), "{sheet}");
+}
+
+#[test]
+fn a_line_end_in_a_file_is_one_character() {
+    let rows = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>a\r\nb</t></is></c>\
+        <c r=\"B1\"><f>LEN(A1)+C1</f><v>3</v></c><c r=\"C1\"><v>0</v></c></row>";
+    let (sheet, _) = data_after(&with_data(rows, ""), r#"{ "C1": 10 }"#);
+    assert!(cell(&sheet, "B1").contains("<v>13</v>"), "{sheet}");
+}
+
+#[test]
+fn newer_functions_written_plainly_give_one_value() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>7</v></c>"#,
+        r#"<c r="C1"><f>_xlfn.XLOOKUP(2,A1:A2,B1:B2)</f><v>8</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>8</v></c></row>"#
+    );
+    let (sheet, _) = data_after(&with_data(rows, ""), r#"{ "B2": 9 }"#);
+    assert!(cell(&sheet, "C1").contains("<v>9</v>"), "{sheet}");
 }

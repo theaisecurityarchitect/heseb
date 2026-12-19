@@ -13,7 +13,9 @@ use std::time::Instant;
 use super::ast::{ErrKind, Expr};
 use super::eval::Cx;
 use super::value::{AreaRef, Array, Value};
+use super::written;
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
+use crate::date;
 
 /// Why the calculation of a formula stops before it has a value.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +40,10 @@ impl From<ErrKind> for Stop {
 pub type R<T> = Result<T, Stop>;
 
 /// The most cells one array may hold during a calculation.
-pub const MAX_ARRAY_CELLS: usize = 1_000_000;
+pub const MAX_ARRAY_CELLS: usize = 1 << 20;
+
+/// The most cells below the rows in use that a formula fills.
+const MAX_REPEATED: usize = 100_000;
 
 /// How the reason ends when a formula asks for the time and has no clock.
 pub const NO_CLOCK: &str = ", and none was given";
@@ -259,6 +264,8 @@ pub struct Formula {
     fills: Option<Range>,
     /// What becomes of a result of several cells.
     single: Single,
+    /// Whether the result is fitted to the cells it has to fill.
+    fitted: bool,
 }
 
 /// What a formula does with a result of several cells.
@@ -319,6 +326,9 @@ pub struct Engine {
     /// Whether the workbook lets formulas in a circle run round it. What
     /// they give then is not known here.
     pub iterates: bool,
+    /// Whether the workbook counts days from 1904. What has to do with days
+    /// is not known here then.
+    pub from_1904: bool,
     /// Formulas not calculated yet that may fill cells another formula has
     /// already read as empty, with those cells.
     early: RefCell<Early>,
@@ -332,6 +342,8 @@ pub struct Engine {
     /// Those that Heseb cannot read or that call what it does not know,
     /// and all that use them.
     pub unclear: HashSet<String>,
+    /// The cells with a formula that is not known here, only its value.
+    untold: HashMap<(u32, u32, u32), Option<Arc<Expr>>>,
     /// The last regular expression read, and whether without regard to case.
     pub(super) pattern: RefCell<Option<(String, bool, Arc<super::regex::Regex>)>>,
 }
@@ -403,6 +415,7 @@ impl Engine {
             opaque: false,
             fills: None,
             single: Single::Fills,
+            fitted: false,
         });
         let s = &mut self.sheets[sheet as usize];
         if may_spill {
@@ -438,6 +451,7 @@ impl Engine {
             opaque: true,
             fills: None,
             single: Single::Fills,
+            fitted: false,
         });
         self.sheets[sheet as usize].put(
             cell.row,
@@ -467,6 +481,21 @@ impl Engine {
         f.fills = Some(fills);
         f.may_spill = true;
         self.sheets[sheet as usize].wait(cell, idx);
+        idx
+    }
+
+    /// The same for a formula entered into these very cells, as before there
+    /// were formulas that spill: the result is fitted to them.
+    pub fn set_fitted_array(
+        &mut self,
+        sheet: u32,
+        cell: CellRef,
+        expr: Arc<Expr>,
+        table: Option<u32>,
+        fills: Range,
+    ) -> u32 {
+        let idx = self.set_array(sheet, cell, expr, table, fills);
+        self.formulas[idx as usize].fitted = true;
         idx
     }
 
@@ -509,6 +538,42 @@ impl Engine {
         f.may_spill = false;
         self.sheets[sheet as usize].wait_no_more(cell, idx);
         idx
+    }
+
+    /// The cells a formula was entered into: its own, or all that a fitted
+    /// one fills.
+    pub fn entered(&self, sheet: u32, cell: CellRef) -> Range {
+        self.sheets[sheet as usize]
+            .slot(cell.row, cell.col)
+            .and_then(|s| self.formulas.get(s.formula? as usize))
+            .filter(|f| f.fitted)
+            .and_then(|f| f.fills)
+            .unwrap_or(Range::cell(cell))
+    }
+
+    /// Says that a formula stands in a cell that is here as its value only.
+    pub fn note_formula(&mut self, sheet: u32, cell: CellRef, expr: Option<Arc<Expr>>) {
+        self.untold.insert((sheet, cell.row, cell.col), expr);
+    }
+
+    /// The formula of a cell. An error says that there may be one that is
+    /// not known here.
+    pub fn formula_at(&self, sheet: u32, cell: CellRef) -> R<Option<&Arc<Expr>>> {
+        let untold = self.untold.get(&(sheet, cell.row, cell.col));
+        if let Some(Some(e)) = untold {
+            return Ok(Some(e));
+        }
+        let slot = self.sheets[sheet as usize].slot(cell.row, cell.col);
+        let f = slot.and_then(|s| s.formula);
+        let unknown = untold.is_some()
+            || slot.is_some_and(|s| s.spill_of.is_some())
+            || f.is_some_and(|f| self.formulas[f as usize].opaque);
+        if unknown {
+            return Err(Stop::Unknown(
+                "Heseb does not know the formula of the cell it asks for".into(),
+            ));
+        }
+        Ok(f.map(|f| &self.formulas[f as usize].expr))
     }
 
     /// Says that a cell is filled by a formula: its value is unknown as
@@ -809,11 +874,14 @@ impl Engine {
         }
     }
 
-    /// The values of an area as a grid. Whole columns and rows are cut down
-    /// to the part of the sheet that is in use.
+    /// The values of an area as a grid. The rows below those in use are not
+    /// written out but for the first.
     pub fn to_array(&self, a: AreaRef) -> R<Array> {
-        let (rows, cols) = self.extent(a);
-        self.dense(a, rows.max(1), cols.max(1))
+        let all = a.range.rows() as usize;
+        let rows = all.min(self.extent(a).0 + 1);
+        let mut out = self.dense(a, rows, a.range.cols() as usize)?;
+        out.more = all - rows;
+        Ok(out)
     }
 
     /// Calculates every formula. Afterwards each has an outcome, and cells
@@ -889,7 +957,21 @@ impl Engine {
                 } else {
                     let mut cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
                     let expr = Arc::clone(&fm.expr);
-                    cx.eval_top(&expr)
+                    written::take_unsure();
+                    date::take_used();
+                    let out = cx.eval_top(&expr);
+                    match out {
+                        Ok(_) | Err(Stop::Err(_)) if self.from_1904 && date::take_used() => {
+                            Err(Stop::Unknown(super::eval::SINCE_1904.into()))
+                        }
+                        Ok(_) | Err(Stop::Err(_)) if written::take_unsure() => {
+                            Err(Stop::Unknown(
+                                "it reads a text that may be a date as a number, which depends on the region set in the system"
+                                    .into(),
+                            ))
+                        }
+                        out => out,
+                    }
                 }
             };
             match result {
@@ -964,10 +1046,26 @@ impl Engine {
             let fm = &self.formulas[f as usize];
             (fm.sheet as usize, fm.cell, fm.fills)
         };
+        let v = match fills {
+            // Excel fills all the cells such a formula was entered into,
+            // with one value or one line as often as needed and with #N/A
+            // where there is nothing.
+            Some(r) if self.formulas[f as usize].fitted => {
+                let (rows, cols) = (r.rows() as usize, r.cols() as usize);
+                let given = match v {
+                    Value::Array(a) => a,
+                    one => Arc::new(Array::new(1, 1, vec![one])),
+                };
+                let places = (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c)));
+                let data = places.map(|(r, c)| given.get_broadcast(r, c)).collect();
+                Array::new(rows, cols, data).into_value()
+            }
+            _ => v,
+        };
         const SIZE: &str = "its result does not fill the cells the file says";
         if let Some(r) = fills {
             let (rows, cols) = match &v {
-                Value::Array(a) => (a.rows as u64, a.cols as u64),
+                Value::Array(a) => (a.height() as u64, a.cols as u64),
                 _ => (1, 1),
             };
             if (rows, cols) != (u64::from(r.rows()), u64::from(r.cols())) {
@@ -977,23 +1075,38 @@ impl Engine {
         }
         let v = match (self.formulas[f as usize].single, v) {
             (Single::First, Value::Array(a)) => a.get(0, 0).clone(),
-            (Single::Unknown, Value::Array(a)) if a.rows * a.cols > 1 => {
+            (Single::Unknown, Value::Array(a)) if a.several() => {
                 self.finish(
                     f,
                     Outcome::Unknown("Excel takes one of several values by its place".into()),
                 );
                 return;
             }
+            // Below what is in use stands the same over and over.
+            (_, Value::Array(a)) if a.more > 0 => {
+                if a.more * a.cols > MAX_REPEATED {
+                    self.finish(
+                        f,
+                        Outcome::Unknown(
+                            "its result goes on far below the rows in use; name only the rows that matter"
+                                .into(),
+                        ),
+                    );
+                    return;
+                }
+                Value::Array(Arc::new(a.stretched(usize::MAX)))
+            }
             (_, v) => v,
         };
         let scalar = |v: &Value| match v {
-            Value::Empty => Value::Num(0.0),
+            // Excel knows no zero below zero.
+            Value::Empty | Value::Num(0.0) => Value::Num(0.0),
             Value::Lambda(_) => Value::Err(ErrKind::Calc),
             Value::Array(_) | Value::Ref(_) | Value::Refs(_) => Value::Err(ErrKind::Value),
             other => other.clone(),
         };
         let first = match &v {
-            Value::Array(a) if a.rows * a.cols > 1 => {
+            Value::Array(a) if a.several() => {
                 let range = Range {
                     r1: cell.row,
                     c1: cell.col,
@@ -1154,7 +1267,7 @@ impl Engine {
         for (i, fm) in self.formulas.iter().enumerate() {
             areas.clear();
             let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
-            let known = cx.static_areas(&fm.expr, &mut areas).is_ok();
+            let known = cx.static_areas(&fm.expr, false, &mut areas).is_ok();
             let reads = |a: &AreaRef| {
                 cells
                     .iter()
@@ -1232,7 +1345,7 @@ impl Engine {
         let fm = &self.formulas[f as usize];
         let cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
         let mut areas = Vec::new();
-        cx.static_areas(&fm.expr, &mut areas)?;
+        cx.static_areas(&fm.expr, true, &mut areas)?;
         let mut out = Vec::new();
         for a in areas {
             let s = &self.sheets[a.sheet as usize];

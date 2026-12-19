@@ -26,6 +26,23 @@ fn due(cx: &Cx, a: &[Value], i: usize) -> R<f64> {
     Ok(f64::from(u8::from(opt(cx, a, i, 0.0)? != 0.0)))
 }
 
+/// What 1 grows to with interest over some periods. Excel multiplies it up
+/// by squares, which differs in the last digits from a power.
+fn growth(rate: f64, nper: f64) -> f64 {
+    if nper.fract() != 0.0 || nper.abs() > 1e9 {
+        return (1.0 + rate).powf(nper);
+    }
+    let (mut n, mut square, mut g) = (nper.abs() as u64, 1.0 + rate, 1.0);
+    while n > 0 {
+        if n & 1 == 1 {
+            g *= square;
+        }
+        square *= square;
+        n >>= 1;
+    }
+    if nper < 0.0 { 1.0 / g } else { g }
+}
+
 fn pmt(rate: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, ErrKind> {
     if nper == 0.0 {
         return Err(ErrKind::Num);
@@ -33,7 +50,7 @@ fn pmt(rate: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, ErrKind>
     if rate == 0.0 {
         return Ok(-(pv + fv) / nper);
     }
-    let g = (1.0 + rate).powf(nper);
+    let g = growth(rate, nper);
     Ok(-(rate * (fv + pv * g)) / ((1.0 + rate * due) * (g - 1.0)))
 }
 
@@ -41,8 +58,8 @@ fn fv(rate: f64, nper: f64, pmt: f64, pv: f64, due: f64) -> f64 {
     if rate == 0.0 {
         return -(pv + pmt * nper);
     }
-    let g = (1.0 + rate).powf(nper);
-    -(pv * g + pmt * (1.0 + rate * due) * (g - 1.0) / rate)
+    let g = growth(rate, nper);
+    -(pv * g + pmt * (1.0 + rate * due) * ((g - 1.0) / rate))
 }
 
 fn ipmt(rate: f64, per: f64, nper: f64, pv: f64, fv_: f64, due: f64) -> Result<f64, ErrKind> {
@@ -205,7 +222,7 @@ pub const FUNCS: &[FuncDef] = &[
         if rate == 0.0 {
             return ok(-(f + p * nper));
         }
-        let g = (1.0 + rate).powf(nper);
+        let g = growth(rate, nper);
         ok(-(f + p * (1.0 + rate * d) * (g - 1.0) / rate) / g)
     }),
     func("NPER", 3, 5, ALL, |cx, a| {

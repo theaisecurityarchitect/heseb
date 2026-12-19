@@ -75,7 +75,7 @@ fn unclear() -> super::engine::Stop {
 }
 
 /// A case Excel's documentation leaves open.
-fn open_question(what: &str) -> super::engine::Stop {
+pub fn open_question(what: &str) -> super::engine::Stop {
     super::engine::Stop::Unknown(format!("Heseb cannot tell what Excel gives {what}"))
 }
 
@@ -293,6 +293,23 @@ pub fn lookup(name: &str) -> Option<&'static FuncDef> {
     table().get(name)
 }
 
+/// Whether a function works on whole arrays even in a plain formula.
+pub fn takes_arrays(name: &str) -> bool {
+    matches!(
+        name,
+        "SUMPRODUCT" | "LOOKUP" | "INDEX" | "AGGREGATE" | "MMULT" | "MDETERM" | "MINVERSE"
+    )
+}
+
+/// Whether a function asks what day a number is.
+pub fn counts_days(name: &str) -> bool {
+    datetime::FUNCS.iter().any(|f| f.name == name)
+        && !matches!(
+            name,
+            "HOUR" | "MINUTE" | "SECOND" | "TIME" | "TIMEVALUE" | "DAYS"
+        )
+}
+
 /// The names of all functions, sorted.
 pub fn names() -> Vec<&'static str> {
     let mut v: Vec<&str> = table().keys().copied().collect();
@@ -468,6 +485,9 @@ pub fn file_prefix(name: &str) -> &'static str {
         "XMATCH",
         "XOR",
         "Z.TEST",
+        "_TRO_ALL",
+        "_TRO_LEADING",
+        "_TRO_TRAILING",
         "TRANSLATE",
         "DETECTLANGUAGE",
     ];

@@ -5,11 +5,12 @@ use std::borrow::Cow;
 
 use super::criteria::Wild;
 use super::math::round_half;
-use super::{ALL, FuncDef, MANY, NONE, func, func_a, func_e};
+use super::{ALL, FuncDef, MANY, NONE, func, func_a, func_e, open_question};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_text};
 use crate::formula::value::{Array, Value, general, length, parse_number};
+use crate::numfmt::NotShown;
 
 /// The longest text a cell holds, in UTF-16 units.
 pub const MAX_TEXT: usize = 32_767;
@@ -220,9 +221,18 @@ fn join_all(cx: &mut Cx, a: &[Value], delim: &str, ignore_empty: bool) -> R<Valu
     let mut first = true;
     for arg in a {
         // In reading order, row by row.
-        let grid = cx.array(arg)?;
+        let grid = cx.long(arg)?;
         cx.eng.tick(grid.data.len() as u64 + 1)?;
-        for v in &grid.data {
+        // Rows without text add nothing but what stands between them.
+        let silent = (ignore_empty || delim.is_empty())
+            && grid
+                .last_row()
+                .iter()
+                .all(|v| to_text(v).is_ok_and(|s| s.is_empty()));
+        let more = if silent { 0 } else { grid.more };
+        cx.eng.tick((more * grid.cols) as u64)?;
+        let repeated = (0..more).flat_map(|_| grid.last_row());
+        for v in grid.data.iter().chain(repeated) {
             let s = to_text(v)?;
             if ignore_empty && s.is_empty() {
                 continue;
@@ -519,9 +529,10 @@ pub const FUNCS: &[FuncDef] = &[
         let digits = matches!(&v, Value::Num(n) if n.abs() > 1e21);
         cx.eng
             .tick(code.len() as u64 + if digits { 300 } else { 0 })?;
-        match crate::numfmt::format_value(&code, &v, &crate::numfmt::Locale::EN) {
-            Some(s) => txt(s),
-            None => Err(ErrKind::Value.into()),
+        match crate::numfmt::text_value(&code, &v, cx.eng.from_1904) {
+            Ok(s) => txt(s),
+            Err(NotShown::Never) => Err(ErrKind::Value.into()),
+            Err(NotShown::Unsure) => Err(open_question("for this number in this format")),
         }
     }),
     func("VALUE", 1, 1, ALL, |cx, a| match cx.scalar(&a[0])? {
@@ -819,6 +830,7 @@ pub const FUNCS: &[FuncDef] = &[
             rows: height,
             cols: width,
             data,
+            more: 0,
         }
         .into_value())
     }),

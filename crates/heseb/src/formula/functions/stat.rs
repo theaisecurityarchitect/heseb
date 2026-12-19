@@ -602,11 +602,14 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func_a("FREQUENCY", 2, 2, NONE, |cx, a| {
         let data = cx.numbers(&a[..1])?;
-        let bins = sorted(cx.numbers(&a[1..2])?);
-        let mut counts = vec![0.0; bins.len() + 1];
+        // Each limit keeps its place; of the same ones the first counts.
+        let limits = cx.numbers(&a[1..2])?;
+        let mut order: Vec<usize> = (0..limits.len()).collect();
+        order.sort_by(|a, b| limits[*a].total_cmp(&limits[*b]));
+        let mut counts = vec![0.0; limits.len() + 1];
         for x in data {
-            let i = bins.partition_point(|b| *b < x);
-            counts[i] += 1.0;
+            let i = order.partition_point(|i| limits[*i] < x);
+            counts[order.get(i).copied().unwrap_or(limits.len())] += 1.0;
         }
         Ok(Array::column(counts.into_iter().map(Value::Num).collect()).into_value())
     }),

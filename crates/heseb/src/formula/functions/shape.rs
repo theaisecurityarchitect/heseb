@@ -15,19 +15,43 @@ fn grid(rows: usize, cols: usize, data: Vec<Value>) -> R<Value> {
     if rows == 0 || cols == 0 {
         return Err(ErrKind::Calc.into());
     }
-    Ok(Array { rows, cols, data }.into_value())
+    Ok(Array::new(rows, cols, data).into_value())
 }
 
 fn too_large() -> Stop {
     Stop::Unknown("the array is larger than Heseb calculates with".into())
 }
 
-fn row_of(a: &Array, r: usize) -> Vec<Value> {
-    (0..a.cols).map(|c| a.get(r, c).clone()).collect()
+/// The last of these rows repeated so many times more.
+fn and_more(v: Value, more: usize) -> Value {
+    match v {
+        v if more == 0 => v,
+        Value::Array(a) => {
+            let mut a = Arc::unwrap_or_clone(a);
+            a.more += more;
+            a.into_value()
+        }
+        one => Array {
+            rows: 1,
+            cols: 1,
+            data: vec![one],
+            more,
+        }
+        .into_value(),
+    }
 }
 
+fn row_of(a: &Array, r: usize) -> Vec<Value> {
+    (0..a.cols).map(|c| a.far(r, c).clone()).collect()
+}
+
+/// The written rows of a column.
 fn col_of(a: &Array, c: usize) -> Vec<Value> {
     (0..a.rows).map(|r| a.get(r, c).clone()).collect()
+}
+
+fn blank(v: &[Value]) -> bool {
+    v.iter().all(|v| matches!(v, Value::Empty))
 }
 
 fn from_rows(rows: Vec<Vec<Value>>, cols: usize) -> R<Value> {
@@ -86,30 +110,49 @@ pub fn lambda(v: &Value) -> R<Arc<Lambda>> {
 /// The values of an argument one by one. Those of a range are handed on as
 /// cells, so that a `LAMBDA` can ask where they stand.
 struct Items {
-    values: Arc<Array>,
+    values: Option<Arc<Array>>,
     area: Option<AreaRef>,
+    rows: usize,
+    cols: usize,
 }
 
 impl Items {
     fn new(cx: &Cx, v: &Value) -> R<Self> {
+        if let Value::Ref(area) = v {
+            let (rows, cols) = (area.range.rows() as usize, area.range.cols() as usize);
+            if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
+                return Err(too_large());
+            }
+            // What fills these cells must be known before they are read.
+            cx.eng.visit(*area, &mut |_, _, _| Ok(()))?;
+            return Ok(Self {
+                values: None,
+                area: Some(*area),
+                rows,
+                cols,
+            });
+        }
+        let values = cx.array(v)?;
         Ok(Self {
-            values: cx.array(v)?,
-            area: match v {
-                Value::Ref(area) => Some(*area),
-                _ => None,
-            },
+            rows: values.rows,
+            cols: values.cols,
+            values: Some(values),
+            area: None,
         })
     }
 
     fn len(&self) -> usize {
-        self.values.data.len()
+        self.rows * self.cols
     }
 
     fn at(&self, i: usize) -> Value {
-        let Some(AreaRef { sheet, range }) = self.area else {
-            return self.values.data[i].clone();
+        let (Some(AreaRef { sheet, range }), None) = (self.area, &self.values) else {
+            return self
+                .values
+                .as_ref()
+                .map_or(Value::Empty, |v| v.data[i].clone());
         };
-        let (r, c) = (i / self.values.cols, i % self.values.cols);
+        let (r, c) = (i / self.cols, i % self.cols);
         Value::Ref(AreaRef {
             sheet,
             range: Range::cell(CellRef::new(range.r1 + r as u32, range.c1 + c as u32)),
@@ -120,13 +163,13 @@ impl Items {
 /// A single value from the result of a `LAMBDA`.
 pub fn single(cx: &Cx, v: Value) -> R<Value> {
     match &v {
-        Value::Array(a) if a.data.len() > 1 => Ok(Value::Err(ErrKind::Calc)),
+        Value::Array(a) if a.several() => Ok(Value::Err(ErrKind::Calc)),
         _ => cx.scalar(&v),
     }
 }
 
 fn take_drop(cx: &mut Cx, a: &[Value], take: bool) -> R<Value> {
-    let arr = cx.array(&a[0])?;
+    let (height, width) = super::lookup::dims(cx, &a[0])?;
     let pick = |n: Option<i64>, len: usize| -> R<(usize, usize)> {
         let Some(n) = n else {
             return Ok((0, len));
@@ -150,20 +193,27 @@ fn take_drop(cx: &mut Cx, a: &[Value], take: bool) -> R<Value> {
     if take && (rows == Some(0) || cols == Some(0)) {
         return Err(ErrKind::Calc.into());
     }
-    let (r1, r2) = pick(rows, arr.rows)?;
-    let (c1, c2) = pick(cols, arr.cols)?;
-    let mut data = Vec::new();
-    for r in r1..r2 {
-        for c in c1..c2 {
-            data.push(arr.get(r, c).clone());
-        }
+    let (r1, r2) = pick(rows, height as usize)?;
+    let (c1, c2) = pick(cols, width as usize)?;
+    if r1 == r2 || c1 == c2 {
+        return Err(ErrKind::Calc.into());
     }
-    grid(r2 - r1, c2 - c1, data)
+    if let Value::Ref(area) = &a[0] {
+        // Cells stay cells, for who asks where they are.
+        return Ok(super::lookup::sub_ref(
+            *area,
+            r1 as u32,
+            c1 as u32,
+            r2 as u32 - 1,
+            c2 as u32 - 1,
+        ));
+    }
+    Ok(cx.long(&a[0])?.part(r1..r2, c1..c2).into_value())
 }
 
 fn choose(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
-    let arr = cx.array(&a[0])?;
-    let len = if rows { arr.rows } else { arr.cols };
+    let arr = cx.long(&a[0])?;
+    let len = if rows { arr.height() } else { arr.cols };
     let mut picks = Vec::new();
     for arg in &a[1..] {
         let idx = cx.array(arg)?;
@@ -186,18 +236,40 @@ fn choose(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
     if rows {
         from_rows(picks.iter().map(|&r| row_of(&arr, r)).collect(), arr.cols)
     } else {
-        from_cols(picks.iter().map(|&c| col_of(&arr, c)).collect(), arr.rows)
+        let cols = picks.iter().map(|&c| col_of(&arr, c)).collect();
+        from_cols(cols, arr.rows).map(|v| and_more(v, arr.more))
     }
 }
 
 fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
     let mut parts = Vec::new();
     for arg in a {
-        parts.push(cx.array(arg)?);
+        parts.extend(cx.layers(arg)?);
     }
+    if !horizontal {
+        let before_last = parts.len().saturating_sub(1);
+        for p in &mut parts[..before_last] {
+            *p = cx.whole(Arc::clone(p))?;
+        }
+    }
+    // The last rows may go on.
+    let mut more = match parts.last() {
+        Some(p) if !horizontal => p.more,
+        _ => 0,
+    };
     let pad = Value::Err(ErrKind::NA);
     if horizontal {
-        let rows = parts.iter().map(|p| p.rows).max().unwrap_or(1);
+        let height = parts.iter().map(|p| p.height()).max().unwrap_or(1);
+        // Up to where they all repeat their last row or are over.
+        let rows = parts
+            .iter()
+            .map(|p| match p.height() {
+                h if h < height => h + 1,
+                _ => p.rows,
+            })
+            .max()
+            .unwrap_or(1);
+        more = height - rows;
         let cols: usize = parts.iter().map(|p| p.cols).sum();
         if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
             return Err(too_large());
@@ -207,15 +279,15 @@ fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
         for r in 0..rows {
             for p in &parts {
                 for c in 0..p.cols {
-                    data.push(if r < p.rows || p.rows == 1 && p.cols == 1 {
-                        p.get(r.min(p.rows - 1), c).clone()
+                    data.push(if r < p.height() {
+                        p.far(r, c).clone()
                     } else {
                         pad.clone()
                     });
                 }
             }
         }
-        grid(rows, cols, data)
+        grid(rows, cols, data).map(|v| and_more(v, more))
     } else {
         let cols = parts.iter().map(|p| p.cols).max().unwrap_or(1);
         let rows: usize = parts.iter().map(|p| p.rows).sum();
@@ -227,22 +299,36 @@ fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
         for p in &parts {
             for r in 0..p.rows {
                 for c in 0..cols {
-                    data.push(if c < p.cols || p.rows == 1 && p.cols == 1 {
-                        p.get(r, c.min(p.cols - 1)).clone()
+                    data.push(if c < p.cols {
+                        p.get(r, c).clone()
                     } else {
                         pad.clone()
                     });
                 }
             }
         }
-        grid(rows, cols, data)
+        grid(rows, cols, data).map(|v| and_more(v, more))
     }
 }
 
 fn flatten(cx: &mut Cx, a: &[Value], to_col: bool) -> R<Value> {
-    let arr = cx.array(&a[0])?;
     let ignore = opt_int(cx, a.get(1), 0)?;
     let by_column = opt_bool(cx, a.get(2), false)?;
+    let mut arr = match &a[0] {
+        Value::Refs(areas) if areas.len() > 1 => {
+            // One sheet after the other.
+            if by_column {
+                return Err(super::open_question("for several sheets by column"));
+            }
+            let all = stack(cx, &a[..1], false)?;
+            cx.long(&all)?
+        }
+        v => cx.long(v)?,
+    };
+    // Rows of nothing at the end are passed over like any other.
+    if !(matches!(ignore, 1 | 3) && blank(arr.last_row())) {
+        arr = cx.whole(arr)?;
+    }
     let mut out = Vec::with_capacity(arr.data.len());
     let mut push = |v: &Value| {
         let skip = match v {
@@ -312,7 +398,7 @@ fn wrap(cx: &mut Cx, a: &[Value], by_rows: bool) -> R<Value> {
 }
 
 fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
-    let arr = cx.array(&a[0])?;
+    let arr = cx.long(&a[0])?;
     if let Value::Array(fs) = &a[1] {
         // With several functions Excel gives what each makes of the first
         // line, in the shape of the functions.
@@ -324,7 +410,7 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
         let line = if rows {
             Array::row(row_of(&arr, 0))
         } else {
-            Array::column(col_of(&arr, 0))
+            arr.part(0..arr.height(), 0..1)
         };
         let line = Value::Array(Arc::new(line));
         let mut data = Vec::with_capacity(fs.data.len());
@@ -344,7 +430,7 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
         Value::Ref(area) => Some(*area),
         _ => None,
     };
-    let n = if rows { arr.rows } else { arr.cols };
+    let n = if rows { arr.height() } else { arr.cols };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let line = if let Some(AreaRef { sheet, mut range }) = area {
@@ -359,7 +445,7 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
         } else if rows {
             Value::Array(Arc::new(Array::row(row_of(&arr, i))))
         } else {
-            Value::Array(Arc::new(Array::column(col_of(&arr, i))))
+            Value::Array(Arc::new(arr.part(0..arr.height(), i..i + 1)))
         };
         let v = cx.apply_lambda(&f, vec![line])?;
         out.push(single(cx, v)?);
@@ -384,10 +470,9 @@ pub const FUNCS: &[FuncDef] = &[
         grid(arr.cols, arr.rows, data)
     }),
     func_a("FILTER", 2, 3, NONE, |cx, a| {
-        let arr = cx.array(&a[0])?;
-        let keep = cx.array(&a[1])?;
-        let by_rows = keep.rows == arr.rows && keep.cols == 1;
-        let by_cols = keep.cols == arr.cols && keep.rows == 1;
+        let (arr, keep) = (cx.long(&a[0])?, cx.long(&a[1])?);
+        let by_rows = keep.height() == arr.height() && keep.cols == 1;
+        let by_cols = keep.cols == arr.cols && keep.height() == 1;
         if !by_rows && !by_cols {
             return Err(ErrKind::Value.into());
         }
@@ -401,14 +486,21 @@ pub const FUNCS: &[FuncDef] = &[
             None => Err(ErrKind::Calc.into()),
         };
         if by_rows {
-            let rows: Vec<Vec<Value>> = (0..arr.rows)
-                .filter(|r| flags[*r])
+            let written = arr.rows.max(keep.rows);
+            let last = flags.len() - 1;
+            let rows: Vec<Vec<Value>> = (0..written)
+                .filter(|r| flags[(*r).min(last)])
                 .map(|r| row_of(&arr, r))
                 .collect();
             if rows.is_empty() {
                 return empty();
             }
-            from_rows(rows, arr.cols)
+            let more = if flags[last] {
+                arr.height() - written
+            } else {
+                0
+            };
+            from_rows(rows, arr.cols).map(|v| and_more(v, more))
         } else {
             let cols: Vec<Vec<Value>> = (0..arr.cols)
                 .filter(|c| flags[*c])
@@ -417,11 +509,11 @@ pub const FUNCS: &[FuncDef] = &[
             if cols.is_empty() {
                 return empty();
             }
-            from_cols(cols, arr.rows)
+            from_cols(cols, arr.rows).map(|v| and_more(v, arr.more))
         }
     }),
     func_a("SORT", 1, 4, NONE, |cx, a| {
-        let arr = cx.array(&a[0])?;
+        let mut arr = cx.long(&a[0])?;
         // Both may be lists, to sort by several lines.
         let list = |v: Option<&Value>| -> R<Vec<i64>> {
             match v {
@@ -431,7 +523,7 @@ pub const FUNCS: &[FuncDef] = &[
         };
         let (index, order) = (list(a.get(1))?, list(a.get(2))?);
         let by_col = opt_bool(cx, a.get(3), false)?;
-        let width = if by_col { arr.rows } else { arr.cols };
+        let width = if by_col { arr.height() } else { arr.cols };
         if index.iter().any(|i| *i < 1 || *i as usize > width)
             || order.iter().any(|o| !matches!(o, 1 | -1))
         {
@@ -442,9 +534,18 @@ pub const FUNCS: &[FuncDef] = &[
                 "for more or fewer directions than lines",
             ));
         }
+        // Rows with nothing to sort by come last, as they stand.
+        let stays = |i: &i64| matches!(arr.last_row()[*i as usize - 1], Value::Empty);
+        if !by_col && arr.more > 0 && !index.iter().all(stays) {
+            arr = cx.whole(arr)?;
+        }
         cx.eng.tick(arr.data.len() as u64 * 2)?;
+        let line = |i: i64| {
+            let i = i as usize - 1;
+            if by_col { i.min(arr.rows - 1) } else { i }
+        };
         for i in &index {
-            let k = *i as usize - 1;
+            let k = line(*i);
             cx.eng.tick(if by_col {
                 sort_cost((0..arr.cols).map(|c| arr.get(k, c)))
             } else {
@@ -463,26 +564,26 @@ pub const FUNCS: &[FuncDef] = &[
             index
                 .iter()
                 .zip(order.iter().cycle())
-                .map(|(i, order)| one(&x[*i as usize - 1], &y[*i as usize - 1], *order))
+                .map(|(i, order)| one(&x[line(*i)], &y[line(*i)], *order))
                 .find(|o| *o != Ordering::Equal)
                 .unwrap_or(Ordering::Equal)
         };
         if by_col {
             let mut cols: Vec<Vec<Value>> = (0..arr.cols).map(|c| col_of(&arr, c)).collect();
             cols.sort_by(cmp);
-            from_cols(cols, arr.rows)
+            from_cols(cols, arr.rows).map(|v| and_more(v, arr.more))
         } else {
             let mut rows: Vec<Vec<Value>> = (0..arr.rows).map(|r| row_of(&arr, r)).collect();
             rows.sort_by(cmp);
-            from_rows(rows, arr.cols)
+            from_rows(rows, arr.cols).map(|v| and_more(v, arr.more))
         }
     }),
     func_a("SORTBY", 2, MANY, NONE, |cx, a| {
-        let arr = cx.array(&a[0])?;
+        let mut arr = cx.long(&a[0])?;
         let mut keys = Vec::new();
         let mut i = 1;
         while i < a.len() {
-            let key = cx.array(&a[i])?;
+            let key = cx.long(&a[i])?;
             let order = opt_int(cx, a.get(i + 1), 1)?;
             if !matches!(order, 1 | -1) {
                 return Err(ErrKind::Value.into());
@@ -490,10 +591,30 @@ pub const FUNCS: &[FuncDef] = &[
             keys.push((key, order));
             i += 2;
         }
-        let by_rows = keys.iter().all(|(k, _)| k.cols == 1 && k.rows == arr.rows);
-        let by_cols = keys.iter().all(|(k, _)| k.rows == 1 && k.cols == arr.cols);
+        let by_rows = keys
+            .iter()
+            .all(|(k, _)| k.cols == 1 && k.height() == arr.height());
+        let by_cols = keys
+            .iter()
+            .all(|(k, _)| k.height() == 1 && k.cols == arr.cols);
         if !by_rows && !by_cols {
             return Err(ErrKind::Value.into());
+        }
+        if by_rows {
+            // Rows with nothing to sort by come last, as they stand.
+            if keys.iter().all(|(k, _)| k.more > 0 && blank(k.last_row())) {
+                let all = keys.iter().map(|(k, _)| k.rows).chain([arr.rows]);
+                let rows = all.max().unwrap_or(1);
+                arr = Arc::new(arr.stretched(rows));
+                for (k, _) in &mut keys {
+                    *k = Arc::new(k.stretched(rows));
+                }
+            } else {
+                arr = cx.whole(arr)?;
+                for (k, _) in &mut keys {
+                    *k = cx.whole(Arc::clone(k))?;
+                }
+            }
         }
         let n = if by_rows { arr.rows } else { arr.cols };
         cx.eng.tick(arr.data.len() as u64 * 2)?;
@@ -504,7 +625,8 @@ pub const FUNCS: &[FuncDef] = &[
         order.sort_by(|&x, &y| {
             for (k, dir) in &keys {
                 let o = sort_cmp(&k.data[x], &k.data[y]);
-                let o = if *dir == -1 { o.reverse() } else { o };
+                let empty = blank(&k.data[x..=x]) || blank(&k.data[y..=y]);
+                let o = if *dir == -1 && !empty { o.reverse() } else { o };
                 if o != Ordering::Equal {
                     return o;
                 }
@@ -516,15 +638,19 @@ pub const FUNCS: &[FuncDef] = &[
         } else {
             from_cols(order.iter().map(|&c| col_of(&arr, c)).collect(), arr.rows)
         }
+        .map(|v| and_more(v, arr.more))
     }),
     func_a("UNIQUE", 1, 3, NONE, |cx, a| {
-        let arr = cx.array(&a[0])?;
+        let arr = cx.long(&a[0])?;
         let by_col = opt_bool(cx, a.get(1), false)?;
         let once = opt_bool(cx, a.get(2), false)?;
         let lines: Vec<Vec<Value>> = if by_col {
             (0..arr.cols).map(|c| col_of(&arr, c)).collect()
         } else {
-            (0..arr.rows).map(|r| row_of(&arr, r)).collect()
+            // Of rows that are the same two say as much as all.
+            (0..arr.rows + arr.more.min(1))
+                .map(|r| row_of(&arr, r))
+                .collect()
         };
         // Sort the indexes so that equal lines are neighbours, then keep the
         // first of each run in its original place.
@@ -563,7 +689,7 @@ pub const FUNCS: &[FuncDef] = &[
             return Err(ErrKind::Calc.into());
         }
         if by_col {
-            from_cols(kept, arr.rows)
+            from_cols(kept, arr.rows).map(|v| and_more(v, arr.more))
         } else {
             from_rows(kept, arr.cols)
         }
@@ -612,11 +738,8 @@ pub const FUNCS: &[FuncDef] = &[
         for arg in &a[..a.len() - 1] {
             arrays.push(Items::new(cx, arg)?);
         }
-        let (rows, cols) = (arrays[0].values.rows, arrays[0].values.cols);
-        if arrays
-            .iter()
-            .any(|x| x.values.rows != rows || x.values.cols != cols)
-        {
+        let (rows, cols) = (arrays[0].rows, arrays[0].cols);
+        if arrays.iter().any(|x| x.rows != rows || x.cols != cols) {
             return Err(ErrKind::Value.into());
         }
         let mut data = Vec::with_capacity(rows * cols);
@@ -629,8 +752,12 @@ pub const FUNCS: &[FuncDef] = &[
     func("REDUCE", 3, 3, NONE, |cx, a| {
         let items = Items::new(cx, &a[1])?;
         let f = lambda(&a[2])?;
-        let mut acc = a[0].clone();
-        for i in 0..items.len() {
+        // Without a start the first value is it.
+        let (mut acc, from) = match &a[0] {
+            Value::Empty => (cx.deref(items.at(0))?, 1),
+            v => (v.clone(), 0),
+        };
+        for i in from..items.len() {
             acc = cx.apply_lambda(&f, vec![acc, items.at(i)])?;
         }
         Ok(acc)
@@ -645,7 +772,28 @@ pub const FUNCS: &[FuncDef] = &[
             acc = single(cx, next)?;
             data.push(acc.clone());
         }
-        grid(items.values.rows, items.values.cols, data)
+        // Without a start, REDUCE begins with the first value. Whether this
+        // does too is told nowhere.
+        if matches!(a[0], Value::Empty) {
+            let first = cx.deref(items.at(0))?;
+            let mut run = |start: Value| -> R<bool> {
+                let mut acc = start;
+                for (i, given) in data.iter().enumerate() {
+                    if i > 0 {
+                        let next = cx.apply_lambda(&f, vec![acc, items.at(i)])?;
+                        acc = single(cx, next)?;
+                    }
+                    if acc != *given {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+            if !run(first)? {
+                return Err(super::open_question("for SCAN without a start"));
+            }
+        }
+        grid(items.rows, items.cols, data)
     }),
     func_a("BYROW", 2, 2, NONE, |cx, a| by_line(cx, a, true)),
     func_a("BYCOL", 2, 2, NONE, |cx, a| by_line(cx, a, false)),

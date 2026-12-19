@@ -130,21 +130,37 @@ fn gcd(mut a: f64, mut b: f64) -> f64 {
 
 /// The grids of several arguments, cut to one common window. All must have
 /// the same size. Whole columns are cut down to the rows in use; the second
-/// part of the result is how many cells of each argument lie outside.
+/// part of the result is how many cells of each argument lie outside, which
+/// are empty.
 pub fn aligned(cx: &Cx, args: &[&Value]) -> R<(Vec<Arc<Array>>, u64)> {
+    let mut whole = Vec::with_capacity(args.len());
+    for v in args {
+        whole.push(match v {
+            Value::Array(a) => Value::Array(cx.whole(Arc::clone(a))?),
+            v => (*v).clone(),
+        });
+    }
+    let all: Vec<&Value> = whole.iter().collect();
+    aligned_long(cx, &all).map(|(grids, outside, _)| (grids, outside))
+}
+
+/// The same, where the rows outside may also be like the last row of each
+/// grid: so many of them, if this third part is not 0.
+fn aligned_long(cx: &Cx, args: &[&Value]) -> R<(Vec<Arc<Array>>, u64, usize)> {
     let dims = |v: &Value| -> R<(u64, u64)> {
         Ok(match v {
             Value::Ref(a) => (u64::from(a.range.rows()), u64::from(a.range.cols())),
-            Value::Array(a) => (a.rows as u64, a.cols as u64),
+            Value::Array(a) => (a.height() as u64, a.cols as u64),
             Value::Refs(_) | Value::Lambda(_) => return Err(ErrKind::Value.into()),
             _ => (1, 1),
         })
     };
     let Some(first) = args.first() else {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, 0));
     };
     let full = dims(first)?;
     let (mut rows, mut cols) = (1usize, 1usize);
+    let mut repeats = false;
     for v in args {
         if dims(v)? != full {
             return Err(ErrKind::Value.into());
@@ -156,16 +172,22 @@ pub fn aligned(cx: &Cx, args: &[&Value]) -> R<(Vec<Arc<Array>>, u64)> {
         };
         rows = rows.max(r);
         cols = cols.max(c);
+        repeats |= matches!(v, Value::Array(a) if a.more > 0);
+    }
+    if repeats {
+        rows = (rows + 1).min(full.0 as usize);
     }
     let mut out = Vec::with_capacity(args.len());
     for v in args {
         out.push(match v {
             Value::Ref(a) => Arc::new(cx.eng.dense(*a, rows, cols)?),
-            other => cx.array(other)?,
+            Value::Array(a) if a.rows < rows => Arc::new(a.stretched(rows)),
+            other => cx.long(other)?,
         });
     }
     let outside = (full.0 * full.1).saturating_sub((rows * cols) as u64);
-    Ok((out, outside))
+    let like_last = if repeats { full.0 as usize - rows } else { 0 };
+    Ok((out, outside, like_last))
 }
 
 /// The range of the same size as `like` that starts where `v` starts, as
@@ -275,6 +297,7 @@ fn from_matrix(rows: usize, cols: usize, data: Vec<f64>) -> Value {
                 }
             })
             .collect(),
+        more: 0,
     }
     .into_value()
 }
@@ -729,8 +752,9 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("SUMPRODUCT", 1, MANY, NONE, |cx, a| {
         let refs: Vec<&Value> = a.iter().collect();
-        let (grids, _) = aligned(cx, &refs)?;
-        let n = grids.first().map_or(0, |g| g.data.len());
+        let (grids, _, like_last) = aligned_long(cx, &refs)?;
+        let n = grids.first().map_or(0, |g| g.rows * g.cols);
+        let cols = grids.first().map_or(1, |g| g.cols);
         // Single cells count as the values in them.
         if n == 1 && grids.iter().any(|g| matches!(g.data[0], Value::Text(_))) {
             return Err(ErrKind::Value.into());
@@ -747,6 +771,9 @@ pub const FUNCS: &[FuncDef] = &[
                 }
             }
             sum += p;
+            if i + cols >= n {
+                sum += p * like_last as f64;
+            }
         }
         ok(sum)
     }),
@@ -919,7 +946,7 @@ pub const FUNCS: &[FuncDef] = &[
         let data = (0..rows * cols)
             .map(|i| Value::Num(start + step * i as f64))
             .collect();
-        Ok(Array { rows, cols, data }.into_value())
+        Ok(Array::new(rows, cols, data).into_value())
     }),
     func_a("MUNIT", 1, 1, ALL, |cx, a| {
         let n = cx.int(&a[0])?;
@@ -940,6 +967,7 @@ pub const FUNCS: &[FuncDef] = &[
             rows: n,
             cols: n,
             data,
+            more: 0,
         }
         .into_value())
     }),

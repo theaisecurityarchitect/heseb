@@ -68,6 +68,9 @@ enum Tok {
 struct Lexed {
     tok: Tok,
     pos: usize,
+    /// For a colon the function it stands for, if it has a dot before it,
+    /// behind it or both: `A1:.A99` ends where the content does.
+    trim: Option<&'static str>,
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -85,6 +88,7 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
     while i < chars.len() {
         let c = chars[i];
         let pos = i;
+        let mut trim = None;
         let tok = match c {
             ' ' | '\t' | '\n' | '\r' | '\u{a0}' => {
                 while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\u{a0}') {
@@ -93,6 +97,7 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
                 out.push(Lexed {
                     tok: Tok::Space,
                     pos,
+                    trim: None,
                 });
                 continue;
             }
@@ -101,7 +106,7 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
                 }
-                if i < chars.len() && chars[i] == '.' {
+                if i < chars.len() && chars[i] == '.' && chars.get(i + 1) != Some(&':') {
                     i += 1;
                     while i < chars.len() && chars[i].is_ascii_digit() {
                         i += 1;
@@ -132,6 +137,7 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
                 out.push(Lexed {
                     tok: Tok::Num(n),
                     pos,
+                    trim: None,
                 });
                 continue;
             }
@@ -265,7 +271,19 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
             '}' => single(&mut i, Tok::RBrace),
             ',' => single(&mut i, Tok::Comma),
             ';' => single(&mut i, Tok::Semi),
-            ':' => single(&mut i, Tok::Colon),
+            _ if c == ':' || (c == '.' && chars.get(i + 1) == Some(&':')) => {
+                let before = c == '.';
+                i += usize::from(before);
+                let behind = chars.get(i + 1) == Some(&'.');
+                i += 1 + usize::from(behind);
+                trim = match (before, behind) {
+                    (true, true) => Some("_TRO_ALL"),
+                    (true, false) => Some("_TRO_LEADING"),
+                    (false, true) => Some("_TRO_TRAILING"),
+                    (false, false) => None,
+                };
+                Tok::Colon
+            }
             '!' => single(&mut i, Tok::Bang),
             '@' => single(&mut i, Tok::At),
             '%' => single(&mut i, Tok::Percent),
@@ -273,6 +291,9 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
                 let start = i;
                 while i < chars.len() && is_ident_part(chars[i]) {
                     i += 1;
+                }
+                if chars[i - 1] == '.' && i - start > 1 && chars.get(i) == Some(&':') {
+                    i -= 1;
                 }
                 Tok::Ident(chars[start..i].iter().collect())
             }
@@ -284,13 +305,22 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
                 return Err(e);
             }
         };
-        out.push(Lexed { tok, pos });
+        out.push(Lexed { tok, pos, trim });
     }
     out.push(Lexed {
         tok: Tok::End,
         pos: chars.len(),
+        trim: None,
     });
     Ok(out)
+}
+
+/// A range without the empty cells at its edges, as `name` takes them off.
+fn trimmed(range: Expr, name: Option<&'static str>) -> Expr {
+    match name {
+        Some(name) => Expr::Call(name.into(), vec![range]),
+        None => range,
+    }
 }
 
 fn single(i: &mut usize, t: Tok) -> Tok {
@@ -695,8 +725,14 @@ impl Parser {
 
     fn range_expr(&mut self) -> Result<Expr, ParseError> {
         let mut lhs = self.postfix()?;
+        // Whole columns and rows have their colon already.
+        if matches!(&lhs, Expr::Ref(r) if !matches!(r.area.kind, AreaKind::Cell)) {
+            let colon = self.i.checked_sub(2).and_then(|i| self.toks.get(i));
+            lhs = trimmed(lhs, colon.and_then(|t| t.trim));
+        }
         while *self.raw(0) == Tok::Colon {
             let pos = self.pos();
+            let trim = self.toks[self.i].trim;
             self.next();
             let rhs = self.postfix()?;
             lhs = match (lhs, rhs) {
@@ -749,6 +785,7 @@ impl Parser {
                     Expr::Binary(BinOp::Range, Box::new(l), Box::new(r))
                 }
             };
+            lhs = trimmed(lhs, trim);
         }
         Ok(lhs)
     }
@@ -1107,6 +1144,19 @@ impl Parser {
             name.to_ascii_uppercase()
         };
         let mut args = self.args(&name, pos)?;
+        // What a file stores for @ and #.
+        if matches!(name.as_str(), "SINGLE" | "ANCHORARRAY") && args.len() == 1 {
+            if let Some(a) = args.pop() {
+                let (op, a) = match a {
+                    a if name == "ANCHORARRAY" => (UnOp::Spill, a),
+                    a @ (Expr::Binary(..) | Expr::Unary(..)) => {
+                        (UnOp::Implicit, Expr::Paren(Box::new(a)))
+                    }
+                    a => (UnOp::Implicit, a),
+                };
+                return Ok(Expr::Unary(op, Box::new(a)));
+            }
+        }
         if name == "LAMBDA" {
             let last = args.len().saturating_sub(1);
             for a in &mut args[..last] {

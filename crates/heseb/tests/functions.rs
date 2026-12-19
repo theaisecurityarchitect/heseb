@@ -517,7 +517,7 @@ fn what_is_not_certain_is_said() {
         "REGEXREPLACE(\"a\",\"a\",\"b\",2)",
         "REGEXREPLACE(\"aab\",\"a*\",\"-\")",
         "REGEXREPLACE(\"a\",\"a\",\"$1\")",
-        "XMATCH(\"a\",{\"a\"},3)",
+        "XMATCH(\"a\",{\"A\"},3)",
         "ODDFPRICE(39763,44256,39736,39880,0.0785,0.0625,100,2,1)",
         // Whole periods of other lengths than the basis says, first coupons on
         // the last of February, and yields below 0.

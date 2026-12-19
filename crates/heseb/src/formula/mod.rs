@@ -7,7 +7,9 @@ pub mod eval;
 pub mod functions;
 pub mod parse;
 mod regex;
+pub mod settle;
 pub mod value;
+mod written;
 
 pub use ast::{ErrKind, Expr};
 pub use engine::{Engine, Outcome};

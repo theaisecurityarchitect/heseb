@@ -25,6 +25,8 @@ pub struct Cx<'e> {
     pub eng: &'e Engine,
     /// The sheet of the formula.
     pub sheet: u32,
+    /// The sheet its cell is on, also while a name of another sheet is read.
+    pub home: u32,
     /// The cell of the formula.
     pub cell: CellRef,
     /// The table the formula stands in.
@@ -39,6 +41,7 @@ impl<'e> Cx<'e> {
         Self {
             eng,
             sheet,
+            home: sheet,
             cell,
             table,
             scope: Vec::new(),
@@ -283,7 +286,7 @@ impl<'e> Cx<'e> {
     pub fn scalar(&self, v: &Value) -> R<Value> {
         let several = match v {
             Value::Ref(a) => a.range.area() > 1,
-            Value::Array(a) => a.data.len() > 1,
+            Value::Array(a) => a.several(),
             _ => false,
         };
         if several {
@@ -336,17 +339,75 @@ impl<'e> Cx<'e> {
         Ok(to_bool(&self.scalar(v)?)?)
     }
 
-    /// An argument as a grid of values.
+    /// An argument as a grid of values, with every row written out.
     pub fn array(&self, v: &Value) -> R<Arc<Array>> {
+        self.whole(self.long(v)?)
+    }
+
+    /// An array with every row written out.
+    pub fn whole(&self, a: Arc<Array>) -> R<Arc<Array>> {
+        if a.more == 0 {
+            return Ok(a);
+        }
+        let cells = a.height().saturating_mul(a.cols);
+        if cells > MAX_ARRAY_CELLS {
+            return Err(Stop::Unknown(format!(
+                "a range of {} by {} cells is too large to calculate with",
+                a.height(),
+                a.cols
+            )));
+        }
+        self.eng.tick(cells as u64 / 4)?;
+        Ok(Arc::new(a.stretched(usize::MAX)))
+    }
+
+    /// An argument as a grid of values, where rows at the end that are the
+    /// same may be counted only (`Array::more`).
+    pub fn long(&self, v: &Value) -> R<Arc<Array>> {
         match v {
             Value::Array(a) => Ok(Arc::clone(a)),
             Value::Ref(a) => Ok(Arc::new(self.eng.to_array(*a)?)),
             Value::Refs(_) => Err(ErrKind::Value.into()),
-            other => Ok(Arc::new(Array {
-                rows: 1,
-                cols: 1,
-                data: vec![other.clone()],
-            })),
+            other => Ok(Arc::new(Array::new(1, 1, vec![other.clone()]))),
+        }
+    }
+
+    /// The arrays of an argument: one, or one for each sheet where it is the
+    /// same range on several.
+    pub fn layers(&self, v: &Value) -> R<Vec<Arc<Array>>> {
+        match v {
+            Value::Refs(areas) => {
+                if areas.windows(2).any(|w| w[0].range != w[1].range) {
+                    return Err(functions::open_question("for several ranges at once"));
+                }
+                areas.iter().map(|a| self.long(&Value::Ref(*a))).collect()
+            }
+            v => Ok(vec![self.long(v)?]),
+        }
+    }
+
+    /// An argument for who looks for something in it: of a range only the
+    /// columns in use, and of the empty rows below those in use one. The
+    /// second value says how many more of these there are.
+    pub fn searched(&self, v: &Value) -> R<(Arc<Array>, usize)> {
+        match v {
+            Value::Ref(a) => {
+                let all = a.range.rows() as usize;
+                let (rows, cols) = self.eng.extent(*a);
+                let rows = all.min(rows + 1);
+                let grid = self.eng.dense(*a, rows, cols.max(1))?;
+                Ok((Arc::new(grid), all - rows))
+            }
+            other => {
+                let a = self.long(other)?;
+                if a.more > 0 && a.last_row().iter().all(|v| matches!(v, Value::Empty)) {
+                    let more = a.more;
+                    let mut a = (*a).clone();
+                    a.more = 0;
+                    return Ok((Arc::new(a), more));
+                }
+                Ok((self.whole(a)?, 0))
+            }
         }
     }
 
@@ -365,6 +426,12 @@ impl<'e> Cx<'e> {
                 self.eng.tick(a.data.len() as u64 / 4 + 1)?;
                 for v in &a.data {
                     f(v, true)?;
+                }
+                self.eng.tick((a.more * a.cols) as u64 / 4)?;
+                for _ in 0..a.more {
+                    for v in a.last_row() {
+                        f(v, true)?;
+                    }
                 }
                 Ok(())
             }
@@ -418,17 +485,9 @@ impl<'e> Cx<'e> {
                 Value::Ref(a) if a.range.area() > 1 => {
                     // The one cell in the row or the column of the formula.
                     let r = a.range;
-                    if a.sheet == self.sheet
-                        && r.cols() == 1
-                        && r.r1 <= self.cell.row
-                        && self.cell.row <= r.r2
-                    {
+                    if r.cols() == 1 && r.r1 <= self.cell.row && self.cell.row <= r.r2 {
                         self.eng.cell(a.sheet, self.cell.row, r.c1)?
-                    } else if a.sheet == self.sheet
-                        && r.rows() == 1
-                        && r.c1 <= self.cell.col
-                        && self.cell.col <= r.c2
-                    {
+                    } else if r.rows() == 1 && r.c1 <= self.cell.col && self.cell.col <= r.c2 {
                         self.eng.cell(a.sheet, r.r1, self.cell.col)?
                     } else {
                         Value::Err(ErrKind::Value)
@@ -452,7 +511,20 @@ impl<'e> Cx<'e> {
                                 None => Value::Ref(a),
                             }
                         }
-                        None => Value::Err(ErrKind::Ref),
+                        None if sheet.slot(a.range.r1, a.range.c1).is_none() => {
+                            Value::Err(ErrKind::Ref)
+                        }
+                        None => {
+                            // There may be one that is not known here.
+                            let at = CellRef::new(a.range.r1, a.range.c1);
+                            if self.eng.formula_at(a.sheet, at)?.is_some() {
+                                return Err(Stop::Unknown(
+                                    "Heseb does not calculate the formula whose cells it asks for"
+                                        .into(),
+                                ));
+                            }
+                            Value::Err(ErrKind::Ref)
+                        }
                     }
                 }
                 Value::Err(e) => Value::Err(e),
@@ -480,6 +552,7 @@ impl<'e> Cx<'e> {
                             rows: a.rows,
                             cols: a.cols,
                             data: a.data.iter().map(f).collect(),
+                            more: a.more,
                         }))
                     }
                     other => {
@@ -536,18 +609,16 @@ impl<'e> Cx<'e> {
                 let b = self.deref(b)?;
                 match (&a, &b) {
                     (Value::Array(_), _) | (_, Value::Array(_)) => {
-                        let (rows, cols) = shape(&[&a, &b]);
-                        self.eng.tick((rows * cols) as u64 / 2 + 1)?;
-                        let mut data = Vec::with_capacity(rows * cols);
-                        for r in 0..rows {
-                            for c in 0..cols {
-                                let (x, y) = (at(&a, r, c), at(&b, r, c));
-                                let (v, cost) = scalar_binary(op, &x, &y);
-                                self.eng.tick(cost)?;
-                                data.push(v);
-                            }
+                        let all = shape(&[&a, &b])?;
+                        self.eng.tick(all.count() / 2 + 1)?;
+                        let mut data = Vec::with_capacity(all.count() as usize);
+                        for (r, c) in all.places() {
+                            let (x, y) = (at(&a, r, c), at(&b, r, c));
+                            let (v, cost) = scalar_binary(op, &x, &y);
+                            self.eng.tick(cost)?;
+                            data.push(v);
                         }
-                        Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+                        Ok(all.grid(data))
                     }
                     _ => {
                         let (v, cost) = scalar_binary(op, &a, &b);
@@ -594,6 +665,10 @@ impl<'e> Cx<'e> {
         let out = match def.kind {
             Kind::Unsupported | Kind::Special => return Err(unsupported(def.name)),
             Kind::Fn { lift, .. } => {
+                if self.eng.from_1904 && functions::counts_days(def.name) {
+                    crate::date::take_used();
+                    return Err(Stop::Unknown(SINCE_1904.into()));
+                }
                 let mut vals = Vec::with_capacity(args.len());
                 let mut lifted = false;
                 for (i, mut v) in args.into_iter().enumerate() {
@@ -624,26 +699,24 @@ impl<'e> Cx<'e> {
             .filter(|(i, _)| lifts(lift, *i))
             .map(|(_, v)| v)
             .collect();
-        let (rows, cols) = shape(&refs);
-        self.eng.tick((rows * cols) as u64)?;
-        let mut data = Vec::with_capacity(rows * cols);
+        let all = shape(&refs)?;
+        self.eng.tick(all.count())?;
+        let mut data = Vec::with_capacity(all.count() as usize);
         let mut one = vals.to_vec();
-        for r in 0..rows {
-            for c in 0..cols {
-                for (i, v) in vals.iter().enumerate() {
-                    if lifts(lift, i) {
-                        one[i] = at(v, r, c);
-                    }
+        for (r, c) in all.places() {
+            for (i, v) in vals.iter().enumerate() {
+                if lifts(lift, i) {
+                    one[i] = at(v, r, c);
                 }
-                let v = self.apply(def, &one)?;
-                data.push(match v {
-                    Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
-                    Value::Ref(_) | Value::Refs(_) => self.first(&v)?,
-                    other => other,
-                });
             }
+            let v = self.apply(def, &one)?;
+            data.push(match v {
+                Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
+                Value::Ref(_) | Value::Refs(_) => self.first(&v)?,
+                other => other,
+            });
         }
-        Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+        Ok(all.grid(data))
     }
 
     fn apply(&mut self, def: &functions::FuncDef, vals: &[Value]) -> R<Value> {
@@ -791,19 +864,17 @@ impl<'e> Cx<'e> {
                 }
                 None => Value::Bool(false),
             };
-            let (rows, cols) = shape(&[&cond, &yes, &no]);
-            self.eng.tick((rows * cols) as u64)?;
-            let mut data = Vec::with_capacity(rows * cols);
-            for r in 0..rows {
-                for col in 0..cols {
-                    data.push(match to_bool(&c.get_broadcast(r, col)) {
-                        Ok(true) => zero_if_empty(at(&yes, r, col)),
-                        Ok(false) => zero_if_empty(at(&no, r, col)),
-                        Err(e) => Value::Err(e),
-                    });
-                }
+            let all = shape(&[&cond, &yes, &no])?;
+            self.eng.tick(all.count())?;
+            let mut data = Vec::with_capacity(all.count() as usize);
+            for (r, col) in all.places() {
+                data.push(match to_bool(&c.get_broadcast(r, col)) {
+                    Ok(true) => zero_if_empty(at(&yes, r, col)),
+                    Ok(false) => zero_if_empty(at(&no, r, col)),
+                    Err(e) => Value::Err(e),
+                });
             }
-            return Ok(Value::Array(Arc::new(Array { rows, cols, data })));
+            return Ok(all.grid(data));
         }
         match to_bool(&cond) {
             Err(e) => Ok(Value::Err(e)),
@@ -854,22 +925,20 @@ impl<'e> Cx<'e> {
     }
 
     /// The results of `f` for the values at each place of several arrays.
-    fn each_place(
+    pub fn each_place(
         &mut self,
         vals: &[Value],
         mut f: impl FnMut(&mut Self, &[Value]) -> R<Value>,
     ) -> R<Value> {
         let all: Vec<&Value> = vals.iter().collect();
-        let (rows, cols) = shape(&all);
-        self.eng.tick((rows * cols * vals.len()) as u64)?;
-        let mut data = Vec::with_capacity(rows * cols);
-        for r in 0..rows {
-            for c in 0..cols {
-                let one: Vec<Value> = vals.iter().map(|v| at(v, r, c)).collect();
-                data.push(f(self, &one)?);
-            }
+        let all = shape(&all)?;
+        self.eng.tick(all.count() * vals.len() as u64)?;
+        let mut data = Vec::with_capacity(all.count() as usize);
+        for (r, c) in all.places() {
+            let one: Vec<Value> = vals.iter().map(|v| at(v, r, c)).collect();
+            data.push(f(self, &one)?);
         }
-        Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+        Ok(all.grid(data))
     }
 
     /// The values of several expressions, ranges as what stands in them.
@@ -901,23 +970,16 @@ impl<'e> Cx<'e> {
                 }
                 let alt = self.eval(&args[1])?;
                 let alt = self.deref(alt)?;
-                let data = a
-                    .data
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| {
-                        if caught(x) {
-                            at(&alt, i / a.cols, i % a.cols)
-                        } else {
-                            x.clone()
-                        }
+                let all = shape(&[&v, &alt])?;
+                self.eng.tick(all.count())?;
+                let data = all
+                    .places()
+                    .map(|(r, c)| {
+                        let x = a.get_broadcast(r, c);
+                        if caught(&x) { at(&alt, r, c) } else { x }
                     })
                     .collect();
-                Ok(Value::Array(Arc::new(Array {
-                    rows: a.rows,
-                    cols: a.cols,
-                    data,
-                })))
+                Ok(all.grid(data))
             }
             x if caught(x) => self.eval(&args[1]),
             _ => Ok(v),
@@ -1127,7 +1189,7 @@ impl<'e> Cx<'e> {
     }
 
     /// The areas a formula names outright, for the order of calculation.
-    pub fn static_areas(&self, e: &Expr, out: &mut Vec<AreaRef>) -> R<()> {
+    pub fn static_areas(&self, e: &Expr, values: bool, out: &mut Vec<AreaRef>) -> R<()> {
         // Each name is followed once, however often it occurs: names that
         // name names could otherwise unfold without end.
         let mut seen: HashSet<(usize, u32)> = HashSet::new();
@@ -1168,7 +1230,9 @@ impl<'e> Cx<'e> {
                     Expr::Call(name, args) => match name.as_str() {
                         // These ask where a reference is, not what it holds.
                         "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "SHEET" | "SHEETS"
-                        | "ISREF" | "FORMULATEXT" | "ISFORMULA" => {}
+                        | "ISREF" => {}
+                        // These ask for the formula or the look of a cell.
+                        "FORMULATEXT" | "ISFORMULA" | "CELL" if values => {}
                         "OFFSET" => stack.extend(args.iter().skip(1)),
                         _ => stack.extend(args.iter()),
                     },
@@ -1216,9 +1280,7 @@ impl Engine {
                     }
                 }
                 Expr::Table(t) => {
-                    if !t.items.contains(&TableItem::ThisRow)
-                        || t.columns.as_ref().is_none_or(|(a, b)| a != b)
-                    {
+                    if !t.is_one_cell() {
                         return true;
                     }
                 }
@@ -1253,17 +1315,11 @@ impl Engine {
                     Some(def) => {
                         // INDEX with a row or a column picked gives one
                         // cell; only a 0 or a gap asks for a whole line.
-                        if def.name == "INDEX" && args.len() >= 2 {
-                            let whole = args[1..].iter().any(|a| {
-                                matches!(a.unparen(), Expr::Missing)
-                                    || matches!(a.unparen(), Expr::Num(n) if *n == 0.0)
-                            });
-                            if !whole {
-                                stack.extend(args[1..].iter());
-                                continue;
-                            }
+                        if picks_one(def.name, args) {
+                            stack.extend(args[1..].iter());
+                            continue;
                         }
-                        if def.array {
+                        if def.array && !asks_for_one_place(def.name, args) {
                             return true;
                         }
                         match def.kind {
@@ -1308,18 +1364,14 @@ impl Engine {
         self.works_on_arrays(e, sheet, true)
     }
 
+    /// Whether a part of a plain formula may have several values.
+    pub fn gives_many(&self, e: &Expr, sheet: u32) -> bool {
+        self.may_spill(e, sheet) || self.works_on_arrays(e, sheet, true)
+    }
+
     fn works_on_arrays(&self, e: &Expr, sheet: u32, plain: bool) -> bool {
-        const NATIVE: [&str; 7] = [
-            "SUMPRODUCT",
-            "LOOKUP",
-            "INDEX",
-            "AGGREGATE",
-            "MMULT",
-            "MDETERM",
-            "MINVERSE",
-        ];
         // (expression, whether one value is expected here)
-        let mut stack: Vec<(&Expr, bool)> = vec![(e, false)];
+        let mut stack: Vec<(&Expr, bool)> = vec![(e, plain)];
         let mut budget = 10_000u32;
         while let Some((e, single)) = stack.pop() {
             budget = budget.saturating_sub(1);
@@ -1335,27 +1387,24 @@ impl Engine {
                         return true;
                     }
                 }
+                // A plain formula too works on all values of a constant.
                 Expr::Array(rows) => {
-                    if single && (rows.len() > 1 || rows.first().is_some_and(|r| r.len() > 1)) {
+                    if single
+                        && !plain
+                        && (rows.len() > 1 || rows.first().is_some_and(|r| r.len() > 1))
+                    {
                         return true;
                     }
                 }
                 Expr::Table(t) => {
-                    let one = t.items.contains(&TableItem::ThisRow)
-                        && t.columns.as_ref().is_some_and(|(a, b)| a == b);
-                    if single && !one {
+                    if single && !t.is_one_cell() {
                         return true;
                     }
                 }
                 Expr::Name(n) => {
                     if let Some(def) = self.name(n, sheet) {
-                        let plain = def.known
-                            && matches!(
-                                def.expr.unparen(),
-                                Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Error(_)
-                            )
-                            || matches!(def.expr.unparen(), Expr::Ref(r) if r.area.kind == AreaKind::Cell && !matches!(r.sheet, Some(SheetRef::Span(..))));
-                        if single && !plain {
+                        let home = def.scope.unwrap_or(sheet);
+                        if single && (!def.known || self.may_spill(&def.expr, home)) {
                             return true;
                         }
                     }
@@ -1380,7 +1429,7 @@ impl Engine {
                 }
                 Expr::Call(name, args) => match functions::lookup(name) {
                     None => {}
-                    Some(def) if plain && NATIVE.contains(&def.name) => {
+                    Some(def) if plain && functions::takes_arrays(def.name) => {
                         // Only what asks for one value by itself, such as
                         // the condition of IF, still takes one of many.
                         let mut inside: Vec<&Expr> = args.iter().collect();
@@ -1411,14 +1460,8 @@ impl Engine {
                         }
                     }
                     Some(def) => {
-                        if single && def.array {
-                            let picks_one = def.name == "INDEX"
-                                && args.len() >= 2
-                                && !args[1..].iter().any(|a| {
-                                    matches!(a.unparen(), Expr::Missing)
-                                        || matches!(a.unparen(), Expr::Num(n) if *n == 0.0)
-                                });
-                            if !picks_one {
+                        if single && def.array && !asks_for_one_place(def.name, args) {
+                            if !picks_one(def.name, args) {
                                 return true;
                             }
                         }
@@ -1452,21 +1495,101 @@ impl Engine {
     }
 }
 
-/// The shape that holds all the values when arrays of different sizes meet.
-pub fn shape(vals: &[&Value]) -> (usize, usize) {
-    let mut rows = 1;
-    let mut cols = 1;
-    for v in vals {
-        if let Value::Array(a) = v {
-            rows = rows.max(a.rows);
-            cols = cols.max(a.cols);
+/// Whether this is `ROW` or `COLUMN` of one cell, which gives one number
+/// though of a range it gives many.
+pub fn asks_for_one_place(name: &str, args: &[Expr]) -> bool {
+    matches!(name, "ROW" | "COLUMN")
+        && match args {
+            [] => true,
+            [a] => match a.unparen() {
+                Expr::Ref(r) => {
+                    r.area.kind == AreaKind::Cell && !matches!(r.sheet, Some(SheetRef::Span(..)))
+                }
+                Expr::Table(t) => t.is_one_cell(),
+                Expr::Call(name, args) => {
+                    name == "INDEX"
+                        && picks_one("INDEX", args)
+                        && args[1..]
+                            .iter()
+                            .all(|a| matches!(a.unparen(), Expr::Num(_)))
+                }
+                _ => false,
+            },
+            _ => false,
         }
+}
+
+/// Whether this is `INDEX` with a row or a column picked, which gives one
+/// cell; only a 0 or a gap asks for a whole line.
+pub fn picks_one(name: &str, args: &[Expr]) -> bool {
+    name == "INDEX"
+        && args.len() >= 2
+        && !args[1..].iter().any(|a| {
+            matches!(a.unparen(), Expr::Missing) || matches!(a.unparen(), Expr::Num(n) if *n == 0.0)
+        })
+}
+
+/// The shape of a result.
+#[derive(Debug, Clone, Copy)]
+pub struct Shape {
+    rows: usize,
+    cols: usize,
+    more: usize,
+}
+
+impl Shape {
+    /// How many values are to be found.
+    const fn count(self) -> u64 {
+        (self.rows * self.cols) as u64
     }
+
+    /// Their places, row after row.
+    fn places(self) -> impl Iterator<Item = (usize, usize)> {
+        (0..self.rows).flat_map(move |r| (0..self.cols).map(move |c| (r, c)))
+    }
+
+    /// The values at these places as one.
+    fn grid(self, data: Vec<Value>) -> Value {
+        Value::Array(Arc::new(Array {
+            rows: self.rows,
+            cols: self.cols,
+            data,
+            more: self.more,
+        }))
+    }
+}
+
+/// The shape that holds all the values when arrays of different sizes meet.
+pub fn shape(vals: &[&Value]) -> R<Shape> {
+    let arrays = || {
+        vals.iter().filter_map(|v| match v {
+            Value::Array(a) => Some(a),
+            _ => None,
+        })
+    };
+    let height = arrays().map(|a| a.height()).max().unwrap_or(1);
+    let cols = arrays().map(|a| a.cols).max().unwrap_or(1);
+    // Where the shorter arrays are over and the others have come to what
+    // they repeat, all further rows are the same.
+    let rows = arrays()
+        .map(|a| match a.height() {
+            1 => 1,
+            h if h < height => h + 1,
+            _ => a.rows,
+        })
+        .max()
+        .unwrap_or(1)
+        .min(height);
     if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
-        // The caller counts the work against the budget and stops there.
-        return (rows.min(MAX_ARRAY_CELLS), 1);
+        return Err(Stop::Unknown(
+            "the array is larger than Heseb calculates with".into(),
+        ));
     }
-    (rows, cols)
+    Ok(Shape {
+        rows,
+        cols,
+        more: height - rows,
+    })
 }
 
 /// The value at a place of an array, or the value itself.
@@ -1479,7 +1602,7 @@ pub fn at(v: &Value, r: usize, c: usize) -> Value {
 
 /// Whether the argument takes one value. The last two bits stand for all
 /// further arguments, which may come in pairs.
-const fn lifts(lift: u32, i: usize) -> bool {
+pub const fn lifts(lift: u32, i: usize) -> bool {
     let bit = if i > 31 { 30 + i % 2 } else { i };
     lift >> bit & 1 == 1
 }
@@ -1499,11 +1622,11 @@ fn constants(rows: &[Vec<Expr>]) -> R<Value> {
             });
         }
     }
-    Ok(Value::Array(Arc::new(Array {
-        rows: rows.len().max(1),
-        cols: cols.max(1),
+    Ok(Value::Array(Arc::new(Array::new(
+        rows.len().max(1),
+        cols.max(1),
         data,
-    })))
+    ))))
 }
 
 fn zero_if_empty(v: Value) -> Value {
@@ -1574,6 +1697,9 @@ pub fn finite(n: f64) -> Result<f64, ErrKind> {
         Err(ErrKind::Num)
     }
 }
+
+/// Why some formulas are not calculated in some workbooks.
+pub const SINCE_1904: &str = "it works with dates, which the workbook counts from 1904";
 
 /// Functions whose work does not grow with the arrays they are given, only
 /// with what they give back.

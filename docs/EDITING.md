@@ -219,8 +219,9 @@ It does so with care, since no calculator matches Excel in everything:
 3. A formula Heseb cannot calculate, or does not trust itself with, keeps
    its stored result if nothing it reads has changed, directly or through
    other formulas. Otherwise its stored result is removed. That holds also
-   for formulas with a name Heseb cannot follow, in workbooks that count
-   dates from 1904 or calculate with the numbers as shown, and for circles in
+   for formulas with a name Heseb cannot follow, for formulas that turn days
+   into numbers or back in workbooks that count dates from 1904, for all in
+   workbooks that calculate with the numbers as shown, and for circles in
    workbooks that let them run.
 4. The file tells Excel to calculate everything when it opens. Excel then
    fills in what was removed.
@@ -229,6 +230,10 @@ Some formulas cannot be compared: those the file has no result for, as in
 files of programs that do not calculate, and those that ask for the time.
 Heseb calculates them, and says in a warning how many there are. Data tables
 (what-if analysis) are always left to Excel, and so is what reads them.
+
+A formula stored plainly means what it meant when it was written: where one
+value is expected and a range stands, the cell in the row or the column of the
+formula counts. Excel shows an `@` there. Heseb calculates it that way.
 
 So a stored result in the written file is either one Heseb calculated or one
 that was in the file and whose inputs did not change. It is never a number
@@ -371,8 +376,9 @@ call themselves, before or after Heseb.
 - Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the
   file and reads the cells again. The same holds for pivot tables.
-- In a workbook that counts dates from 1904, formulas are not calculated
-  here; those the changes touch are left to Excel.
+- In a workbook that counts dates from 1904, formulas that turn days into
+  numbers or back, such as `YEAR` and `DATE`, are not calculated here; those
+  the changes touch are left to Excel.
 - Whether Excel opens the written files without a message has not been
   checked on this project's own machine: the checks so far read the files
   back, test their XML and look at them in Quick Look.

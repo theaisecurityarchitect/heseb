@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::ast::{ErrKind, Expr};
+use super::written::{self, Written};
 use crate::addr::Range;
-use crate::date;
 
 /// Cells on one sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,15 +26,80 @@ pub struct Array {
     pub cols: usize,
     /// The values, row after row. Never an array or a reference.
     pub data: Vec<Value>,
+    /// How many more rows follow that are the same as the last one. What
+    /// comes of a whole column is like this: nearly all of its million rows
+    /// are the same. Who reads `rows` and `data` alone must not be given
+    /// such an array; `Cx::array` gives one without.
+    pub more: usize,
 }
 
 impl Array {
+    /// An array of these values.
+    pub const fn new(rows: usize, cols: usize, data: Vec<Value>) -> Self {
+        Self {
+            rows,
+            cols,
+            data,
+            more: 0,
+        }
+    }
+
+    /// The number of all rows.
+    pub const fn height(&self) -> usize {
+        self.rows + self.more
+    }
+
+    /// Whether it holds more than one value.
+    pub const fn several(&self) -> bool {
+        self.data.len() > 1 || self.more > 0
+    }
+
+    /// The values that all further rows hold too.
+    pub fn last_row(&self) -> &[Value] {
+        &self.data[self.data.len() - self.cols..]
+    }
+
+    /// The value at a row of all and a column.
+    pub fn far(&self, r: usize, c: usize) -> &Value {
+        self.get(r.min(self.rows - 1), c)
+    }
+
+    /// Some of all rows and some of the columns.
+    pub fn part(&self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> Self {
+        // Of the rows that are the same one is enough.
+        let written = rows.end.min(self.rows.max(rows.start + 1));
+        let mut data = Vec::with_capacity((written - rows.start) * cols.len());
+        for r in rows.start..written {
+            data.extend(cols.clone().map(|c| self.far(r, c).clone()));
+        }
+        Self {
+            rows: written - rows.start,
+            cols: cols.len(),
+            data,
+            more: rows.end - written,
+        }
+    }
+
+    /// The same with `rows` rows written out, at most all.
+    pub fn stretched(&self, rows: usize) -> Self {
+        let mut out = self.clone();
+        let add = rows.saturating_sub(self.rows).min(self.more);
+        out.data.reserve(add * self.cols);
+        for _ in 0..add {
+            out.data.extend_from_slice(self.last_row());
+        }
+        out.rows += add;
+        out.more -= add;
+        out
+    }
+
     /// An array of one value repeated.
     pub fn filled(rows: usize, cols: usize, v: Value) -> Self {
         Self {
             rows,
             cols,
             data: vec![v; rows * cols],
+            more: 0,
         }
     }
 
@@ -44,6 +109,7 @@ impl Array {
             rows: data.len(),
             cols: 1,
             data,
+            more: 0,
         }
     }
 
@@ -53,6 +119,7 @@ impl Array {
             rows: 1,
             cols: data.len(),
             data,
+            more: 0,
         }
     }
 
@@ -64,7 +131,13 @@ impl Array {
     /// The value at a place, where an array of one row, one column or one
     /// value stands for every place along the missing direction.
     pub fn get_broadcast(&self, r: usize, c: usize) -> Value {
-        let rr = if self.rows == 1 { 0 } else { r };
+        let rr = if self.height() == 1 {
+            0
+        } else if r < self.height() {
+            r.min(self.rows - 1)
+        } else {
+            r
+        };
         let cc = if self.cols == 1 { 0 } else { c };
         if rr < self.rows && cc < self.cols {
             self.get(rr, cc).clone()
@@ -75,7 +148,7 @@ impl Array {
 
     /// The array as a value: a single value if it has one place only.
     pub fn into_value(mut self) -> Value {
-        if self.rows == 1 && self.cols == 1 {
+        if self.height() == 1 && self.cols == 1 {
             self.data.pop().unwrap_or(Value::Empty)
         } else {
             Value::Array(Arc::new(self))
@@ -164,9 +237,12 @@ impl From<String> for Value {
     }
 }
 
-/// Whether two numbers are equal as Excel sees them: to fifteen digits.
+/// Whether two numbers are equal as Excel sees them: rounded to fifteen
+/// digits.
 pub fn num_eq(a: f64, b: f64) -> bool {
-    a == b || (a - b).abs() <= a.abs().max(b.abs()) * 1e-15
+    a == b
+        || ((a - b).abs() <= a.abs().max(b.abs()) * 1.1e-14
+            && format!("{a:.14e}") == format!("{b:.14e}"))
 }
 
 /// Orders two numbers as Excel does.
@@ -513,7 +589,9 @@ pub fn general(n: f64) -> String {
 }
 
 /// Reads a text as a number the way a cell entry is read: `1,234.5`, `12%`,
-/// `-3`, `1.5E3`, `(5)`, a currency sign, an ISO date or a time.
+/// `-3`, `1.5E3`, `(5)`, a currency sign, a fraction, a date or a time as in
+/// English. Where Excel may read a date that is not read here, that is noted
+/// and the formula counts as unknown.
 pub fn parse_number(s: &str) -> Option<f64> {
     let t = s.trim();
     if t.is_empty() {
@@ -599,10 +677,20 @@ pub fn parse_number(s: &str) -> Option<f64> {
             return if n.is_finite() { finish(n) } else { None };
         }
     }
-    if percent || neg {
-        return None;
+    let (said, signed) = match written::fraction(body) {
+        Written::No => (written::read(body), false),
+        said => (said, true),
+    };
+    match said {
+        Written::Is(n) if signed => finish(n),
+        _ if percent || neg => None,
+        Written::Is(n) => Some(n),
+        Written::No => None,
+        Written::Unsure => {
+            written::note_unsure();
+            None
+        }
     }
-    date::parse_iso(body)
 }
 
 #[cfg(test)]

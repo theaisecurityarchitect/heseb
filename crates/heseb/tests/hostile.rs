@@ -2542,3 +2542,43 @@ fn groups_count_as_work() {
         println!("{formula}: {:?}", start.elapsed());
     }
 }
+
+#[test]
+fn whole_columns_are_counted() {
+    // What is done with a million empty rows a thousand times over must run
+    // out of steps, and soon.
+    let limits = Limits {
+        calc_steps: 10_000_000,
+        ..Limits::default()
+    };
+    for f in [
+        "SUM(ROW(T!A:A)*x)",
+        "ROWS(VSTACK(T!A:B,x))",
+        "SUM(TAKE(T!A:B,-999999)*x)",
+        "SUM(SCAN(x,T!A:A,LAMBDA(a,b,a+b)))",
+        "SUM((T!A:A=x)*(T!B:B=1))",
+        "SUM(FILTER(T!A:B,T!A:A<>x))",
+        "ROWS(UNIQUE(T!A:B&x))",
+        "SUM(SORTBY(T!A:A&x,T!B:B))",
+        "XMATCH(x,T!A:A&\"\",0,-1)",
+        "SUM(XLOOKUP(T!A:A&x,T!B:B,T!A:A,0))",
+        "SUM(COUNTIF(T!A:A,T!A:A&x))",
+        "SUM(HSTACK(T!A:A&x,T!B:B))",
+        "LEN(TEXTJOIN(x,TRUE,T!A:XFD))",
+        "SUM(LEN(TEXT(T!A:A+x,\"??,??0.0?e+??\")))",
+        "SUM(INDEX(T!A:A,SEQUENCE(1000)+x))",
+        "SUM(DROP(T!A:A&x,1))",
+        "ROWS(TOCOL(T!A:A&x,1))",
+        "SUMPRODUCT((T!A:A=x)*1)",
+    ] {
+        let start = std::time::Instant::now();
+        let doc = serde_json::json!({ "heseb": 1, "sheets": [
+            { "name": "S", "cells": { "A1": { "formula":
+                format!("=SUM(MAP(SEQUENCE(1000,1000),LAMBDA(x,IFERROR({f},0))))") } } },
+            { "name": "T", "rows": [[1, 2], [3, 4]] }
+        ] });
+        let done = heseb::render(&doc.to_string(), &limits).expect("written");
+        assert!(!done.warnings.is_empty(), "{f} was calculated");
+        assert!(start.elapsed().as_secs() < 30, "{f}: {:?}", start.elapsed());
+    }
+}

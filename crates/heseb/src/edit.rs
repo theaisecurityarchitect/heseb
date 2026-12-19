@@ -34,6 +34,7 @@ use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
 use crate::formula::parse::{bound_names, parse_stored, parse_with};
+use crate::formula::settle::settled;
 use crate::model::DataSet;
 use crate::object;
 use crate::{Error, Handed, Limits, Problem, date};
@@ -819,6 +820,17 @@ impl Work<'_, '_> {
     fn index_arrays(&mut self) -> Result<(), String> {
         let mut members: HashMap<Key, Key> = HashMap::new();
         let mut work = 0u64;
+        // An empty formula stands at times in the cells that another fills.
+        for sheet in self.sheets.iter_mut().flatten() {
+            for c in &mut sheet.cells {
+                let empty = |f: &crate::book::FormulaIx| {
+                    f.text.is_empty() && matches!(f.kind, FormulaKind::Normal)
+                };
+                if c.formula.as_deref().is_some_and(empty) {
+                    c.formula = None;
+                }
+            }
+        }
         for (si, sheet) in self.sheets.iter().enumerate() {
             let Some(sheet) = sheet else {
                 continue;
@@ -1036,9 +1048,8 @@ impl Work<'_, '_> {
         let mut at: HashMap<Key, u32> = HashMap::new();
         let mut exprs: HashMap<Key, Option<Arc<Expr>>> = HashMap::new();
         // How the workbook calculates, where Heseb does it otherwise.
-        let frozen = if self.book.date1904 {
-            Some("the workbook counts dates from 1904")
-        } else if self.book.as_shown {
+        eng.from_1904 = self.book.date1904;
+        let frozen = if self.book.as_shown {
             Some("the workbook calculates with the numbers as they are shown")
         } else {
             None
@@ -1097,6 +1108,12 @@ impl Work<'_, '_> {
                 let fills = self.arrays.get(&key).copied();
                 let wide = fills.is_none()
                     && matches!(&f.kind, FormulaKind::Array { range: Some(r) } if r.area() > 1);
+                // What a plain formula takes of several values by its place.
+                let plain = match (&expr, &f.kind) {
+                    (None, _) | (_, FormulaKind::Array { .. }) => None,
+                    (Some(e), _) => settled(&eng, e, si as u32),
+                };
+                let array = matches!(f.kind, FormulaKind::Array { .. });
                 let why = match &expr {
                     None => Some("Heseb cannot read the formula"),
                     Some(_) if wide => Some("it fills more cells than Heseb follows"),
@@ -1107,16 +1124,14 @@ impl Work<'_, '_> {
                     Some(e) if !sound(e, &eng, si as u32, cell, table) => {
                         Some("Heseb cannot calculate the formula")
                     }
-                    Some(e)
-                        if !matches!(f.kind, FormulaKind::Array { .. })
-                            && eng.takes_one_of_many(e, si as u32) =>
-                    {
+                    Some(_) if !array && plain.is_none() => {
                         Some("Excel takes one of several values by its place")
                     }
                     Some(_) => None,
                 };
                 let idx = match (why, expr) {
                     (None, Some(e)) => match fills {
+                        Some(r) if !c.dynamic => eng.set_fitted_array(si as u32, cell, e, table, r),
                         Some(r) => eng.set_array(si as u32, cell, e, table, r),
                         None => match &f.kind {
                             // Saved with one value, it may give more now.
@@ -1126,13 +1141,21 @@ impl Work<'_, '_> {
                             FormulaKind::Array { .. } => {
                                 eng.set_single_array(si as u32, cell, e, table)
                             }
-                            _ => eng.set_plain(si as u32, cell, e, table),
+                            _ => {
+                                let plain = plain.unwrap_or_else(|| Arc::clone(&e));
+                                if !Arc::ptr_eq(&plain, &e) {
+                                    // Excel shows it with an @.
+                                    eng.note_formula(si as u32, cell, None);
+                                }
+                                eng.set_plain(si as u32, cell, plain, table)
+                            }
                         },
                     },
                     (why, expr) => {
-                        exprs.insert(key, expr);
+                        exprs.insert(key, expr.clone());
                         if !changed && c.value.is_some() && !self.odd_error(sheet, c) {
                             eng.set_value(si as u32, cell, self.cached(sheet, c));
+                            eng.note_formula(si as u32, cell, expr);
                             continue;
                         }
                         eng.set_opaque(si as u32, cell, why.unwrap_or_default())
@@ -1179,13 +1202,14 @@ impl Work<'_, '_> {
                             // It stands in the file already, and is treated
                             // as it is there.
                             let si = key.0 as u32;
+                            let plain = settled(&eng, &e, si);
                             let why = if frozen.is_some() {
                                 frozen
                             } else if from.cell.is_some_and(|k| distrust.contains(&k)) {
                                 Some("Heseb does not calculate it as the file says")
                             } else if !sound(&e, &eng, si, cell, table) {
                                 Some("Heseb cannot calculate the formula")
-                            } else if !from.array && eng.takes_one_of_many(&e, si) {
+                            } else if !from.array && plain.is_none() {
                                 Some("Excel takes one of several values by its place")
                             } else {
                                 None
@@ -1197,7 +1221,7 @@ impl Work<'_, '_> {
                                     eng.set_array(si, cell, e, table, Range::cell(cell))
                                 }
                                 None if from.array => eng.set_single_array(si, cell, e, table),
-                                None => eng.set_plain(si, cell, e, table),
+                                None => eng.set_plain(si, cell, plain.unwrap_or(e), table),
                             };
                             at.insert(key, idx);
                             continue;
@@ -2506,10 +2530,10 @@ pub fn edit_with(
     if touched {
         finish_workbook(&mut w.book, has_formulas).map_err(Error::Input)?;
     }
-    if w.book.date1904 && has_formulas && changed > 0 {
+    if w.book.date1904 && !left.is_empty() {
         w.warn(
             "",
-            "the workbook counts dates from 1904; its formulas are not calculated here and are left to Excel",
+            "the workbook counts dates from 1904; its formulas that work with dates are not calculated here and are left to Excel",
             None,
         );
     }

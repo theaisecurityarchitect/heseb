@@ -33,16 +33,26 @@ fn read(cx: &Cx, a: &[Value], case: usize) -> R<(Vec<char>, Arc<Regex>)> {
         1 => true,
         _ => return Err(ErrKind::Value.into()),
     };
+    prepared(cx, &text, &pattern, fold)
+}
+
+/// Whether the pattern finds something in a text.
+pub fn test(cx: &Cx, text: &str, pattern: &str, fold: bool) -> R<bool> {
+    let (text, re) = prepared(cx, text, pattern, fold)?;
+    Ok(counted(cx, |s| re.find(&text, 0, false, s))?.is_some())
+}
+
+fn prepared(cx: &Cx, text: &str, pattern: &str, fold: bool) -> R<(Vec<char>, Arc<Regex>)> {
     cx.eng.tick(text.len() as u64 + pattern.len() as u64 / 8)?;
     let text = text.chars().collect();
     // Most often the same pattern is used for many cells.
     if let Some((p, f, re)) = &*cx.eng.pattern.borrow() {
-        if *f == fold && **p == *pattern {
+        if *f == fold && *p == pattern {
             return Ok((text, Arc::clone(re)));
         }
     }
     cx.eng.tick(pattern.len() as u64 * 4)?;
-    let re = Arc::new(Regex::new(&pattern, fold).map_err(left_to_excel)?);
+    let re = Arc::new(Regex::new(pattern, fold).map_err(left_to_excel)?);
     cx.eng.tick(re.size() * 4)?;
     *cx.eng.pattern.borrow_mut() = Some((pattern.to_string(), fold, Arc::clone(&re)));
     Ok((text, re))
@@ -99,6 +109,7 @@ fn extract(cx: &mut Cx, a: &[Value]) -> R<Value> {
         rows: 1,
         cols: data.len(),
         data,
+        more: 0,
     }
     .into_value())
 }

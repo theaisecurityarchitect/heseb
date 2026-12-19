@@ -282,8 +282,14 @@ repeats, flags such as `(?i)`. Where the answer depends on how Excel set up
 PCRE2 (`\w` on a letter such as "é", upper and lower case beyond A to Z,
 characters such as emoji), or a pattern uses something rarer (`\p{L}`,
 recursion, a possessive group that may be missing), is not valid or searches for too long, the result is left to
-Excel, with the reason. So is the search for regular expressions with
-`XLOOKUP` and `XMATCH`.
+Excel, with the reason. So is a search for a regular expression with `XLOOKUP`
+and `XMATCH` if upper and lower case make a difference.
+
+Whole columns such as `A:A` count with all their rows, also in `VSTACK`,
+`TAKE` and `SCAN`. `A1:.A99`, `A1.:A99` and `A1.:.A99` leave out the empty
+cells at the end, at the beginning or at both. `TEXT` shows numbers as Excel
+does, with fractions, exponents and conditions; a format for which that is not
+known, such as `"@"` for a number with many digits, is left to Excel.
 
 `WEBSERVICE`, `IMAGE`, `RTD`, the `CUBE…` functions, `STOCKHISTORY`,
 `TRANSLATE`, `DETECTLANGUAGE` and `COPILOT` send what they are given out of

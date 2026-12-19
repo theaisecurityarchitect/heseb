@@ -288,6 +288,17 @@ pub struct TableRef {
     pub columns: Option<(String, String)>,
 }
 
+impl TableRef {
+    /// Whether it names one cell: one column of the row of the formula, of
+    /// the headers or of the totals.
+    pub fn is_one_cell(&self) -> bool {
+        matches!(
+            self.items[..],
+            [TableItem::ThisRow | TableItem::Headers | TableItem::Totals]
+        ) && self.columns.as_ref().is_some_and(|(a, b)| a == b)
+    }
+}
+
 /// An operator with one operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
@@ -704,6 +715,28 @@ impl Printer<'_> {
                 for (op, b) in spine.into_iter().rev() {
                     out.push_str(op.as_str());
                     self.expr(b, out, scopes);
+                }
+            }
+            Expr::Call(name, args)
+                if self.dialect != Dialect::File
+                    && matches!(&args[..], [Expr::Ref(r)] if r.area.kind != AreaKind::Cell)
+                    && name.starts_with("_TRO_") =>
+            {
+                let mut range = String::new();
+                self.expr(&args[0], &mut range, scopes);
+                let dots = match name.as_str() {
+                    "_TRO_ALL" => ".:.",
+                    "_TRO_LEADING" => ".:",
+                    _ => ":.",
+                };
+                // The last colon; another one may stand in the names of sheets.
+                match range.rsplit_once(':') {
+                    Some((from, to)) => {
+                        out.push_str(from);
+                        out.push_str(dots);
+                        out.push_str(to);
+                    }
+                    None => out.push_str(&range),
                 }
             }
             Expr::Call(name, args) => {
