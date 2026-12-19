@@ -1627,3 +1627,73 @@ fn pivot_tables_over_many_columns() {
     }
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
+
+#[test]
+fn data_of_odd_shapes_is_bounded() {
+    let start = std::time::Instant::now();
+    let rows = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(",");
+    let book = |data: &str| {
+        format!(r#"{{ "heseb": 1, "data": {{ "d": [{data}] }}, "sheets": [{{ "name": "S" }}] }}"#)
+    };
+    // Every row has a key of its own.
+    let e = heseb::plan(
+        &book(&rows(8000, &|i| format!(r#"{{ "k{i}": 1 }}"#))),
+        &Limits::default(),
+    );
+    let e = e.map(|_| ()).expect_err("too many gaps").to_string();
+    assert!(e.contains("too many different keys"), "{e}");
+    let fine = book(&rows(1000, &|i| format!(r#"{{ "k{i}": 1 }}"#)));
+    assert!(heseb::plan(&fine, &Limits::default()).is_ok());
+
+    // One long text for many columns.
+    let cols = rows(300, &|i| format!(r#"{{ "name": "c{i}" }}"#));
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{ "name": "T", "columns": [{cols}], "rows": [[1]] }}] }}] }}"#
+    );
+    let file = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let fields = rows(300, &|i| format!(r#""c{i}": "x""#));
+    let edit = format!(
+        r#"{{ "heseb": 1, "data": {{ "d": [{{ "x": "{}" }}] }}, "tables": {{ "T": {{ "from": "d", "fields": {{ {fields} }} }} }} }}"#,
+        "x".repeat(2 << 20)
+    );
+    let e = heseb::edit::edit(&file.xlsx, &edit, &Limits::default()).map(|_| ());
+    let e = e.expect_err("too much").to_string();
+    assert!(e.contains("more than 512 MB"), "{e}");
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}
+
+#[test]
+fn long_labels_of_pivot_tables_are_bounded() {
+    let pivots = |many: u32| {
+        (0..many)
+            .map(|i| {
+                format!(
+                    r#"{{ "source": "S!A1:B51", "at": "A{}", "rows": ["k"], "values": ["v"] }}"#,
+                    1 + i * 70
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let book = |many: u32, n: u32| {
+        let pivots = pivots(many);
+        format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [["k", "v"]], "cells": {{ "A2:A51": {{ "formula": "=REPT(\"x\",{n})&ROW()" }}, "B2:B51": 1 }} }}, {{ "name": "P", "pivots": [{pivots}] }}] }}"#
+        )
+    };
+    let limits = Limits {
+        text_bytes: 2 << 20,
+        ..Limits::default()
+    };
+    let p = heseb::plan(&book(8, 4000), &limits).unwrap_or_else(|e| panic!("{e}"));
+    let told = p
+        .warnings
+        .iter()
+        .filter(|w| w.message.contains("labels are too long"));
+    assert!(told.count() >= 2, "{:?}", p.warnings);
+    let p = heseb::plan(&book(20, 40), &limits).unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let e = heseb::plan(&book(20, 4000), &limits).map(|_| ());
+    let e = e.expect_err("too much").to_string();
+    assert!(e.contains("labels of all pivot tables come to more"), "{e}");
+}

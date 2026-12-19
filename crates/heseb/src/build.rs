@@ -584,6 +584,8 @@ struct Builder<'a> {
     drawings: usize,
     picture_bytes: usize,
     row_work: u64,
+    /// The bytes of the labels that pivot tables read.
+    pivot_text: u64,
     /// The steps taken to add up pivot tables.
     pivot_work: u64,
     /// The checked pivot tables of each sheet, until they are placed.
@@ -651,6 +653,7 @@ pub fn build(
         drawings: 0,
         picture_bytes: 0,
         row_work: 0,
+        pivot_text: 0,
         pivot_work: 0,
         planned: None,
         pivot_readers: HashSet::new(),
@@ -1178,10 +1181,10 @@ impl Builder<'_> {
                 ),
             }
         } else if let Some(s) = &cell.error {
-            match ErrKind::parse(s) {
+            match ErrKind::parse(s).filter(|k| ErrKind::GIVEN.contains(k)) {
                 Some(k) => d.content = Content::Error(k),
                 None => {
-                    let all: Vec<&str> = ErrKind::ALL.iter().map(|k| k.as_str()).collect();
+                    let all: Vec<&str> = ErrKind::GIVEN.iter().map(|k| k.as_str()).collect();
                     self.err(
                         &format!("{path}/error"),
                         format!("\"{s}\" is not an error value"),
@@ -2604,12 +2607,17 @@ impl Builder<'_> {
         // Where each column finds its value in the data.
         let mut data_cols: Vec<Option<usize>> = Vec::new();
         if let Some(d) = data {
+            let mut exact: HashMap<&str, usize> = HashMap::new();
+            let mut small: HashMap<String, usize> = HashMap::new();
+            for (i, k) in d.columns.iter().enumerate() {
+                exact.entry(k).or_insert(i);
+                small.entry(k.to_lowercase()).or_insert(i);
+            }
             for (ci, c) in cols.iter().enumerate() {
-                let found = d.columns.iter().position(|k| *k == c.field).or_else(|| {
-                    d.columns
-                        .iter()
-                        .position(|k| k.eq_ignore_ascii_case(&c.field))
-                });
+                let found = exact.get(c.field.as_str());
+                let found = found
+                    .or_else(|| small.get(&c.field.to_lowercase()))
+                    .copied();
                 if found.is_none() && c.formula.is_none() {
                     let names: Vec<&str> = d.columns.iter().map(String::as_str).collect();
                     let hint = suggest(&c.field, &names)

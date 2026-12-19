@@ -268,19 +268,26 @@ enum Way {
     Above,
     /// The nearest one on the left.
     Left,
+    /// The nearest one below.
+    Below,
+    /// The nearest one on the right.
+    Right,
 }
 
 /// How far a formula looks for another one of the same list.
-const REACH: u32 = 8;
+const REACH: i32 = 8;
 
-/// The nearest formula before a cell, in steps of rows and columns.
-fn formula_before<'a>(
+/// The nearest formula to a cell, in steps of rows and columns.
+fn formula_near<'a>(
     sheet: &'a SheetIndex,
     c: &CellIx,
-    (rows, cols): (u32, u32),
+    (rows, cols): (i32, i32),
 ) -> Option<&'a CellIx> {
     (1..=REACH)
-        .map_while(|n| Some((c.row.checked_sub(n * rows)?, c.col.checked_sub(n * cols)?)))
+        .map_while(|n| {
+            let row = c.row.checked_add_signed(n * rows)?;
+            Some((row, c.col.checked_add_signed(n * cols)?))
+        })
         .filter_map(|(row, col)| sheet.cell(row, col))
         .find(|o| o.formula.is_some())
 }
@@ -406,6 +413,8 @@ pub(super) struct Follow<'g> {
     insert: Option<&'g Inserts>,
     /// For rows put in: over how many rows the formula read is used.
     pub height: Cell<u32>,
+    /// The first of those rows, if it is known.
+    pub first: Cell<Option<u32>>,
 }
 
 impl<'g> Follow<'g> {
@@ -421,7 +430,46 @@ impl<'g> Follow<'g> {
             work: Cell::new(work),
             insert: Some(ins),
             height: Cell::new(1),
+            first: Cell::new(None),
         }
+    }
+
+    /// Follows tables that grow.
+    pub(super) fn growing(book: &crate::book::Book, growths: &'g [Growth], work: u64) -> Self {
+        let mut by_sheet: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, g) in growths.iter().enumerate().filter(|(_, g)| g.by > 0) {
+            by_sheet.entry(g.sheet).or_default().push(i);
+        }
+        let mut sheets = HashMap::new();
+        for (i, s) in book.sheets.iter().enumerate() {
+            sheets.entry(s.name.to_lowercase()).or_insert(i);
+        }
+        Self {
+            growths,
+            by_sheet,
+            sheets,
+            counts: Cell::new(Counts::default()),
+            nodes: Cell::new(0),
+            bytes: Cell::new(0),
+            work: Cell::new(work),
+            insert: None,
+            height: Cell::new(1),
+            first: Cell::new(None),
+        }
+    }
+
+    /// An instruction, whose formula names cells as they stood before. It
+    /// follows the tables as if it had been in the file.
+    pub(super) fn adopt(&self, mut op: SetOp, home: usize) -> SetOp {
+        if self.by_sheet.is_empty() {
+            return op;
+        }
+        if let Body::Formula(e) = &op.body {
+            if let Some(new) = self.expr(e, Some(home), false, &|_, _, _| Spot::FREE) {
+                op.body = Body::Formula(Arc::new(new));
+            }
+        }
+        op
     }
 
     pub(super) fn lost(&self, what: Lost) {
@@ -470,7 +518,9 @@ impl<'g> Follow<'g> {
         spot: &dyn Fn(&Growth, usize, &Area) -> Spot,
     ) -> Option<Expr> {
         if let Some(ins) = self.insert {
-            return ins.expr(e, home, self.height.get(), &|l| self.lost(l));
+            return ins.expr(e, home, self.height.get(), self.first.get(), &|l| {
+                self.lost(l);
+            });
         }
         let mut out: Option<Expr> = None;
         let mut index = 0usize;
@@ -775,6 +825,10 @@ impl<'g> Moves<'g> {
 impl Work<'_, '_> {
     /// Puts the rows of data in the place of rows that are written out.
     pub(super) fn rows_from_data(&mut self, edit: &mut Edit) {
+        // Many tables may take the same data, many columns the same field.
+        let (mut cells, mut bytes) = (0u64, 0u64);
+        // The columns of each data as they are written and in small letters.
+        let mut heads: HashMap<&str, [HashMap<String, usize>; 2]> = HashMap::new();
         for (name, change) in &mut edit.tables {
             let path = format!("/tables/{}", esc(name));
             let Some(from) = &change.from else {
@@ -805,19 +859,23 @@ impl Work<'_, '_> {
                 continue;
             };
             let width = table.columns.len() as u64;
-            if width.saturating_mul(data.rows.len() as u64) > self.limits.cells {
+            cells = cells.saturating_add(width.saturating_mul(data.rows.len() as u64));
+            if cells > self.limits.cells {
                 let message = format!("the new rows have more than {} cells", self.limits.cells);
                 self.err(&path, message, None);
                 continue;
             }
+            let [exact, small] = heads.entry(from).or_insert_with(|| {
+                let mut out = [HashMap::new(), HashMap::new()];
+                for (i, c) in data.columns.iter().enumerate() {
+                    out[0].entry(c.clone()).or_insert(i);
+                    out[1].entry(c.to_lowercase()).or_insert(i);
+                }
+                out
+            });
             let find = |want: &str| {
-                let mut all = data.columns.iter();
-                let exact = all.position(|c| c == want);
-                exact.or_else(|| {
-                    let want = want.to_lowercase();
-                    let mut all = data.columns.iter();
-                    all.position(|c| c.to_lowercase() == want)
-                })
+                let found = exact.get(want);
+                found.or_else(|| small.get(&want.to_lowercase())).copied()
             };
             let mut problems: Vec<(String, String, Option<String>)> = Vec::new();
             let columns: Vec<&str> = table.columns.iter().map(String::as_str).collect();
@@ -864,6 +922,24 @@ impl Work<'_, '_> {
                     some.join(", ")
                 )
             });
+            // How often each column of the data is taken.
+            let mut times: HashMap<usize, u64> = HashMap::new();
+            for p in places.iter().flatten() {
+                *times.entry(*p).or_default() += 1;
+            }
+            for row in &data.rows {
+                for (p, n) in &times {
+                    if let Some(serde_json::Value::String(s)) = row.get(*p) {
+                        bytes = bytes.saturating_add(s.len() as u64 * n);
+                    }
+                }
+            }
+            if bytes > self.limits.text_bytes {
+                let mb = self.limits.text_bytes >> 20;
+                let message = format!("the texts of the new rows come to more than {mb} MB");
+                self.err(&path, message, None);
+                continue;
+            }
             change.add = data
                 .rows
                 .iter()
@@ -1244,28 +1320,10 @@ impl Work<'_, '_> {
     /// Makes the tables longer, with the new rows still empty, and lets
     /// everything that names their cells follow.
     pub(super) fn grow(&mut self, growths: &[Growth]) -> Result<(), String> {
-        let mut by_sheet: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (i, g) in growths.iter().enumerate().filter(|(_, g)| g.by > 0) {
-            by_sheet.entry(g.sheet).or_default().push(i);
-        }
-        if by_sheet.is_empty() {
+        let follow = Follow::growing(&self.book, growths, self.work);
+        if follow.by_sheet.is_empty() {
             return Ok(());
         }
-        let mut sheets = HashMap::new();
-        for (i, s) in self.book.sheets.iter().enumerate() {
-            sheets.entry(s.name.to_lowercase()).or_insert(i);
-        }
-        let follow = Follow {
-            growths,
-            by_sheet,
-            sheets,
-            counts: Cell::new(Counts::default()),
-            nodes: Cell::new(0),
-            bytes: Cell::new(0),
-            work: Cell::new(self.work),
-            insert: None,
-            height: Cell::new(1),
-        };
         for si in 0..self.sheets.len() {
             let Some(sheet) = self.sheets[si].as_ref() else {
                 continue;
@@ -1363,6 +1421,7 @@ impl Work<'_, '_> {
         rows: &[EditRow],
         from: Option<&str>,
         styles: &mut StyleBook,
+        follow: &Follow<'_>,
     ) -> Result<(), String> {
         let columns = self.book.tables[g.table].columns.clone();
         let calculated = self.book.tables[g.table].calculated.clone();
@@ -1542,6 +1601,7 @@ impl Work<'_, '_> {
                         if let Some(ins) = &self.inserted {
                             op = ins.adopt(op, g.sheet);
                         }
+                        op = follow.adopt(op, g.sheet);
                         // In a column of dates a text that is a date is one.
                         if let (Shows::Dates | Shows::Times, Body::Value(Value::Text(t))) =
                             (shows[ci], &op.body)
@@ -1775,9 +1835,11 @@ impl Work<'_, '_> {
             let text = self.book.pkg.read_text(&part)?;
             let all = |_: &Growth, _: usize, _: &Area| Spot::FREE;
             let out = patch::map_elements(&text, &mut |at| match at.name {
-                "f" => {
+                // The second one keeps all the cells of a chart that leaves
+                // some out.
+                "f" | "sqref" => {
                     let data = matches!(at.around, "cat" | "val" | "xVal" | "yVal" | "bubbleSize")
-                        || matches!(at.parent, "strDim" | "numDim");
+                        || matches!(at.parent, "strDim" | "numDim" | "fullRef" | "levelRef");
                     let one = if data { One::Data } else { One::Other };
                     Change::text(at.text.and_then(|t| {
                         follow.text(&unescape(t), None, false, &|_, _, _| Spot {
@@ -1793,7 +1855,7 @@ impl Work<'_, '_> {
                     Some(v) => Change::attr("textlink", v),
                     None => Change::default(),
                 },
-                "worksheetSource" => {
+                "worksheetSource" | "rangeSet" => {
                     let sheet = attr(at.attrs, "sheet")
                         .and_then(|s| follow.sheets.get(&s.to_lowercase()).copied());
                     let range = attr(at.attrs, "ref").and_then(|v| Range::parse(&v));
@@ -1921,7 +1983,7 @@ impl Work<'_, '_> {
 #[derive(Debug, Default)]
 pub(super) struct Above {
     /// The cells with notes.
-    notes: Vec<CellRef>,
+    pub(super) notes: Vec<CellRef>,
     /// The cells under charts, pictures and shapes.
     pub things: Vec<Range>,
     /// The cells data tables put their inputs into.
@@ -2292,13 +2354,16 @@ fn sheet_writes(
                 found.and_then(|n| n.1.as_ref()?.get(i).copied())
             };
             if !within {
-                let beside = [(Way::Above, (1, 0)), (Way::Left, (0, 1))];
-                let others = beside.map(|(way, step)| look(way, formula_before(sheet, c, step)));
+                let beside = [(Way::Above, (-1, 0)), (Way::Left, (0, -1))];
+                let others = beside.map(|(way, step)| look(way, formula_near(sheet, c, step)));
                 if g.tail(a) {
-                    spot.tail = others
-                        .iter()
-                        .flatten()
-                        .any(|o| o.abs[3] && o.range.r2 == a.range.r2 && o.range.r1 != a.range.r1);
+                    // The first one of a list has the others after it.
+                    let after = [(Way::Below, (1, 0)), (Way::Right, (0, 1))];
+                    let after = after.map(|(way, step)| look(way, formula_near(sheet, c, step)));
+                    spot.tail =
+                        others.iter().chain(&after).flatten().any(|o| {
+                            o.abs[3] && o.range.r2 == a.range.r2 && o.range.r1 != a.range.r1
+                        });
                     if !spot.tail {
                         follow.count(|c| c.loose += 1);
                     }

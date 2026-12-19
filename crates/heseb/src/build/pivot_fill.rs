@@ -310,6 +310,33 @@ impl Axis {
     }
 }
 
+/// The cells of a pivot table, while it is put together: row, column,
+/// content, number format and how far it is moved in.
+struct Cells {
+    list: Vec<(u32, u32, Content, Option<String>, u8)>,
+    /// How many bytes of text it may still have.
+    left: u64,
+    full: bool,
+}
+
+impl Cells {
+    /// Counts a text. A label may be repeated many times.
+    fn fits(&mut self, c: &Content) -> bool {
+        if let Content::Text(t) = c {
+            let left = self.left.checked_sub(t.len() as u64);
+            self.full |= left.is_none() || utf16_len(t) > MAX_CELL_TEXT;
+            self.left = left.unwrap_or(0);
+        }
+        !self.full
+    }
+
+    fn push(&mut self, cell: (u32, u32, Content, Option<String>, u8)) {
+        if self.fits(&cell.2) {
+            self.list.push(cell);
+        }
+    }
+}
+
 impl Builder<'_> {
     /// The value of a cell of the plan. `None` if it is not known.
     pub(super) fn plan_value(&self, sheet: usize, row: u32, col: u32) -> Option<Value> {
@@ -333,6 +360,22 @@ impl Builder<'_> {
             },
             Content::Spilled(v) => v.clone(),
         })
+    }
+
+    /// The bytes of the texts in some columns of a source.
+    pub(super) fn label_bytes(
+        &self,
+        source: &ChartRange,
+        fields: impl Iterator<Item = usize>,
+        last: u32,
+    ) -> u64 {
+        let r = source.range;
+        let cells = fields.flat_map(|f| (r.r1 + 1..=last).map(move |row| (row, r.c1 + f as u32)));
+        let text = |(row, col)| match self.plan_value(source.sheet, row, col) {
+            Some(Value::Text(t)) => t.len() as u64,
+            _ => 0,
+        };
+        cells.map(text).sum()
     }
 
     /// The label of a cell of a source.
@@ -444,6 +487,11 @@ impl Builder<'_> {
         let places =
             (p.rows.len() as u64 + 1) * (p.columns.len() as u64 + 1) + p.filters.len() as u64;
         let work = u64::from(last - r.r1 + 1) * places * p.values.len() as u64;
+        // Long labels take their time to be put in order.
+        let fields = p.rows.iter().chain(&p.columns).chain(&p.filters);
+        let fields = fields.filter_map(|f| p.fields.iter().position(|x| x == f));
+        let long = self.label_bytes(&p.source, fields, last) / 8;
+        let work = work.saturating_add(long);
         self.pivot_work = self.pivot_work.saturating_add(work);
         if self.pivot_work > self.limits.cells.saturating_mul(4) {
             return Err("there is too much to add up".into());
@@ -525,7 +573,11 @@ impl Builder<'_> {
         }
 
         // ----- its cells -----
-        let mut out: Vec<(u32, u32, Content, Option<String>, u8)> = Vec::new();
+        let mut out = Cells {
+            list: Vec::new(),
+            left: self.limits.text_bytes.saturating_sub(self.text),
+            full: false,
+        };
         let text = |t: &str| Content::Text(t.to_owned());
         for (i, f) in p.filters.iter().enumerate() {
             let row = p.at.row + i as u32;
@@ -642,7 +694,27 @@ impl Builder<'_> {
                 }
             }
         }
-        for (row, col, content, format, label) in out {
+        let mut shape = PivotShape {
+            labels: Vec::new(),
+            rows: rows.shape(&lines),
+            columns: cols.shape(&columns),
+        };
+        let names = p.rows.iter().chain(&p.columns).chain(&p.filters);
+        let lists = [&rows, &cols].into_iter().chain(&filters);
+        for (name, list) in names.zip(lists.flat_map(|a| &a.labels)) {
+            if let Some(field) = p.fields.iter().position(|f| f == name) {
+                let labels = self.pivot_labels(p, list);
+                for l in &labels {
+                    out.fits(&l.content);
+                }
+                shape.labels.push((field, labels));
+            }
+        }
+        if out.full {
+            return Err("its labels are too long".into());
+        }
+        self.text = self.limits.text_bytes - out.left;
+        for (row, col, content, format, label) in out.list {
             if !self.count_cell("") {
                 return Ok(());
             }
@@ -673,18 +745,6 @@ impl Builder<'_> {
         s.used_rows = s.used_rows.max(end.0);
         s.used_cols = s.used_cols.max(end.1);
         p.body = Some(body);
-        let mut shape = PivotShape {
-            labels: Vec::new(),
-            rows: rows.shape(&lines),
-            columns: cols.shape(&columns),
-        };
-        let names = p.rows.iter().chain(&p.columns).chain(&p.filters);
-        let lists = [&rows, &cols].into_iter().chain(&filters);
-        for (name, list) in names.zip(lists.flat_map(|a| &a.labels)) {
-            if let Some(field) = p.fields.iter().position(|f| f == name) {
-                shape.labels.push((field, self.pivot_labels(p, list)));
-            }
-        }
         p.shape = Some(Box::new(shape));
         Ok(())
     }

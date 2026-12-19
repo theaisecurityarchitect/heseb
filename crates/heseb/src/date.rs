@@ -116,6 +116,21 @@ pub fn hms_from_serial(serial: f64) -> (u32, u32, u32, bool) {
     (secs / 3600, secs / 60 % 60, secs % 60, false)
 }
 
+/// The year, month, day, hour, minute and second of a serial number, rounded
+/// to the second. The last moment there is stays in the year 9999.
+pub fn moment(serial: f64) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let (h, min, s, next) = hms_from_serial(serial);
+    let day = serial.floor();
+    if next {
+        if let Some((y, m, d)) = ymd_from_serial(day + 1.0) {
+            return Some((y, m, d, 0, 0, 0));
+        }
+    }
+    let (y, m, d) = ymd_from_serial(day)?;
+    let (h, min, s) = if next { (23, 59, 59) } else { (h, min, s) };
+    Some((y, m, d, h, min, s))
+}
+
 /// Reads `2026-01-31`, `2026-01-31T12:30`, `2026-01-31 12:30:15.5` or a
 /// time alone, `12:30` and `12:30:15`. A trailing `Z` is allowed and ignored:
 /// a workbook knows no time zones.

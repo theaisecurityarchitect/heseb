@@ -1466,13 +1466,16 @@ impl Decode for Name {
     }
 }
 
+/// The most gaps in rows of data that are objects with different keys.
+const MAX_GAPS: usize = 4_000_000;
+
 /// Data handed over with the workbook: rows as arrays under column names,
 /// or rows as objects.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DataSet {
     /// The names of the columns.
     pub columns: Vec<String>,
-    /// The rows, each in the order of the columns.
+    /// The rows, each in the order of the columns. A row may end early.
     pub rows: Vec<Vec<Value>>,
 }
 
@@ -1495,6 +1498,10 @@ impl Decode for DataSet {
             // first appear.
             Value::Array(items) => {
                 let mut out = Self::default();
+                let mut places: std::collections::HashMap<&str, usize> =
+                    std::collections::HashMap::new();
+                // The gaps in rows that lack a column.
+                let mut gaps = 0usize;
                 for (i, item) in items.iter().enumerate() {
                     let Value::Object(map) = item else {
                         cx.index(i, |cx| {
@@ -1502,16 +1509,26 @@ impl Decode for DataSet {
                         });
                         continue;
                     };
-                    let mut row = vec![Value::Null; out.columns.len()];
+                    // A row ends with the last value it has.
+                    let mut row = Vec::with_capacity(map.len());
                     for (k, fv) in map {
-                        let col = match out.columns.iter().position(|c| c == k) {
-                            Some(c) => c,
-                            None => {
-                                out.columns.push(k.clone());
-                                row.push(Value::Null);
-                                out.columns.len() - 1
+                        let col = *places.entry(k).or_insert_with(|| {
+                            out.columns.push(k.clone());
+                            out.columns.len() - 1
+                        });
+                        if col >= row.len() {
+                            gaps += col - row.len();
+                            if gaps > MAX_GAPS {
+                                cx.index(i, |cx| {
+                                    cx.error(
+                                        "the rows of the data have too many different keys",
+                                        Some("give every row the same keys".into()),
+                                    );
+                                });
+                                return None;
                             }
-                        };
+                            row.resize(col + 1, Value::Null);
+                        }
                         row[col] = cx.index(i, |cx| cx.key(k, |cx| scalar(fv, cx)));
                     }
                     out.rows.push(row);

@@ -41,6 +41,17 @@ impl ErrKind {
         Self::Calc,
     ];
 
+    /// The error values a cell can hold without a formula that gives them.
+    pub const GIVEN: [Self; 7] = [
+        Self::Null,
+        Self::Div0,
+        Self::Value,
+        Self::Ref,
+        Self::Name,
+        Self::Num,
+        Self::NA,
+    ];
+
     /// The text of the error as Excel shows it.
     pub const fn as_str(self) -> &'static str {
         match self {

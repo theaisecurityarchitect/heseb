@@ -1629,7 +1629,8 @@ fn what_stands_below_a_table_moves_down() {
     let note = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>a</author></authors><commentList><comment ref="A2" authorId="0"><text/></comment><comment ref="B9" authorId="0"><text/></comment></commentList></comments>"#;
     let boxes = r##"<xml xmlns:v="v" xmlns:x="x"><v:shape><x:ClientData ObjectType="Note"><x:Anchor>1, 15, 7, 2, 3, 15, 11, 4</x:Anchor><x:Row>8</x:Row><x:Column>1</x:Column></x:ClientData></v:shape></xml>"##;
     let second = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="2" name="Second" displayName="Second" ref="A8:B10"><autoFilter ref="A8:B10"/><tableColumns count="2"><tableColumn id="1" name="k"/><tableColumn id="2" name="v"/></tableColumns></table>"#;
-    let chart = r#"<c:chart xmlns:c="c"><c:f>Data!$B$9:$B$10</c:f></c:chart>"#;
+    let chart = r#"<c:chart xmlns:c="c"><c:val><c15:fullRef xmlns:c15="x"><c15:sqref>Data!$B$9:$B$10</c15:sqref></c15:fullRef></c:val><c:f>Data!$B$9:$B$10</c:f></c:chart>"#;
+    let sources = r#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cacheSource type="consolidation"><consolidation><rangeSets count="2"><rangeSet ref="A8:B10" sheet="Data"/><rangeSet ref="A1:B4" sheet="Data"/></rangeSets></consolidation></cacheSource></pivotCacheDefinition>"#;
     let mut parts = table_parts(
         &format!("{rows}{BELOW}"),
         SHARES_TABLE,
@@ -1640,6 +1641,7 @@ fn what_stands_below_a_table_moves_down() {
             ("xl/comments1.xml", note),
             ("xl/tables/table2.xml", second),
             ("xl/charts/chart9.xml", chart),
+            ("xl/pivotCache/pivotCacheDefinition9.xml", sources),
         ],
     );
     for p in &mut parts {
@@ -1720,7 +1722,13 @@ fn what_stands_below_a_table_moves_down() {
         .collect();
     assert_eq!(rows, ["17", "24", "2", "8", "2", "6"]);
     assert!(d.contains("textlink=\"Data!$B$11\""), "{d}");
-    assert!(part("xl/charts/chart9.xml").contains("Data!$B$11:$B$14"));
+    let c = part("xl/charts/chart9.xml");
+    assert_eq!(c.matches("Data!$B$11:$B$14").count(), 2, "{c}");
+    let c = part("xl/pivotCache/pivotCacheDefinition9.xml");
+    assert!(
+        c.contains("ref=\"A10:B14\"") && c.contains("ref=\"A1:B6\""),
+        "{c}"
+    );
     assert!(part("xl/workbook.xml").contains("\"Low\">Data!$B$11<"));
     assert!(warned(&done, "2 row(s) were put in above row 7"));
     assert!(warned(&done, "row 12 of the sheet \"Data\""));
@@ -1747,6 +1755,12 @@ fn lists_beside_a_growing_table_keep_their_form() {
         f("I28", "SUM(B$2:B4)"),
         f("C40", "SUM(B3:B$4)"),
     );
+    // The first of a list has the others below it.
+    let rows = format!(
+        "{rows}<row r=\"60\">{}</row><row r=\"61\">{}</row>",
+        f("C60", "SUM(B3:B$4)"),
+        f("C61", "SUM(B4:B$4)"),
+    );
     let file = with_table(&rows, SHARES_TABLE, "");
     let (sheet, _, done) = grown(&file, r#"{ "Shares": { "add": [[4, 4], [5, 8]] } }"#);
     for (at, f) in [
@@ -1762,9 +1776,106 @@ fn lists_beside_a_growing_table_keep_their_form() {
         // These stand alone: the first means all, the other is told.
         ("I28", "SUM(B$2:B6)"),
         ("C40", "SUM(B3:B$4)"),
+        ("C60", "SUM(B3:B$6)"),
+        ("C61", "SUM(B4:B$6)"),
     ] {
         let c = cell(&sheet, at);
         assert!(c.contains(&format!("<f>{f}</f>")), "{at}: {c}");
     }
     assert!(warned(&done, "reference"), "{:?}", done.warnings);
+}
+
+/// A table in A1:B5 with three rows and totals, and something in A9:B9.
+fn small_book(more: &str) -> Vec<u8> {
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{ "name": "T", "at": "A1", "columns": [{{ "name": "k" }}, {{ "name": "n", "total": "sum" }}], "rows": [["a", 1], ["b", 2], ["c", 3]] }}], "cells": {{ "A9": "x", "B9": 7 {more} }} }}] }}"#
+    );
+    let r = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    r.xlsx
+}
+
+#[test]
+fn formulas_in_the_instructions_name_what_the_file_had() {
+    for (rows, more) in [
+        (r#"["d", 4]"#, 1),
+        (r#"["d", 4], ["e", 5], ["f", 6], ["g", 7], ["h", 8]"#, 5),
+    ] {
+        let edit = format!(
+            r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [{rows}] }} }}, "cells": {{ "S": {{
+            "H1": {{ "formula": "=B5" }}, "H2": {{ "formula": "=B9" }}, "H3": {{ "formula": "=SUM(B2:B4)" }}, "H4": {{ "formula": "=B4" }} }} }} }}"#
+        );
+        let done = change(&small_book(""), &edit);
+        let s = text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml");
+        let sum: u32 = (1..=3 + more).sum();
+        let below = if more > 3 { 9 + more } else { 9 };
+        for (at, f, v) in [
+            ("H1", format!("B{}", 5 + more), sum),
+            ("H2", format!("B{below}"), 7),
+            ("H3", format!("SUM(B2:B{})", 4 + more), sum),
+            ("H4", "B4".to_owned(), 3),
+        ] {
+            let c = cell(&s, at);
+            assert!(c.contains(&format!("<f>{f}</f><v>{v}</v>")), "{c}");
+        }
+    }
+}
+
+#[test]
+fn rules_that_name_their_own_row_give_no_warning() {
+    let json = |rule: &str| {
+        format!(
+            r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{ "name": "T", "at": "A1", "columns": [{{ "name": "k" }}], "rows": [["a"], ["b"]] }}], "cells": {{ "A6": "x" }},
+            "conditional": [{{ "range": "E2:E12", "formula": "={rule}", "fill": "#ff0000" }}] }}] }}"##
+        )
+    };
+    for (rule, told) in [("E2=\"Total\"", false), ("E5=1", true), ("$E$5=1", false)] {
+        let json = json(&rule.replace('"', "\\\""));
+        let book = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+        let add = r#"{ "heseb": 1, "tables": { "T": { "add": [["c"], ["d"], ["e"], ["f"]] } } }"#;
+        let done = change(&book.xlsx, add);
+        assert!(warned(&done, "put in above row"), "{:?}", done.warnings);
+        assert_eq!(
+            warned(&done, "reference"),
+            told,
+            "{rule}: {:?}",
+            done.warnings
+        );
+    }
+}
+
+#[test]
+fn what_looks_for_a_place_in_whole_columns_is_not_kept() {
+    // Heseb does not calculate in a workbook that counts from 1904.
+    let file = small_book(r#", "G1": { "formula": "=MATCH(\"x\",A:A,0)" }"#);
+    let mut parts: Vec<(String, Vec<u8>)> = unzip(&file).into_iter().collect();
+    for p in &mut parts {
+        if p.0 == "xl/workbook.xml" {
+            let t = String::from_utf8(p.1.clone()).unwrap();
+            let new = if t.contains("<workbookPr ") {
+                t.replace("<workbookPr ", "<workbookPr date1904=\"1\" ")
+            } else {
+                t.replace("<workbookPr", "<workbookPr date1904=\"1\"")
+            };
+            p.1 = new.into_bytes();
+        }
+    }
+    let add =
+        r#"{ "heseb": 1, "tables": { "T": { "add": [["d", 1], ["e", 1], ["f", 1], ["g", 1]] } } }"#;
+    let done = change(&fixture::zip_of(&parts), add);
+    let s = text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml");
+    let c = cell(&s, "G1");
+    assert!(c.contains("<f>") && !c.contains("<v>9</v>"), "{c}");
+}
+
+#[test]
+fn a_table_at_the_end_of_the_sheet_stays_whole() {
+    let json = r#"{ "heseb": 1, "sheets": [{ "name": "S", "tables": [
+        { "name": "T", "at": "A1", "columns": [{ "name": "k" }], "rows": [["a"]] },
+        { "name": "U", "at": "C1048574", "columns": [{ "name": "u" }], "rows": [[null], [null]] }],
+        "cells": { "A4": "x" } }] }"#;
+    let book = heseb::render(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let add = r#"{ "heseb": 1, "tables": { "T": { "add": [["b"], ["c"], ["d"]] } } }"#;
+    let e = heseb::edit::edit(&book.xlsx, add, &Limits::default()).map(|_| ());
+    let e = e.expect_err("no room").to_string();
+    assert!(e.contains("no room for more rows"), "{e}");
 }

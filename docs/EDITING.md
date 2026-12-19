@@ -156,13 +156,17 @@ else moves. If something stands there, Heseb puts whole rows into the sheet
 above it, as Excel does when a person inserts rows: everything from there on
 moves down with its heights, looks, merged cells, rules, notes, charts and
 tables, and all references follow. A range around the new rows takes them
-in. Only as many rows are put in as are missing, and a warning says where.
+in. As many rows are put in as the table grows by, so that it keeps its
+distance, and a warning says where.
 What stands beside the table at that height moves as well; the warning says
 if that tears a block of cells apart.
 
 The places in the instructions are always those of the file as it was handed
 in: `"A12"` is the cell that was in A12, wherever it stands afterwards. The
-same holds for the cells their formulas name.
+same holds for the cells their formulas name: they follow the tables as if
+they had been in the file. So `=B5` means the totals if those were in B5, also
+in a new row that takes their place; there `[@Price]` names a cell of the own
+row.
 
 A filter that hides rows is not applied to the new ones, and
 rows that are hidden stay hidden; warnings say so.

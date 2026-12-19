@@ -623,5 +623,5 @@ tables, 500 charts, 200 pivot tables and 2000 pictures and text boxes; pictures 
 to 8192. The input may be 64 MB. The calculation stops after a fixed number
 of steps; what is left is calculated by Excel. All texts, comments, notes and
 formulas in the cells may come to 512 MB, where a range counts the text in
-each of its cells. A program that uses the
+each of its cells, and so may the labels that all pivot tables read. A program that uses the
 library can set its own limits.

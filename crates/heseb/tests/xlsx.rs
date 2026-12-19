@@ -2330,3 +2330,46 @@ fn comments_nobody_sees() {
         .expect("comments");
     assert!(c.1.contains("dT=\"9999-12-31T23:59:59.00\""), "{}", c.1);
 }
+
+#[test]
+fn dates_at_the_edges_as_labels_of_pivot_tables() {
+    let shared = |rows: &str| {
+        let json = format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "Data", "rows": [["d", "v"], {rows}] }},
+            {{ "name": "P", "pivots": [{{ "source": "Data!A1:B3", "rows": ["d"], "values": ["v"] }}] }}] }}"#
+        );
+        let p = render(&json);
+        let c = &p["xl/pivotCache/pivotCacheDefinition1.xml"];
+        let from = c.find("<sharedItems").expect("labels");
+        c[from..from + c[from..].find("</sharedItems>").expect("an end")].to_owned()
+    };
+    let s = shared(r#"[{ "date": "2026-01-31" }, 1], [{ "date": "9999-12-31" }, 2]"#);
+    assert!(s.contains("maxDate=\"9999-12-31T00:00:00\""), "{s}");
+    // Rounded up, the moment is on the next day.
+    let day = |n: &str| format!(r#"{{ "value": {n}, "format": "yyyy-mm-dd" }}"#);
+    let s = shared(&format!(
+        "[{}, 1], [{}, 2]",
+        day("46053.9999999"),
+        day("46000")
+    ));
+    assert!(s.contains("<d v=\"2026-02-01T00:00:00\"/>"), "{s}");
+    // Two in the same second are told apart as numbers.
+    let s = shared(&format!(
+        "[{}, 1], [{}, 2]",
+        day("46053.000001"),
+        day("46053")
+    ));
+    assert!(!s.contains("<d ") && s.contains("<n v=\"46053\"/>"), "{s}");
+}
+
+#[test]
+fn error_values_stand_alone() {
+    let p =
+        render(r##"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [[{ "error": "#N/A" }]] }] }"##);
+    let c = cell(&p["xl/worksheets/sheet1.xml"], "A1");
+    assert!(c.contains(" t=\"e\"><v>#N/A</v>"), "{c}");
+    let json =
+        r##"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [[{ "error": "#SPILL!" }]] }] }"##;
+    let e = heseb::plan(json, &Limits::default()).map(|_| ());
+    assert!(e.is_err_and(|e| e.to_string().contains("is not an error value")));
+}

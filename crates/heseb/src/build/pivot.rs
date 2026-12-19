@@ -404,6 +404,20 @@ impl Builder<'_> {
         if !self.spend_rows(data_rows.saturating_mul(keyed.max(1)), &sp) {
             return None;
         }
+        // Many pivot tables may read the same long texts.
+        let read = self.label_bytes(&source, placed[0].iter().chain(&placed[1]).copied(), last);
+        self.pivot_text = self.pivot_text.saturating_add(read);
+        if self.pivot_text > self.limits.text_bytes {
+            self.err(
+                &sp,
+                format!(
+                    "the labels of all pivot tables come to more than {} MB",
+                    self.limits.text_bytes >> 20
+                ),
+                None,
+            );
+            return None;
+        }
         let mut pivot = PlanPivot {
             name,
             at,
@@ -490,6 +504,7 @@ impl Builder<'_> {
     pub(super) fn plan_pivots(&mut self) {
         let wb = self.wb;
         self.pivots = 0;
+        self.pivot_text = 0;
         let mut all: Vec<Planned> = Vec::new();
         'sheets: for (si, s) in wb.sheets.iter().enumerate() {
             let mut here = Vec::new();

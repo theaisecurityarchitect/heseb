@@ -288,8 +288,8 @@ fn run_format(theme: &PlanTheme, r: &Run, base: &StyleProps) -> xl::Format {
 /// [`post::finish`] takes it away.
 const MARK: char = '\u{10FFFD}';
 
-/// The formula of a cell that another one fills with an error.
-const SPILLED: &str = "\u{10FFFD}";
+/// Stands for the formula of an error value that has none.
+const ALONE: &str = "\u{10FFFD}";
 /// Stands after the mark if there is no result.
 const NONE: char = '0';
 /// Stands after the mark if the result is the text that follows.
@@ -1059,8 +1059,9 @@ impl Writer<'_> {
                     ws.write_boolean_with_format(r, c16, *b, self.formats.get(cell.style))?;
                 }
                 Content::Error(k) => {
-                    // An error value is stored as the formula that gives it.
-                    let f = xl::Formula::new(k.as_str()).set_result(k.stored());
+                    // The writer has no way to store an error alone; the
+                    // formula is taken out afterwards.
+                    let f = xl::Formula::new(ALONE).set_result(k.stored());
                     ws.write_formula_with_format(r, c16, f, self.formats.get(cell.style))?;
                 }
                 Content::Rich(runs) => {
@@ -1115,9 +1116,7 @@ impl Writer<'_> {
                         ws.write_boolean_with_format(r, c16, *b, self.formats.get(cell.style))?;
                     }
                     Value::Err(k) => {
-                        // The writer has no way to store an error alone; the
-                        // formula that gives it is taken out afterwards.
-                        let f = xl::Formula::new(SPILLED).set_result(k.stored());
+                        let f = xl::Formula::new(ALONE).set_result(k.stored());
                         ws.write_formula_with_format(r, c16, f, self.formats.get(cell.style))?;
                     }
                     _ => {}

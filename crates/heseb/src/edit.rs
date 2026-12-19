@@ -627,10 +627,11 @@ impl Work<'_, '_> {
                     }
                 } else {
                     let s = c.error.as_deref().unwrap_or_default();
-                    match ErrKind::parse(s.trim()) {
+                    match ErrKind::parse(s.trim()).filter(|k| ErrKind::GIVEN.contains(k)) {
                         Some(k) => (Body::Value(Value::Err(k)), None),
                         None => {
-                            let all: Vec<&str> = ErrKind::ALL.iter().map(|k| k.as_str()).collect();
+                            let all: Vec<&str> =
+                                ErrKind::GIVEN.iter().map(|k| k.as_str()).collect();
                             self.err(
                                 path,
                                 format!("\"{s}\" is not an error value"),
@@ -1628,6 +1629,7 @@ pub fn edit_with_data(
         growths.clear();
     }
     let growths = growths;
+    let follow = grow::Follow::growing(&w.book, &growths, w.work);
 
     // ----- names -----
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1707,6 +1709,7 @@ pub fn edit_with_data(
                     if let Some(ins) = &w.inserted {
                         op = ins.adopt(op, si);
                     }
+                    op = follow.adopt(op, si);
                     w.set((si, range.r1, range.c1), op);
                 }
             }
@@ -1808,6 +1811,7 @@ pub fn edit_with_data(
                     if let Some(ins) = &w.inserted {
                         one = ins.adopt(one, si);
                     }
+                    one = follow.adopt(one, si);
                     w.set((si, now, col), one);
                 }
             }
@@ -1819,11 +1823,15 @@ pub fn edit_with_data(
         let change = &edit.tables[&g.key];
         let rows = &change.add;
         rows_added += rows.len();
-        w.fill(g, rows, change.from.as_deref(), &mut style_book)
+        w.fill(g, rows, change.from.as_deref(), &mut style_book, &follow)
             .map_err(Error::Input)?;
     }
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
+    }
+    if follow.work.get() > MAX_WORK {
+        let message = "the formulas in the changes are too many to follow tables that grow";
+        return Err(Error::Input(message.into()));
     }
     if w.ops.is_empty() && !w.book.pkg.changed() {
         w.warn(

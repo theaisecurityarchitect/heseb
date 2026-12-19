@@ -701,13 +701,24 @@ fn pivot_lines(name: &str, lines: &[PivotLine], values: usize) -> String {
 /// Whether the labels of a field are dates, but for empty cells.
 fn all_dates(labels: &[PivotLabel]) -> bool {
     let mut full = labels.iter().filter(|l| l.content != Content::Blank);
-    full.clone().next().is_some() && full.all(|l| l.date)
+    if full.clone().next().is_none() || !full.clone().all(|l| l.date) {
+        return false;
+    }
+    // Moments are written by the second. Two in the same one would be the
+    // same label twice; as numbers they are not.
+    let mut seen = std::collections::HashSet::new();
+    full.all(|l| match &l.content {
+        Content::Number(n) => seen.insert(moment(*n)),
+        _ => false,
+    })
 }
+
+/// The 31st of December 9999, the last day there is.
+const LAST_DAY: f64 = 2_958_465.0;
 
 /// A moment as the labels of pivot tables write it.
 fn moment(serial: f64) -> String {
-    let (y, m, d) = crate::date::ymd_from_serial(serial).unwrap_or((1900, 1, 1));
-    let (h, min, s, _) = crate::date::hms_from_serial(serial);
+    let (y, m, d, h, min, s) = crate::date::moment(serial).unwrap_or((1900, 1, 1, 0, 0, 0));
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}")
 }
 
@@ -748,7 +759,7 @@ fn shared_items(labels: &[PivotLabel]) -> String {
             }
             Content::Error(e) => {
                 kinds[3] = true;
-                items.push_str(&format!("<e v=\"{}\"/>", e.as_str()));
+                items.push_str(&format!("<e v=\"{}\"/>", e.stored()));
             }
             _ => {
                 blank = true;
@@ -778,7 +789,7 @@ fn shared_items(labels: &[PivotLabel]) -> String {
     if dates {
         say("minDate", moment(least.floor()));
         // The day after the last.
-        say("maxDate", moment(most.floor() + 1.0));
+        say("maxDate", moment((most.floor() + 1.0).min(LAST_DAY)));
     } else if kinds[1] {
         say("containsNumber", "1".into());
         if whole {
@@ -823,6 +834,7 @@ fn has_marks(s: &PlanSheet) -> bool {
     s.cells.values().any(|c| match &c.content {
         Content::Formula(f) => super::marked(f.result.as_ref()).is_some(),
         Content::Spilled(v) => matches!(v, Value::Err(_)),
+        Content::Error(_) => true,
         _ => false,
     })
 }
@@ -831,7 +843,7 @@ fn has_marks(s: &PlanSheet) -> bool {
 /// the writer would store a 0. Takes the formula away where only its result
 /// is meant.
 fn results(xml: &str) -> String {
-    let formula = format!("<f>{}</f>", super::SPILLED);
+    let formula = format!("<f>{}</f>", super::ALONE);
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(at) = rest.find(super::MARK) {

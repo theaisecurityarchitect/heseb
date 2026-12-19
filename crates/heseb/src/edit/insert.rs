@@ -21,6 +21,8 @@ use crate::xml::{attr, local, unescape};
 pub(super) struct Inserts {
     /// Before which row, and how many, in rising order.
     by_sheet: HashMap<usize, Vec<(u32, u32)>>,
+    /// The same with how many in all up to there, for looking up.
+    sums: HashMap<usize, Vec<(u32, u32)>>,
     /// The sheets by name in small letters.
     pub sheets: HashMap<String, usize>,
 }
@@ -42,9 +44,23 @@ impl Inserts {
 
     /// Where a row of a sheet stands afterwards.
     pub(super) fn row(&self, sheet: usize, row: u32) -> u32 {
-        let list = self.by_sheet.get(&sheet).map_or(&[][..], Vec::as_slice);
-        let above = list.iter().take_while(|(at, _)| *at <= row);
-        above.fold(row, |to, (_, by)| to.saturating_add(*by))
+        let list = self.sums.get(&sheet).map_or(&[][..], Vec::as_slice);
+        match list.partition_point(|(at, _)| *at <= row) {
+            0 => row,
+            n => row.saturating_add(list[n - 1].1),
+        }
+    }
+
+    /// Makes it ready for looking up, once all rows are known.
+    fn add_up(&mut self) {
+        self.sums.clone_from(&self.by_sheet);
+        for list in self.sums.values_mut() {
+            let mut all = 0u32;
+            for (_, by) in list {
+                all = all.saturating_add(*by);
+                *by = all;
+            }
+        }
     }
 
     /// Where a cell stands afterwards.
@@ -86,13 +102,25 @@ impl Inserts {
         }
     }
 
+    /// Whether a reference from a row to another one means other cells in
+    /// some of the rows it is used in, though all of them move. `first` and
+    /// `last` are those rows, `at` is what the first one names.
+    fn breaks(&self, sheet: usize, first: u32, last: u32, at: u32) -> bool {
+        let far = (i64::from(at) + i64::from(last) - i64::from(first)).max(0);
+        let far = far.min(i64::from(MAX_ROWS) - 1) as u32;
+        // What names its own row goes along with it.
+        at != first && self.within(sheet, first.min(at), last.max(far))
+    }
+
     /// A formula afterwards. `None` if it stays the same. `height` is over
-    /// how many rows it is used, from the one it is written for.
+    /// how many rows it is used, from the one it is written for; that one is
+    /// `first`, if it is known.
     pub(super) fn expr(
         &self,
         e: &Expr,
         home: Option<usize>,
         height: u32,
+        first: Option<u32>,
         lost: &dyn Fn(Lost),
     ) -> Option<Expr> {
         let new = |sheet: Option<&SheetRef>, a: &Area| -> Option<Range> {
@@ -110,8 +138,21 @@ impl Inserts {
             let sheet = self.sheet_of(sheet, home)?;
             let r = a.range;
             let end = |row: u32, fixed: bool| {
-                let far = row.saturating_add(height - 1).min(MAX_ROWS - 1);
-                !fixed && self.within(sheet, row, far)
+                let over = |s: usize, from: u32| {
+                    let far = from.saturating_add(height - 1).min(MAX_ROWS - 1);
+                    self.within(s, from, far)
+                };
+                if fixed || height == 1 {
+                    return false;
+                }
+                match (first, home) {
+                    (Some(first), Some(home)) if home == sheet => {
+                        let last = first.saturating_add(height - 1).min(MAX_ROWS - 1);
+                        self.breaks(sheet, first, last, row)
+                    }
+                    (Some(first), Some(home)) => over(sheet, row) || over(home, first),
+                    _ => over(sheet, row),
+                }
             };
             if end(r.r1, a.abs[1]) || (a.kind != AreaKind::Cell && end(r.r2, a.abs[3])) {
                 lost(Lost::Loose);
@@ -149,9 +190,13 @@ impl Inserts {
     fn stirs(&self, e: &Expr, home: Option<usize>, names: bool) -> bool {
         let mut out = false;
         e.walk(|e| match e {
-            Expr::Ref(r) if r.area.kind != AreaKind::Cols => {
+            Expr::Ref(r) => {
                 if let Some(s) = self.sheet_of(r.sheet.as_ref(), home) {
-                    out |= self.within(s, r.area.range.r1, r.area.range.r2);
+                    // In whole columns everything has another place.
+                    out |= match r.area.kind {
+                        AreaKind::Cols => self.on(s),
+                        _ => self.within(s, r.area.range.r1, r.area.range.r2),
+                    };
                 }
             }
             Expr::Name(_) => out |= names,
@@ -170,7 +215,7 @@ impl Inserts {
     /// in.
     pub(super) fn adopt(&self, mut op: SetOp, home: usize) -> SetOp {
         if let Body::Formula(e) = &op.body {
-            if let Some(new) = self.expr(e, Some(home), 1, &|_| {}) {
+            if let Some(new) = self.expr(e, Some(home), 1, None, &|_| {}) {
                 op.body = Body::Formula(std::sync::Arc::new(new));
             }
         }
@@ -341,7 +386,7 @@ fn moved_cells(
             e.walk(|_| n += 1);
         }
         follow.nodes.set(follow.nodes.get() + n);
-        if follow.nodes.get() > 4 * MAX_NODES || !follow.spend(1) {
+        if follow.nodes.get() > 4 * MAX_NODES || !follow.spend(n) {
             return Err("its formulas are too long to put rows in".into());
         }
         Ok(e)
@@ -373,7 +418,7 @@ fn moved_cells(
         if ins.stirs(&e, Some(si), names) {
             stirred.push((to, c.col));
         }
-        let moved = ins.expr(&e, Some(si), 1, &lost);
+        let moved = ins.expr(&e, Some(si), 1, None, &lost);
         if let Some(g) = group {
             if moved.is_some() || to != c.row {
                 apart.insert(g);
@@ -485,15 +530,16 @@ fn moved_cells(
     })
 }
 
-/// How many rows the cells of a list span, from the first one named.
-fn height(list: &str) -> u32 {
-    let mut first = None;
+/// The first row of the cells of a list, for which its formulas are
+/// written, and how many rows they span.
+fn height(list: &str) -> (Option<u32>, u32) {
+    let mut first: Option<u32> = None;
     let mut last = 0;
     for r in list.split_ascii_whitespace().filter_map(Range::parse) {
-        first.get_or_insert(r.r1);
+        first = Some(first.map_or(r.r1, |f| f.min(r.r1)));
         last = last.max(r.r2);
     }
-    first.map_or(1, |f| last.saturating_sub(f) + 1)
+    (first, first.map_or(1, |f| last.saturating_sub(f) + 1))
 }
 
 /// What a sheet says besides its cells, afterwards.
@@ -528,7 +574,9 @@ fn moved_rules(
                 if matches!(at.name, "conditionalFormatting" | "dataValidation") {
                     let own = attr(at.attrs, "sqref").map(std::borrow::Cow::into_owned);
                     let cells = own.or(later.next().flatten()).unwrap_or_default();
-                    follow.height.set(height(&cells));
+                    let (first, tall) = height(&cells);
+                    follow.first.set(first);
+                    follow.height.set(tall);
                 }
                 c.attrs.extend(list(at, "sqref"));
             }
@@ -585,6 +633,7 @@ fn moved_rules(
         c
     });
     follow.height.set(1);
+    follow.first.set(None);
     out
 }
 
@@ -776,6 +825,7 @@ impl Work<'_, '_> {
             );
         }
         out.by_sheet.retain(|_, l| !l.is_empty());
+        out.add_up();
         if out.by_sheet.is_empty() {
             return Ok(None);
         }
@@ -783,12 +833,26 @@ impl Work<'_, '_> {
         sheets.sort_unstable();
         for si in sheets {
             let name = self.book.sheets[si].name.clone();
+            // What has to stay whole, or cannot leave the sheet.
+            let mut whole: Vec<u32> = self.pivots_on(si)?.iter().map(|r| r.r2).collect();
+            whole.extend(self.above(si)?.notes.iter().map(|c| c.row));
+            let tables = self.book.tables.iter().filter(|t| t.sheet == si);
+            whole.extend(tables.map(|t| t.range.r2));
+            let arrays = self.arrays.iter().filter(|(k, _)| k.0 == si);
+            whole.extend(arrays.map(|(_, r)| r.r2));
+            whole.extend(self.wide.iter().filter(|w| w.0 == si).map(|w| w.1.r2));
             let Some(sheet) = self.sheets[si].as_ref() else {
                 continue;
             };
             let holds = |c: &CellIx| c.formula.is_some() || super::grow::filled(c);
             let last = sheet.cells.iter().rev().find(|c| holds(c)).map(|c| c.row);
-            let ends = sheet.merges.iter().map(|r| r.r2).chain(last).max();
+            let ends = sheet
+                .merges
+                .iter()
+                .map(|r| r.r2)
+                .chain(last)
+                .chain(whole)
+                .max();
             if ends.is_some_and(|r| out.row(si, r) >= MAX_ROWS) {
                 let message = format!(
                     "there is no room for more rows: what stands at the end of the sheet \"{name}\" would move below row {MAX_ROWS}"
