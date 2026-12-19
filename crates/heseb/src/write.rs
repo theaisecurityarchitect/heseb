@@ -9,6 +9,7 @@ use std::collections::HashMap;
 mod bulk;
 mod comments;
 mod post;
+mod slicers;
 
 use rust_xlsxwriter as xl;
 
@@ -1374,15 +1375,24 @@ fn custom_filter(
     }
 }
 
-/// The text boxes and shapes of a sheet in the order the writer puts them,
+/// What a box of the writer stands for.
+#[derive(Clone, Copy)]
+enum Floats<'p> {
+    Box,
+    Shape(&'p PlanShape),
+    Slicer(&'p crate::build::PlanSlicer),
+}
+
+/// The text boxes, shapes and slicers of a sheet in the order the writer puts them,
 /// with how far each is moved inside its cell.
-fn boxes(s: &PlanSheet) -> Vec<(&PlanTextBox, u32, Option<&PlanShape>)> {
+fn boxes(s: &PlanSheet) -> Vec<(&PlanTextBox, u32, Floats<'_>)> {
     let mut taken = Places::default();
     let mut out: Vec<_> = s
         .text_boxes
         .iter()
-        .map(|t| (t, None))
-        .chain(s.shapes.iter().map(|p| (&p.body, Some(p))))
+        .map(|t| (t, Floats::Box))
+        .chain(s.shapes.iter().map(|p| (&p.body, Floats::Shape(p))))
+        .chain(s.slicers.iter().map(|p| (&p.body, Floats::Slicer(p))))
         .map(|(t, p)| (t, taken.next(t.at), p))
         .collect();
     out.sort_by_key(|(t, d, _)| (t.at.row, t.at.col, *d));
@@ -1560,6 +1570,10 @@ fn write_inner(plan: &Plan, bulk: &bulk::Bulk) -> R<Vec<u8>> {
             None => n.name.clone(),
         };
         wb.define_name(name, &format!("={}", n.formula))?;
+    }
+    // What a slicer remembers has a name that stands for nothing.
+    for s in plan.sheets.iter().flat_map(|s| &s.slicers) {
+        wb.define_name(s.cache.as_str(), "=#N/A")?;
     }
     wb.save_to_buffer()
 }

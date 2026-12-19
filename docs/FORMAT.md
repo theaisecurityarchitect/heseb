@@ -622,6 +622,26 @@ the row stays visible and a warning says how many there are. A row hidden by
 hand inside a filter that is at work counts as hidden by the filter, since a
 file cannot tell the two apart.
 
+## Slicers
+
+```json
+"slicers": [
+  { "table": "Sales", "column": "Region", "at": "H2" },
+  { "table": "Sales", "column": "Year", "at": "H16", "width": 260, "height": 90,
+    "buttons": 3, "title": "Which year?", "style": "dark2" }
+]
+```
+
+A slicer shows a button for each value of a column and filters a table of the
+same sheet. The table needs its header row and its filter buttons; what its
+`filter` lets through is what the slicer shows as chosen. `width` and
+`height` are in pixels (192 by 256 unless given), as is `button_height` (25);
+`buttons` says how many stand side by side. `title` is a text, or `false` for
+none; by default it is the name of the column. `style` is `light1` to `light6`
+or `dark1` to `dark6`. Excel shows slicers of tables since 2013; programs that
+do not know them show a box with the name of the column. Slicers of pivot
+tables are not written yet.
+
 ## Pivot tables
 
 ```json

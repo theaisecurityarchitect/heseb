@@ -39,6 +39,7 @@ mod extras;
 mod filter;
 mod pivot;
 mod pivot_fill;
+mod slicers;
 pub use comments::{MAX_COMMENTS, MAX_NOTE, PlanComment, Said};
 pub use drawings::{DEGREE, Dash, PlanImage, PlanShape, PlanTextBox};
 pub use extras::{
@@ -47,6 +48,7 @@ pub use extras::{
 };
 pub use filter::{FilterOp, FilterRule, FilterValue, PlanFilter};
 pub use pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, PlanPivotValue};
+pub use slicers::PlanSlicer;
 
 /// The bounds a workbook has to stay within.
 #[derive(Debug, Clone)]
@@ -437,6 +439,8 @@ pub struct PlanSheet {
     pub text_boxes: Vec<PlanTextBox>,
     /// The shapes and lines.
     pub shapes: Vec<PlanShape>,
+    /// The slicers.
+    pub slicers: Vec<PlanSlicer>,
     /// The pivot tables.
     pub pivots: Vec<PlanPivot>,
     /// What stays in place while the rest scrolls.
@@ -588,6 +592,8 @@ struct Builder<'a> {
     text: u64,
     names: Vec<PlanName>,
     taken_names: HashSet<String>,
+    /// The names of slicers, in small letters.
+    taken_slicers: HashSet<String>,
     tables: usize,
     charts: usize,
     drawings: usize,
@@ -657,6 +663,7 @@ pub fn build(
         text: 0,
         names: Vec::new(),
         taken_names: HashSet::new(),
+        taken_slicers: HashSet::new(),
         tables: 0,
         charts: 0,
         drawings: 0,
@@ -1769,6 +1776,7 @@ impl Builder<'_> {
         for si in 0..wb.sheets.len() {
             self.sheet_extras(si);
             self.sheet_drawings(si);
+            self.sheet_slicers(si);
             self.sheet_pivots(si);
         }
         self.fill_pivots();

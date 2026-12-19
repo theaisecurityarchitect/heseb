@@ -89,14 +89,21 @@ pub(super) fn any(plan: &Plan) -> bool {
 }
 
 /// A part with a piece put in before its last closing tag.
-fn before_end(xml: &str, piece: &str) -> Result<String, String> {
+pub(super) fn before_end(xml: &str, piece: &str) -> Result<String, String> {
     let at = xml.rfind("</").ok_or("a part of the file has no end")?;
     Ok(format!("{}{piece}{}", &xml[..at], &xml[at..]))
 }
 
-fn relate(pkg: &mut Package<'_>, from: &str, id: &str, kind: &str, to: &str) -> Result<(), String> {
+/// Adds a relationship from one part to another.
+pub(super) fn relate(
+    pkg: &mut Package<'_>,
+    from: &str,
+    id: &str,
+    kind: &str,
+    to: &str,
+) -> Result<(), String> {
     let rels = rels_of(from);
-    let piece = format!("<Relationship Id=\"{id}\" Type=\"{RELATION}/{kind}\" Target=\"{to}\"/>");
+    let piece = format!("<Relationship Id=\"{id}\" Type=\"{kind}\" Target=\"{to}\"/>");
     let xml = before_end(&pkg.read_text(&rels)?, &piece)?;
     pkg.write(&rels, xml.into_bytes());
     Ok(())
@@ -201,7 +208,7 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
             pkg,
             &sheet,
             "rIdComments",
-            "threadedComment",
+            &format!("{RELATION}/threadedComment"),
             &format!("../threadedComments/{name}"),
         )?;
         types.push_str(&format!("<Override PartName=\"/xl/threadedComments/{name}\" ContentType=\"application/vnd.ms-excel.threadedcomments+xml\"/>"));
@@ -221,7 +228,7 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
         pkg,
         "xl/workbook.xml",
         "rIdPersons",
-        "person",
+        &format!("{RELATION}/person"),
         "persons/person.xml",
     )?;
     types.push_str("<Override PartName=\"/xl/persons/person.xml\" ContentType=\"application/vnd.ms-excel.person+xml\"/>");

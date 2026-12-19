@@ -319,7 +319,7 @@ impl Builder<'_> {
         })
     }
 
-    fn text_box(&mut self, t: &TextBox, path: &str) -> Option<PlanTextBox> {
+    pub(super) fn text_box(&mut self, t: &TextBox, path: &str) -> Option<PlanTextBox> {
         let at = self.origin(t.at.as_deref(), &format!("{path}/at"))?;
         if !(8.0..=MAX_SIDE).contains(&t.width) || !(8.0..=MAX_SIDE).contains(&t.height) {
             self.err(
@@ -642,13 +642,13 @@ impl Builder<'_> {
         }
     }
 
-    fn count_drawing(&mut self, path: &str) -> bool {
+    pub(super) fn count_drawing(&mut self, path: &str) -> bool {
         self.drawings += 1;
         if self.drawings > self.limits.drawings {
             self.err(
                 path,
                 format!(
-                    "a workbook has up to {} pictures, text boxes and shapes",
+                    "a workbook has up to {} pictures, text boxes, shapes and slicers",
                     self.limits.drawings
                 ),
                 None,

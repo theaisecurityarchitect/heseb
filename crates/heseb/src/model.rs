@@ -1301,6 +1301,66 @@ object! {
     }
 }
 
+/// The title of a slicer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SlicerTitle {
+    /// The name of the column.
+    #[default]
+    Column,
+    /// None is shown.
+    None,
+    /// This text.
+    Text(String),
+}
+
+impl Decode for SlicerTitle {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Bool(true) | Value::Null => Some(Self::Column),
+            Value::Bool(false) => Some(Self::None),
+            Value::String(s) => Some(Self::Text(s.clone())),
+            _ => {
+                cx.expected("a text, true or false", v);
+                None
+            }
+        }
+    }
+
+    fn schema(_: &mut Defs) -> Value {
+        json!({
+            "description": "The title: a text, true for the name of the column, or false for none.",
+            "anyOf": [{ "type": "string" }, { "type": "boolean" }]
+        })
+    }
+}
+
+object! {
+    /// A slicer: buttons that filter a table by one of its columns. Excel 2013 and newer show it.
+    pub struct Slicer {
+        /// The name of a table of the same sheet.
+        pub table: String,
+        /// The name of the column.
+        pub column: String,
+        /// The cell its top left corner stands in. By default A1.
+        pub at: Option<String>,
+        /// The width in pixels.
+        pub width: f64 = 192.0,
+        /// The height in pixels.
+        pub height: f64 = 256.0,
+        /// The title: a text, or false for none. By default the name of the column.
+        pub title: SlicerTitle,
+        /// How many buttons stand side by side.
+        pub buttons: f64 = 1.0,
+        /// The height of a button in pixels.
+        pub button_height: f64 = 25.0,
+        /// The look: "light1" to "light6" or "dark1" to "dark6".
+        pub style: Option<String>,
+        /// A description for people who cannot see it.
+        pub alt: Option<String>,
+    }
+    required(table, column)
+}
+
 /// Whether and how a sheet is hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Hidden {
@@ -1358,6 +1418,8 @@ object! {
         pub text_boxes: Vec<TextBox>,
         /// Shapes and lines that float above the cells.
         pub shapes: Vec<Shape>,
+        /// Slicers: buttons that filter the tables of this sheet.
+        pub slicers: Vec<Slicer>,
         /// Pivot tables.
         pub pivots: Vec<Pivot>,
         /// Rules for what people may type into cells.

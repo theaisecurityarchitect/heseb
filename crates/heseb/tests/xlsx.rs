@@ -2514,3 +2514,111 @@ fn names_may_use_each_other_in_any_order() {
         assert_eq!(got.matches("refers to itself").count(), 1, "{got}");
     }
 }
+
+#[test]
+fn slicers_of_tables() {
+    use serde_json::json;
+    let table = |name: &str, at: &str| {
+        json!({ "name": name, "at": at, "columns": ["Region & Co", "Net"],
+            "rows": [["East", 1], ["West", 2]],
+            "filter": { "Region & Co": { "only": ["East"] } } })
+    };
+    let doc = json!({ "heseb": 1, "sheets": [
+        { "name": "A", "tables": [table("Tab_1", "A1")] },
+        { "name": "B", "tables": [table("Tab_2", "A1"), table("Tab_3", "D1")],
+          "conditional": [{ "range": "B2:B3", "bar": "accent1" }],
+          "shapes": [{ "shape": "ellipse", "at": "H1" }],
+          "slicers": [
+            { "table": "Tab_3", "column": "net", "at": "H1", "style": "dark3", "buttons": 2, "title": false },
+            { "table": "Tab_2", "column": "Region & Co", "at": "K1", "title": "Where?", "alt": "Choice" },
+            { "table": "Tab_3", "column": "Region & Co", "at": "K16" }
+        ] }
+    ] });
+    let file = heseb::render(&doc.to_string(), &heseb::Limits::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let all = parts(&file.xlsx);
+    let has = |part: &str, want: &str| {
+        let xml = all.get(part).unwrap_or_else(|| panic!("no {part}"));
+        assert!(xml.contains(want), "{want} in {part}: {xml}");
+    };
+    has(
+        "xl/slicers/slicer1.xml",
+        "name=\"Net\" cache=\"Slicer_Net\" showCaption=\"0\" columnCount=\"2\" style=\"SlicerStyleDark3\"",
+    );
+    has(
+        "xl/slicers/slicer1.xml",
+        "name=\"Region &amp; Co\" cache=\"Slicer_Region___Co\" caption=\"Where?\"",
+    );
+    has("xl/slicers/slicer1.xml", "name=\"Region &amp; Co 1\"");
+    has(
+        "xl/slicerCaches/slicerCache1.xml",
+        "tableId=\"3\" column=\"2\"",
+    );
+    has(
+        "xl/slicerCaches/slicerCache2.xml",
+        "tableId=\"2\" column=\"1\"",
+    );
+    has(
+        "xl/worksheets/_rels/sheet2.xml.rels",
+        "relationships/slicer\" Target=\"../slicers/slicer1.xml\"",
+    );
+    has(
+        "xl/workbook.xml",
+        "<definedName name=\"Slicer_Net\">#N/A</definedName>",
+    );
+    has(
+        "xl/workbook.xml",
+        "</x15:slicerCaches></ext></extLst></workbook>",
+    );
+    has("[Content_Types].xml", "/xl/slicerCaches/slicerCache3.xml");
+    let drawing = &all["xl/drawings/drawing1.xml"];
+    assert_eq!(drawing.matches("<sle:slicer ").count(), 3, "{drawing}");
+    assert_eq!(drawing.matches("<mc:Fallback>").count(), 3);
+    assert!(drawing.contains("prst=\"ellipse\""));
+    assert_eq!(drawing.matches("editAs=\"oneCell\"").count(), 3);
+    // One list of extensions, also where others are there.
+    let sheet = &all["xl/worksheets/sheet2.xml"];
+    assert_eq!(
+        sheet.matches("<extLst>").count(),
+        sheet.matches("</extLst>").count()
+    );
+    assert!(
+        sheet.ends_with("</x14:slicerList></ext></extLst></worksheet>"),
+        "{sheet}"
+    );
+    // Such a file can be changed.
+    let change = json!({ "heseb": 1, "tables": { "Tab_2": { "add": [["South", 3]] } } });
+    heseb::edit::edit(&file.xlsx, &change.to_string(), &heseb::Limits::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    for (slicer, want) in [
+        (
+            json!({ "table": "Tab_9", "column": "Net" }),
+            "no table named",
+        ),
+        (json!({ "table": "Tab_1", "column": "Nett" }), "no column"),
+        (
+            json!({ "table": "Tab_1", "column": "Net", "style": "light7" }),
+            "not a look",
+        ),
+        (
+            json!({ "table": "Tab_1", "column": "Net", "buttons": 0 }),
+            "side by side",
+        ),
+        (
+            json!({ "table": "Tab_1", "column": "Net", "button_height": 2 }),
+            "pixels high",
+        ),
+        (
+            json!({ "table": "Tab_1", "column": "Net", "title": "a\nb" }),
+            "one line",
+        ),
+    ] {
+        let mut doc = doc.clone();
+        doc["sheets"][0]["slicers"] = json!([slicer]);
+        let e = heseb::render(&doc.to_string(), &heseb::Limits::default())
+            .expect_err(want)
+            .to_string();
+        assert!(e.contains(want), "{want}: {e}");
+    }
+}

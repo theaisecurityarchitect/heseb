@@ -563,14 +563,19 @@ fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
         out.push_str(&rest[..a]);
         let anchor = &rest[a..b];
         // Charts and pictures stand in the same list.
-        let shaped = if anchor.contains("<xdr:sp ") {
+        let floats = if anchor.contains("<xdr:sp ") {
             waiting.next().ok_or_else(lost)?.2
         } else {
-            None
+            super::Floats::Box
         };
-        match shaped {
-            Some(p) => out.push_str(&shape(&grid, p, anchor).ok_or_else(lost)?),
-            None => out.push_str(anchor),
+        match floats {
+            super::Floats::Shape(p) => {
+                out.push_str(&shape(&grid, p, anchor).ok_or_else(lost)?);
+            }
+            super::Floats::Slicer(p) => {
+                out.push_str(&super::slicers::anchor(p, anchor).ok_or_else(lost)?);
+            }
+            super::Floats::Box => out.push_str(anchor),
         }
         rest = &rest[b..];
     }
@@ -900,7 +905,10 @@ pub(super) fn finish(
         .iter()
         .flat_map(|s| &s.charts)
         .any(chart_needs_more);
-    let shapes = plan.sheets.iter().any(|s| !s.shapes.is_empty());
+    let shapes = plan
+        .sheets
+        .iter()
+        .any(|s| !s.shapes.is_empty() || !s.slicers.is_empty());
     let pivots = plan
         .sheets
         .iter()
@@ -948,7 +956,7 @@ pub(super) fn finish(
         }
     }
     for (i, s) in plan.sheets.iter().enumerate() {
-        if s.shapes.is_empty() {
+        if s.shapes.is_empty() && s.slicers.is_empty() {
             continue;
         }
         let sheet = format!("xl/worksheets/sheet{}.xml", i + 1);
@@ -994,6 +1002,9 @@ pub(super) fn finish(
                 }
             }
         }
+    }
+    if super::slicers::any(plan) {
+        super::slicers::put(plan, &mut pkg)?;
     }
     if comments {
         super::comments::put(plan, &mut pkg)?;
