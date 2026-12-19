@@ -263,6 +263,46 @@ all of them, whether `fill` is given or not.
 - The header of a column of a table cannot be a placeholder, as Heseb does not
   rename columns.
 
+## Repeating rows over data
+
+A template often has one row that stands for all the items of an offer. `rows`
+repeats it, with the words of `each`:
+
+```json
+{ "heseb": 1, "fill": true,
+  "data": { "customer": { "name": "Example Ltd" },
+    "items": [{ "text": "Desk", "qty": 2, "price": 320 }, { "text": "Chair", "qty": 4, "price": 140 }] },
+  "rows": { "Offer": [{ "at": 5, "in": "items", "as": "it", "index": "n" }] } }
+```
+
+Row 5 of the sheet `Offer` may then hold `{{n}}`, `{{it.text}}`, `{{it.qty}}`
+and a formula such as `=C5*D5`. `at` names one row or several that are repeated
+together, such as `"5:6"`, by their place in the file as it was handed in. `in`
+is the list, `as` the name of the entry (`item` if left out) and `index` the
+name of a counter that begins at 1.
+
+- The copies are put in right below; everything under them moves down, as with
+  tables that grow. Looks, heights, merged cells, fixed content, conditional
+  formats and rules for input are those of the repeated rows.
+- What names all the repeated rows takes in the copies: `=SUM(E5:E5)`, also
+  `=SUM(E5)` outside of the rows, defined names, and the data of charts.
+- The formulas in the rows go along as when they are filled down. A cell
+  outside that all copies mean needs a `$`, such as `B$1`; where it is missing,
+  a warning says so. The row right above is the one exception, so that a
+  balance can go on from the entry before.
+- Of several rows that are repeated together, `=SUM(E5:E6)` takes in all, while
+  `=SUM(E5)` stays with the first, with a warning.
+- If the list has no entries, the rows stay and are left empty, with a warning.
+- The cells of these rows are filled with or without `"fill": true`, and cannot
+  be given content under `cells`.
+- Notes, links, pictures and charts in the rows stay with the first copy.
+- Rows that hold a part of a table, of a pivot table or of an array formula over
+  several cells cannot be repeated, nor rows that cut through merged cells. A
+  table takes its rows by `from`.
+
+A problem in a copy is named by the place in the template and the number of the
+entry from 0, such as `/rows/Offer/0/B5/17`.
+
 ## What is turned down
 
 - A cell inside merged cells that is not their first cell.
@@ -302,7 +342,6 @@ call themselves, before or after Heseb.
 
 ## What is not done yet
 
-- Rows of a sheet that are not those of a table are not repeated over data yet.
 - Placeholders in formulas, notes, diagrams, names of sheets and the
   properties of the document are not filled. Formulas, notes and diagrams
   that hold some are named in a warning.

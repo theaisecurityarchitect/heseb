@@ -30,8 +30,10 @@ use crate::xml::{Reader, Token, attr, local, unescape};
 /// How a table grows.
 #[derive(Debug, Clone)]
 pub(super) struct Growth {
-    /// The table, as an index.
+    /// The table, as an index. None has it if rows are repeated.
     pub table: usize,
+    /// Whether these are rows of a sheet that are repeated, and no table.
+    pub repeats: bool,
     /// Its sheet.
     pub sheet: usize,
     /// All its cells before.
@@ -235,7 +237,8 @@ impl Growth {
             let follows = match (a.kind, spot.one) {
                 (AreaKind::Cell, One::Data) => true,
                 (AreaKind::Cell, One::Totals) => sums,
-                (AreaKind::Cell, _) | (_, One::Row) => false,
+                (_, One::Row) => false,
+                (AreaKind::Cell, _) => self.repeats && sums,
                 (_, One::Data) => column,
                 _ => column || (r.c1 == self.old.c1 && r.c2 == self.old.c2),
             };
@@ -287,6 +290,9 @@ enum Way {
     /// The nearest one on the right.
     Right,
 }
+
+/// The most ranges a rule for some of the rows of a block is copied to.
+const MAX_COPIES: u32 = 1000;
 
 /// How far a formula looks for another one of the same list.
 const REACH: i32 = 8;
@@ -413,6 +419,8 @@ struct Counts {
     alone: usize,
     /// References to whole rows, and to several sheets at once.
     wide: usize,
+    /// References to some of the rows that are repeated together.
+    part: usize,
 }
 
 impl Counts {
@@ -422,6 +430,7 @@ impl Counts {
         self.loose += o.loose;
         self.alone += o.alone;
         self.wide += o.wide;
+        self.part += o.part;
     }
 
     /// What has come since an earlier count.
@@ -432,6 +441,7 @@ impl Counts {
             loose: self.loose - o.loose,
             alone: self.alone - o.alone,
             wide: self.wide - o.wide,
+            part: self.part - o.part,
         }
     }
 }
@@ -522,6 +532,14 @@ impl<'g> Follow<'g> {
         let list = a.kind == AreaKind::Range && !a.abs[3] && a.range.r1 <= g.last;
         if fixed || !(within || list || g.tail(a)) {
             return spot;
+        }
+        if within && g.repeats {
+            // Every copy has its own.
+            return Spot {
+                free: false,
+                one: One::Row,
+                ..spot
+            };
         }
         if !within {
             let before = [Way::Above, Way::Left].map(&mut *look);
@@ -687,7 +705,17 @@ impl<'g> Follow<'g> {
                 return;
             }
             for g in here.iter().map(|g| &self.growths[*g]) {
-                if c2 < g.old.c1 || c1 > g.old.c2 || !(g.touches(&a) || g.tail(&a)) {
+                if c2 < g.old.c1 || c1 > g.old.c2 {
+                    continue;
+                }
+                if !(g.touches(&a) || g.tail(&a)) {
+                    let some = g.repeats
+                        && a.range.r1 >= g.first
+                        && a.range.r2 <= g.last
+                        && (a.kind == AreaKind::Range || sums.contains(&std::ptr::from_ref(r)));
+                    if some && spot(g, i, &a).one != One::Row {
+                        self.count(|c| c.part += 1);
+                    }
                     continue;
                 }
                 let spot = spot(g, i, &a);
@@ -807,6 +835,19 @@ impl<'g> Follow<'g> {
                     continue;
                 }
                 let within = old.c1 >= g.old.c1 && old.c2 <= g.old.c2;
+                let height = g.last - g.first + 1;
+                let part = old.r1 >= g.first && old.r2 <= g.last && old.rows() < height;
+                if g.repeats && part {
+                    // It holds for the same of the rows in every copy.
+                    if !only_moves && g.by / height <= MAX_COPIES {
+                        more.extend((height..=g.by).step_by(height as usize).map(|down| Range {
+                            r1: old.r1 + down,
+                            r2: old.r2 + down,
+                            ..old
+                        }));
+                    }
+                    continue;
+                }
                 if g.totals() && old.r1 == g.old.r2 && (within || old.r2 == old.r1) {
                     if within {
                         r.r1 += g.by;
@@ -1161,6 +1202,7 @@ impl Work<'_, '_> {
         }
         Some(Growth {
             table,
+            repeats: false,
             sheet: t.sheet,
             old: t.range,
             first,
@@ -1180,7 +1222,7 @@ impl Work<'_, '_> {
         for (i, t) in self.book.tables.iter().enumerate() {
             after.entry(t.sheet).or_default().push((t.range, i));
         }
-        for g in growths {
+        for g in growths.iter().filter(|g| !g.repeats) {
             for t in after.entry(g.sheet).or_default() {
                 if t.1 == g.table {
                     t.0.r2 = g.bottom();
@@ -1188,7 +1230,8 @@ impl Work<'_, '_> {
             }
         }
         let mut above: HashMap<usize, Above> = HashMap::new();
-        for g in growths {
+        // Repeated rows have made their room.
+        for g in growths.iter().filter(|g| !g.repeats) {
             let Some(sheet) = self.sheets[g.sheet].as_ref() else {
                 continue;
             };
@@ -1592,6 +1635,7 @@ impl Work<'_, '_> {
             loose,
             alone,
             wide,
+            part,
         } = follow.counts.get();
         let (wide_text, loose_text) = if follow.insert.is_some() {
             (
@@ -1628,6 +1672,13 @@ impl Work<'_, '_> {
                 "",
                 format!("{alone} reference(s) name one cell in the only row of a table that grows; they stay with that cell"),
                 Some("to name the whole column, write Sales[Amount]".into()),
+            );
+        }
+        if part > 0 {
+            self.warn(
+                "",
+                format!("{part} reference(s) name some of several rows that are repeated together; they stay with the first of them"),
+                Some("add up a column over all the rows of the block, such as D5:D6 if rows 5 to 6 are repeated".into()),
             );
         }
         if unread > 0 {

@@ -2,7 +2,7 @@
 //! footers, its text boxes and the titles of its charts.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range as Span;
 use std::sync::Arc;
 
@@ -11,10 +11,11 @@ use serde_json::Value as Json;
 
 use super::grow::Growth;
 use super::patch::{self, Change, cell_text};
+use super::repeat::Added;
 use super::styles::{Shows, StyleBook};
 use super::{Body, Key, MAX_TEXT, MAX_WORK, SetOp, Work, esc, utf16_len};
 use crate::addr::CellRef;
-use crate::book::{CellKind, relationships, unescape_x};
+use crate::book::{CellIx, CellKind, SharedString, SheetIndex, relationships, unescape_x};
 use crate::date;
 use crate::filling;
 use crate::formula::Value;
@@ -37,19 +38,50 @@ struct Piece {
     text: String,
 }
 
+/// What is gathered while cells are filled.
+pub(super) struct Filled {
+    /// The part of the shared texts, if the workbook has some.
+    strings: String,
+    added: Added,
+    /// Cells that have lost the looks of parts of their text.
+    plainer: Vec<Key>,
+}
+
+impl Filled {
+    pub(super) fn new(w: &mut Work<'_, '_>) -> Result<Self, String> {
+        let strings = match w.book.strings_part.clone() {
+            Some(part) => w.book.pkg.read_text(&part)?,
+            None => String::new(),
+        };
+        Ok(Self {
+            strings,
+            added: Added::new(),
+            plainer: Vec::new(),
+        })
+    }
+}
+
 /// A text to fill in a cell.
-struct Found {
-    key: Key,
+pub(super) struct Found {
+    pub key: Key,
     style: Option<u32>,
     text: Arc<str>,
     /// Where it stands among the shared texts; `None` if in the cell.
     shared: Option<usize>,
 }
 
+/// Names that hold for one text, such as the entry of a repeated row.
+pub(super) type Names<'n> = &'n [(&'n str, &'n Json)];
+
 /// Fills a text as a part of a longer one: whatever comes is made a text.
-fn in_text(filler: &mut Filler, text: &str, path: &str) -> Result<String, Vec<Wrong>> {
+fn in_text(
+    filler: &mut Filler,
+    text: &str,
+    path: &str,
+    names: Names<'_>,
+) -> Result<String, Vec<Wrong>> {
     // With another character beside it, a placeholder is not the whole text.
-    let filled = filler.text(&format!("x{text}"), path)?;
+    let filled = filler.text_with(&format!("x{text}"), path, names)?;
     Ok(filled
         .as_str()
         .and_then(|s| s.strip_prefix('x'))
@@ -64,6 +96,7 @@ fn in_pieces(
     filler: &mut Filler,
     pieces: &[Piece],
     path: &str,
+    names: Names<'_>,
 ) -> Result<Option<Vec<String>>, Vec<Wrong>> {
     let whole: String = pieces.iter().map(|p| p.text.as_str()).collect();
     let mut left: Vec<Span<usize>> = placeholders(&whole).into_iter().map(|p| p.range).collect();
@@ -84,13 +117,13 @@ fn in_pieces(
             done = end;
         }
         out.push(if own.contains("{{") {
-            in_text(filler, &own, path)?
+            in_text(filler, &own, path, names)?
         } else {
             own
         });
         start = end;
     }
-    let all = in_text(filler, &whole, path)?;
+    let all = in_text(filler, &whole, path, names)?;
     Ok((out.concat() == all).then_some(out))
 }
 
@@ -254,9 +287,9 @@ fn filled_part(
         if !whole.contains("{{") {
             continue;
         }
-        let filled = match in_pieces(filler, &pieces, path) {
+        let filled = match in_pieces(filler, &pieces, path, &[]) {
             Ok(Some(f)) => f,
-            Ok(None) => match in_text(filler, &whole, path) {
+            Ok(None) => match in_text(filler, &whole, path, &[]) {
                 // All of it in the look of the first piece.
                 Ok(t) => std::iter::once(t)
                     .chain(std::iter::repeat_n(String::new(), pieces.len() - 1))
@@ -335,7 +368,7 @@ fn header(filler: &mut Filler, text: &str, path: &str) -> Result<String, Vec<Wro
 }
 
 impl Work<'_, '_> {
-    fn wrong(&mut self, all: Vec<Wrong>) {
+    pub(super) fn wrong(&mut self, all: Vec<Wrong>) {
         for p in filling::problems(all) {
             self.err(&p.path, p.message, p.hint);
         }
@@ -346,18 +379,11 @@ impl Work<'_, '_> {
     /// do not stand in cells.
     pub(super) fn fill_texts(
         &mut self,
-        words: &Json,
+        filler: &mut Filler,
         growths: &[Growth],
         styles: &mut StyleBook,
     ) -> Result<usize, String> {
-        let mut filler = match Filler::new(words, None, &filling::bounds(self.limits)) {
-            Ok(f) => f,
-            Err(e) => {
-                self.wrong(e);
-                return Ok(0);
-            }
-        };
-        let cells = self.fill_cells(&mut filler, growths, styles)?;
+        let cells = self.fill_cells(filler, growths, styles)?;
         let mut others = 0usize;
         let mut notes = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
@@ -367,8 +393,8 @@ impl Work<'_, '_> {
                 return Ok(0);
             }
             let path = format!("/fill/{}", esc(&self.book.sheets[si].name));
-            others += self.fill_headers(&mut filler, si, &path)?;
-            others += self.fill_parts(&mut filler, si, &path, &mut seen, &mut bytes, &mut notes)?;
+            others += self.fill_headers(filler, si, &path)?;
+            others += self.fill_parts(filler, si, &path, &mut seen, &mut bytes, &mut notes)?;
         }
         if notes > 0 {
             self.warn(
@@ -387,6 +413,39 @@ impl Work<'_, '_> {
         Ok(others)
     }
 
+    /// Whether the text of a cell holds placeholders.
+    pub(super) fn asks(&self, sheet: &SheetIndex, c: &CellIx) -> bool {
+        self.found(0, sheet, c).is_some()
+    }
+
+    /// The text of a cell of the file, if it holds placeholders.
+    pub(super) fn found(&self, si: usize, sheet: &SheetIndex, c: &CellIx) -> Option<Found> {
+        if c.formula.is_some() {
+            return None;
+        }
+        let (text, shared): (Arc<str>, _) = match c.kind {
+            CellKind::Shared => {
+                let i = sheet.slice(c.value?).trim().parse::<usize>().ok()?;
+                let text = &self.book.strings.get(i)?.text;
+                (
+                    Arc::from(text.contains("{{").then_some(text.as_str())?),
+                    Some(i),
+                )
+            }
+            CellKind::Inline | CellKind::Str => match self.cached(sheet, c) {
+                Value::Text(t) if t.contains("{{") => (Arc::from(&*t), None),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Found {
+            key: (si, c.row, c.col),
+            style: c.style,
+            text,
+            shared,
+        })
+    }
+
     /// The cells with placeholders, and how many formulas hold some.
     fn cells_to_fill(&self, growths: &[Growth]) -> Result<(Vec<Found>, Vec<Key>), String> {
         let (mut found, mut formulas) = (Vec::new(), Vec::new());
@@ -403,20 +462,8 @@ impl Work<'_, '_> {
                     }
                     continue;
                 }
-                let (text, shared) = match c.kind {
-                    CellKind::Shared => {
-                        let raw = c.value.map(|v| sheet.slice(v));
-                        let i = raw.and_then(|v| v.trim().parse::<usize>().ok());
-                        match i.and_then(|i| Some((i, self.book.strings.get(i)?))) {
-                            Some((i, s)) if s.text.contains("{{") => (Arc::from(&*s.text), Some(i)),
-                            _ => continue,
-                        }
-                    }
-                    CellKind::Inline | CellKind::Str => match self.cached(sheet, c) {
-                        Value::Text(t) if t.contains("{{") => (Arc::from(&*t), None),
-                        _ => continue,
-                    },
-                    _ => continue,
+                let Some(one) = self.found(si, sheet, c) else {
+                    continue;
                 };
                 let at = CellRef::new(c.row, c.col);
                 let looks = sheet.merges.len() + self.wide.len() + growths.len();
@@ -438,12 +485,7 @@ impl Work<'_, '_> {
                 {
                     continue;
                 }
-                found.push(Found {
-                    key,
-                    style: c.style,
-                    text,
-                    shared,
-                });
+                found.push(one);
             }
         }
         Ok((found, formulas))
@@ -467,17 +509,11 @@ impl Work<'_, '_> {
                 Some("put the placeholder into a cell of its own and let the formula read it".into()),
             );
         }
-        let strings = match self.book.strings_part.clone() {
-            Some(part) if found.iter().any(|f| f.shared.is_some()) => {
-                self.book.pkg.read_text(&part)?
-            }
-            _ => String::new(),
-        };
-        let offset = if self.book.date1904 { 1462.0 } else { 0.0 };
-        let mut plainer: Vec<Key> = Vec::new();
         let count = found.len();
-        // Filled texts that join the shared ones, with their index.
-        let mut added: HashMap<String, usize> = HashMap::new();
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut filled = Filled::new(self)?;
         for f in found {
             if self.problems.len() >= 100 {
                 return Ok(count);
@@ -490,111 +526,135 @@ impl Work<'_, '_> {
                 esc(&self.book.sheets[si].name),
                 CellRef::new(was, col)
             );
-            let value = match filler.text(&f.text, &path) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.wrong(e);
-                    continue;
-                }
-            };
-            let body = match value {
-                Json::Null => Body::Blank,
-                Json::Bool(b) => Body::Value(Value::Bool(b)),
-                Json::Number(n) => match n.as_f64().filter(|n| n.is_finite()) {
-                    Some(n) => Body::Value(Value::Num(n)),
-                    None => {
-                        self.err(&path, "the number is too large for a cell", None);
-                        continue;
-                    }
-                },
-                Json::String(s) => {
-                    let s = lines(&s);
-                    if utf16_len(&s) > MAX_TEXT {
-                        let message = format!(
-                            "filled, the text has {} characters; a cell holds {MAX_TEXT}",
-                            utf16_len(&s)
-                        );
-                        self.err(&path, message, None);
-                        continue;
-                    }
-                    // In a cell that shows dates a text that is a date is one.
-                    let n = match styles.shows(&mut self.book, f.style)? {
-                        Shows::Dates if date::parse_time(&s).is_none() => {
-                            date::parse_iso(&s).map(|n| n - offset)
-                        }
-                        Shows::Times if s.contains(':') => {
-                            date::parse_time(&s).or_else(|| date::parse_duration(&s))
-                        }
-                        _ => None,
-                    };
-                    match n {
-                        Some(n) => Body::Value(Value::Num(n)),
-                        None => {
-                            let xml = match f.shared {
-                                Some(i) => {
-                                    let span = self.book.strings[i].span;
-                                    strings.get(span.0 as usize..span.1 as usize)
-                                }
-                                None => None,
-                            };
-                            match self.rich_fill(filler, &f, xml, &path) {
-                                Ok(Some(new)) => {
-                                    // Not every program shows the looks of
-                                    // pieces in a text that stands in the cell.
-                                    let rich = match xml {
-                                        Some(_) => {
-                                            let next = self.book.strings.len() + added.len();
-                                            let i = *added.entry(new).or_insert(next);
-                                            super::Rich::Shared(i)
-                                        }
-                                        None => super::Rich::Inline(new),
-                                    };
-                                    self.rich.insert(f.key, rich);
-                                }
-                                Ok(None) => {}
-                                Err(()) => plainer.push(f.key),
-                            }
-                            Body::Value(Value::text(&*s))
-                        }
-                    }
-                }
-                _ => {
-                    self.err(
-                        &path,
-                        "a list or an object does not fit into a cell",
-                        Some("name one of its values, or join a list: {{join(tags, ', ')}}".into()),
-                    );
-                    continue;
-                }
-            };
-            self.set(
-                f.key,
-                SetOp {
-                    body,
-                    date: None,
-                    path: Arc::from(path),
-                    look: None,
-                    from: None,
-                },
-            );
+            self.fill_cell(filler, &[], &f, f.key, &path, &mut filled, styles)?;
         }
-        self.share(&strings, added)?;
-        if let Some(first) = plainer.first() {
+        self.finish_filled(filled)?;
+        Ok(count)
+    }
+
+    /// Writes the texts that have joined the shared ones, and says what was
+    /// lost.
+    pub(super) fn finish_filled(&mut self, filled: Filled) -> Result<(), String> {
+        self.share(&filled.strings, filled.added)?;
+        if let Some(first) = filled.plainer.first() {
             self.warn(
                 "/fill",
                 format!(
                     "{} cell(s) had looks for parts of their text, which could not be kept, such as {}",
-                    plainer.len(),
+                    filled.plainer.len(),
                     self.place(*first)
                 ),
                 None,
             );
         }
-        Ok(count)
+        Ok(())
+    }
+
+    /// Fills the text of one cell and puts it into that cell or another.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_cell(
+        &mut self,
+        filler: &mut Filler,
+        names: Names<'_>,
+        f: &Found,
+        to: Key,
+        path: &str,
+        filled: &mut Filled,
+        styles: &mut StyleBook,
+    ) -> Result<(), String> {
+        let offset = if self.book.date1904 { 1462.0 } else { 0.0 };
+        let value = match filler.text_with(&f.text, path, names) {
+            Ok(v) => v,
+            Err(e) => {
+                self.wrong(e);
+                return Ok(());
+            }
+        };
+        let body = match value {
+            Json::Null => Body::Blank,
+            Json::Bool(b) => Body::Value(Value::Bool(b)),
+            Json::Number(n) => match n.as_f64().filter(|n| n.is_finite()) {
+                Some(n) => Body::Value(Value::Num(n)),
+                None => {
+                    self.err(path, "the number is too large for a cell", None);
+                    return Ok(());
+                }
+            },
+            Json::String(s) => {
+                let s = lines(&s);
+                if utf16_len(&s) > MAX_TEXT {
+                    let message = format!(
+                        "filled, the text has {} characters; a cell holds {MAX_TEXT}",
+                        utf16_len(&s)
+                    );
+                    self.err(path, message, None);
+                    return Ok(());
+                }
+                // In a cell that shows dates a text that is a date is one.
+                let n = match styles.shows(&mut self.book, f.style)? {
+                    Shows::Dates if date::parse_time(&s).is_none() => {
+                        date::parse_iso(&s).map(|n| n - offset)
+                    }
+                    Shows::Times if s.contains(':') => {
+                        date::parse_time(&s).or_else(|| date::parse_duration(&s))
+                    }
+                    _ => None,
+                };
+                match n {
+                    Some(n) => Body::Value(Value::Num(n)),
+                    None => {
+                        let xml = match f.shared {
+                            Some(i) => {
+                                let span = self.book.strings[i].span;
+                                filled.strings.get(span.0 as usize..span.1 as usize)
+                            }
+                            None => None,
+                        };
+                        match self.rich_fill(filler, names, f, xml, path) {
+                            Ok(Some(new)) => {
+                                // Not every program shows the looks of
+                                // pieces in a text that stands in the cell.
+                                let rich = match xml {
+                                    Some(_) => {
+                                        let next = self.book.strings.len() + filled.added.len();
+                                        let i = *filled.added.entry(new).or_insert(next);
+                                        super::Rich::Shared(i)
+                                    }
+                                    None => super::Rich::Inline(new),
+                                };
+                                self.rich.insert(to, rich);
+                            }
+                            Ok(None) => {}
+                            Err(()) => filled.plainer.push(to),
+                        }
+                        Body::Value(Value::text(&*s))
+                    }
+                }
+            }
+            _ => {
+                self.err(
+                    path,
+                    "a list or an object does not fit into a cell",
+                    Some("name one of its values, or join a list: {{join(tags, ', ')}}".into()),
+                );
+                return Ok(());
+            }
+        };
+        self.set(
+            to,
+            SetOp {
+                body,
+                date: None,
+                path: Arc::from(path),
+                look: None,
+                from: None,
+            },
+        );
+        Ok(())
     }
 
     /// Adds texts to those the cells of the workbook share.
-    fn share(&mut self, text: &str, added: HashMap<String, usize>) -> Result<(), String> {
+    fn share(&mut self, text: &str, added: Added) -> Result<(), String> {
         let Some(part) = self.book.strings_part.clone().filter(|_| !added.is_empty()) else {
             return Ok(());
         };
@@ -619,6 +679,13 @@ impl Work<'_, '_> {
             out = counted;
         }
         self.book.pkg.write(&part, out.into_bytes());
+        // Those that come later are counted on from here.
+        self.book
+            .strings
+            .extend(new.into_iter().map(|_| SharedString {
+                text: String::new(),
+                span: (0, 0),
+            }));
         Ok(())
     }
 
@@ -627,6 +694,7 @@ impl Work<'_, '_> {
     fn rich_fill(
         &self,
         filler: &mut Filler,
+        names: Names<'_>,
         f: &Found,
         shared: Option<&str>,
         path: &str,
@@ -647,7 +715,7 @@ impl Work<'_, '_> {
         if shared.is_none() && rich.prefix != sheet.prefix {
             return Err(());
         }
-        match in_pieces(filler, &rich.pieces, path) {
+        match in_pieces(filler, &rich.pieces, path, names) {
             Ok(Some(filled)) => Ok(Some(rich_again(xml, &rich, &filled))),
             _ => Err(()),
         }

@@ -677,7 +677,7 @@ const KNOWN: [&str; 18] = [
 impl Work<'_, '_> {
     /// The cells of the pivot tables of a sheet, with the filters above
     /// them.
-    fn pivots_on(&mut self, si: usize) -> Result<Vec<Range>, String> {
+    pub(super) fn pivots_on(&mut self, si: usize) -> Result<Vec<Range>, String> {
         let part = self.book.sheets[si].part.clone();
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -711,6 +711,31 @@ impl Work<'_, '_> {
         Ok(out)
     }
 
+    /// Puts the copies of rows that are repeated right below them.
+    fn make_room(&mut self, g: &Growth, out: &mut Inserts) -> Result<(), String> {
+        let (si, at) = (g.sheet, g.old.r2 + 1);
+        let tables = self.book.tables.iter().filter(|t| t.sheet == si);
+        let mut whole: Vec<Range> = tables.map(|t| t.range).collect();
+        let arrays = self.arrays.iter().filter(|(k, _)| k.0 == si);
+        whole.extend(arrays.map(|(_, r)| *r));
+        whole.extend(self.wide.iter().filter(|w| w.0 == si).map(|w| w.1));
+        whole.extend(self.pivots_on(si)?);
+        if let Some(r) = whole.iter().find(|r| r.r1 < at && r.r2 >= at) {
+            let message = format!(
+                "no rows can be put in below: they would cut through {}",
+                range_text(*r)
+            );
+            self.err(&g.path, message, None);
+            return Ok(());
+        }
+        let list = out.by_sheet.entry(si).or_default();
+        match list.binary_search_by_key(&at, |x| x.0) {
+            Ok(i) => list[i].1 = list[i].1.saturating_add(g.by),
+            Err(i) => list.insert(i, (at, g.by)),
+        }
+        Ok(())
+    }
+
     /// The rows to put into sheets so that all the tables have room. `None`
     /// if they have it.
     pub(super) fn inserts(&mut self, growths: &[Growth]) -> Result<Option<Inserts>, String> {
@@ -720,6 +745,10 @@ impl Work<'_, '_> {
         for (i, s) in self.book.sheets.iter().enumerate() {
             out.sheets.entry(s.name.to_lowercase()).or_insert(i);
         }
+        for g in order.iter().filter(|g| g.repeats) {
+            self.make_room(g, &mut out)?;
+        }
+        order.retain(|g| !g.repeats);
         let mut before: Option<(usize, Vec<Range>, Vec<Range>)> = None;
         for g in order {
             if before.as_ref().is_none_or(|b| b.0 != g.sheet) {

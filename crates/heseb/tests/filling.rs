@@ -355,3 +355,242 @@ fn filling_is_bounded() {
     assert!(p.len() <= 100, "{}", p.len());
     assert!(start.elapsed().as_secs() < 60);
 }
+
+/// An offer with one row for an item, a total below and things that name
+/// the row.
+fn offer() -> Vec<u8> {
+    render(&json!({
+        "heseb": 1,
+        "names": { "Nets": "Offer!$D$3:$D$3", "Rate": "Offer!$B$7" },
+        "sheets": [
+            { "name": "Offer", "rows": [
+                ["Offer for {{customer}}"],
+                ["No.", "Item", "Qty", "Net", "Share", "So far"],
+                ["{{n}}.", { "rich": [{ "text": "{{it.text}}", "bold": true }, { "text": " ({{it.unit | default:'piece'}})", "italic": true }] },
+                 { "value": "{{it.qty}}", "format": "0.0", "fill": "#ffeecc" },
+                 { "formula": "=IFERROR(C3*10,0)" }, { "formula": "=D3/SUM(D$3:D$3)" }, { "formula": "=SUM(D$3:D3)" }, "fixed", 7],
+                ["Total", null, null, { "formula": "=SUM(D3)" }, { "formula": "=SUM(D3:D3)" }, { "formula": "=SUM(Nets)" }],
+                [], ["Thanks {{customer}}"], ["Rate", 0.5]
+            ],
+            "row_heights": { "3": 33 },
+            "conditional": [{ "range": "C3:C3", "when": ">", "value": 2, "bold": true }],
+            "validations": [{ "range": "C3", "allow": "decimal", "min": 0, "max": 100 }],
+            "charts": [{ "type": "column", "at": "J2", "title": "Net", "series": [{ "categories": "Offer!$B$3:$B$3", "values": "Offer!$D$3:$D$3" }] }] },
+            { "name": "Sum", "rows": [[{ "formula": "=Offer!D4" }, { "formula": "=SUM(Offer!D3:D3)" }]] }
+        ]
+    }))
+}
+
+fn items(n: usize) -> serde_json::Value {
+    (1..=n)
+        .map(|i| json!({ "text": format!("Item {i}"), "qty": i }))
+        .collect()
+}
+
+#[test]
+fn rows_are_repeated() {
+    let done = edit(
+        &offer(),
+        &json!({
+            "heseb": 1, "fill": true, "data": { "customer": "Ada", "items": items(3) },
+            "rows": { "Offer": [{ "at": 3, "in": "items", "as": "it", "index": "n" }] },
+            "cells": { "Offer": { "B7": 0.7 } }
+        }),
+    );
+    let out = cells(&done.xlsx, 0);
+    assert_eq!(out["A1"], "Offer for Ada");
+    for (row, n) in [(3, 1), (4, 2), (5, 3)] {
+        assert_eq!(out[&format!("A{row}")], format!("{n}."));
+        assert_eq!(out[&format!("B{row}")], format!("Item {n} (piece)"));
+        assert_eq!(out[&format!("C{row}")], format!("{n}"));
+        assert_eq!(out[&format!("G{row}")], "fixed");
+        assert_eq!(out[&format!("H{row}")], "7");
+        let d = &out[&format!("D{row}")];
+        assert_eq!(d, &format!("=IFERROR(C{row}*10,0) -> {n}0"));
+        let share = &out[&format!("E{row}")];
+        assert!(
+            share.starts_with(&format!("=D{row}/SUM(D$3:D$5) -> 0.")),
+            "{share}"
+        );
+    }
+    assert_eq!(out["F5"], "=SUM(D$3:D5) -> 60");
+    assert_eq!(out["A6"], "Total");
+    assert_eq!(out["D6"], "=SUM(D3:D5) -> 60");
+    assert_eq!(out["E6"], "=SUM(D3:D5) -> 60");
+    assert_eq!(out["F6"], "=SUM(Nets) -> 60");
+    assert_eq!(out["A8"], "Thanks Ada");
+    // Places are those of the file as it was.
+    assert_eq!(out["B9"], "0.7");
+    let sum = cells(&done.xlsx, 1);
+    assert_eq!(sum["A1"], "=Offer!D6 -> 60");
+    assert_eq!(sum["B1"], "=SUM(Offer!D3:D5) -> 60");
+    let all = parts(&done.xlsx);
+    let sheet = &all["xl/worksheets/sheet1.xml"];
+    assert_eq!(sheet.matches("ht=\"33\"").count(), 3, "{sheet}");
+    assert!(
+        sheet.contains("<conditionalFormatting sqref=\"C3:C5\""),
+        "{sheet}"
+    );
+    assert!(sheet.contains("sqref=\"C3:C5\""), "{sheet}");
+    let style = |at: &str| {
+        let s = &sheet[sheet.find(&format!("r=\"{at}\"")).expect("a cell")..];
+        s[..s.find('>').expect("a tag")]
+            .split("s=\"")
+            .nth(1)
+            .map(str::to_owned)
+    };
+    assert_eq!(style("C3"), style("C5"));
+    assert!(all["xl/charts/chart1.xml"].contains("$D$3:$D$5"));
+    assert!(all["xl/workbook.xml"].contains("$D$3:$D$5"));
+    assert_eq!(done.rows_added, 2);
+    assert_eq!(done.left_to_excel, 0, "{:?}", done.warnings);
+}
+
+#[test]
+fn rows_for_one_entry_and_for_none() {
+    let change = |n: usize| {
+        json!({
+            "heseb": 1, "data": { "items": items(n) },
+            "rows": { "Offer": [{ "at": "3", "in": "items", "as": "it", "index": "n" }] }
+        })
+    };
+    let out = cells(&edit(&offer(), &change(1)).xlsx, 0);
+    assert_eq!(out["B3"], "Item 1 (piece)");
+    assert_eq!(out["D4"], "=SUM(D3) -> 10");
+    // Only these rows are filled.
+    assert_eq!(out["A1"], "Offer for {{customer}}");
+    let done = edit(&offer(), &change(0));
+    let out = cells(&done.xlsx, 0);
+    assert!(
+        out.iter()
+            .filter(|(k, _)| k.ends_with('3'))
+            .all(|(_, v)| v.is_empty()),
+        "{out:?}"
+    );
+    assert_eq!(out["D4"], "=SUM(D3) -> 0");
+    assert!(
+        done.warnings
+            .iter()
+            .any(|w| w.message.contains("no entries"))
+    );
+}
+
+#[test]
+fn blocks_of_several_rows_are_repeated() {
+    let file = render(&json!({
+        "heseb": 1,
+        "sheets": [{ "name": "S", "rows": [
+            ["{{g.name}}", null, { "formula": "=SUM(B2:B3)" }],
+            ["first", "{{g.a}}", { "formula": "=B2*$B$5" }], ["second", "{{g.b}}", { "formula": "=B3*B5" }],
+            ["all", { "formula": "=SUM(B1:B3)" }, { "formula": "=SUM(B2:B2)" }], ["factor", 2],
+            ["-"], ["{{item}}"], ["end"]
+        ],
+        "merge": ["A1:B1"],
+        "conditional": [{ "range": "B2", "when": ">", "value": 2, "bold": true }] }]
+    }));
+    let done = edit(
+        &file,
+        &json!({
+            "heseb": 1,
+            "data": { "groups": [{ "name": "G1", "a": 1, "b": 2 }, { "name": "G2", "a": 3, "b": 4 }, { "name": "G3", "a": 5, "b": 6 }], "tags": ["x", "y"] },
+            "rows": { "S": [{ "at": "7", "in": "tags" }, { "at": "1:3", "in": "groups", "as": "g" }] }
+        }),
+    );
+    let out = cells(&done.xlsx, 0);
+    assert_eq!((&*out["A1"], &*out["A4"], &*out["A7"]), ("G1", "G2", "G3"));
+    assert_eq!(out["C4"], "=SUM(B5:B6) -> 7");
+    assert_eq!(out["C8"], "=B8*$B$11 -> 10");
+    assert_eq!(out["B10"], "=SUM(B1:B9) -> 21");
+    assert_eq!(
+        (&*out["A13"], &*out["A14"], &*out["A15"]),
+        ("x", "y", "end")
+    );
+    let sheet = &parts(&done.xlsx)["xl/worksheets/sheet1.xml"];
+    assert!(sheet.contains("<mergeCells count=\"3\">"), "{sheet}");
+    assert!(sheet.contains("<mergeCell ref=\"A7:B7\"/>"), "{sheet}");
+    assert!(sheet.contains("sqref=\"B2 B5 B8\""), "{sheet}");
+    let said = |what: &str| done.warnings.iter().any(|w| w.message.contains(what));
+    // A row of the block alone, and a cell outside without `$`.
+    assert!(said("some of several rows"), "{:?}", done.warnings);
+    assert!(said("names B11, outside"), "{:?}", done.warnings);
+}
+
+#[test]
+fn rows_that_cannot_be_repeated() {
+    let file = render(&json!({
+        "heseb": 1,
+        "sheets": [{ "name": "S", "rows": [["{{item.x}}"], ["a"]], "merge": ["A2:A3"],
+            "tables": [{ "at": "D5", "name": "T", "columns": [{ "name": "X" }], "rows": [[1], [2]] }] }]
+    }));
+    for (at, list, want) in [
+        ("2", "l", "cut through the merged cells"),
+        ("6", "l", "part of the table"),
+        ("0", "l", "does not name rows"),
+        ("x", "l", "does not name rows"),
+        ("1:2000", "l", "does not name rows"),
+        ("1", "o", "expected a list"),
+        ("1", "none", "none"),
+        ("1", "many", "below row"),
+        ("1", "l", "x"),
+    ] {
+        let many: Vec<u8> = if list == "many" {
+            vec![0; 1_048_577]
+        } else {
+            Vec::new()
+        };
+        let p = edit_refused(
+            &file,
+            &json!({ "heseb": 1, "data": { "l": [{ "y": 1 }, 2], "o": {}, "many": many }, "rows": { "S": [{ "at": at, "in": list }] } }),
+        );
+        assert!(p[0].message.contains(want), "{at} {list}: {p:?}");
+        assert!(p[0].path.starts_with("/rows/S/0"), "{p:?}");
+    }
+    let p = edit_refused(
+        &file,
+        &json!({ "heseb": 1, "data": { "l": [{ "x": 1 }] }, "rows": { "S": [{ "at": 1, "in": "l" }, { "at": "1", "in": "l" }], "X": [] },
+                 "cells": { "S": { "A1": 5 } } }),
+    );
+    let said = |what: &str| p.iter().any(|p| p.message.contains(what));
+    assert!(said("as well") && said("no sheet"), "{p:?}");
+    let p = edit_refused(
+        &file,
+        &json!({ "heseb": 1, "data": { "l": [{ "x": 1 }, { "x": 2 }] }, "rows": { "S": [{ "at": 1, "in": "l" }] }, "cells": { "S": { "A1": 5 } } }),
+    );
+    assert!(p[0].message.contains("rows that are repeated"), "{p:?}");
+}
+
+#[test]
+fn rows_and_tables_grow_together() {
+    let file = render(&json!({
+        "heseb": 1,
+        "sheets": [{ "name": "S", "rows": [["{{item}}", 1], [{ "formula": "=SUM(B1:B1)" }, { "formula": "=SUM(T[X])" }]],
+            "tables": [{ "at": "A4", "name": "T", "columns": [{ "name": "X" }], "rows": [[1], [2]] }], "cells": { "A8": "below" } }]
+    }));
+    let done = edit(
+        &file,
+        &json!({ "heseb": 1, "data": { "l": ["a", "b", "c"] }, "rows": { "S": [{ "at": 1, "in": "l" }] },
+                 "tables": { "T": { "add": [[3], [4], [5]] } } }),
+    );
+    let out = cells(&done.xlsx, 0);
+    assert_eq!(out["A3"], "c");
+    assert_eq!(out["A4"], "=SUM(B1:B3) -> 3");
+    assert!(out["B4"].ends_with("-> 15"), "{}", out["B4"]);
+    assert_eq!(out["A11"], "5");
+    assert_eq!(out["A13"], "below");
+}
+
+#[test]
+fn many_rows_are_repeated_in_time() {
+    let start = std::time::Instant::now();
+    let done = edit(
+        &offer(),
+        &json!({
+            "heseb": 1, "data": { "items": items(4_000) },
+            "rows": { "Offer": [{ "at": 3, "in": "items", "as": "it", "index": "n" }] }
+        }),
+    );
+    let out = cells(&done.xlsx, 0);
+    assert_eq!(out["B4002"], "Item 4000 (piece)");
+    assert_eq!(out["D4003"], "=SUM(D3:D4002) -> 80020000");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}

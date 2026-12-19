@@ -159,8 +159,9 @@ fn read_description(
         || ["data", "let", "components"]
             .iter()
             .any(|k| value.get(k).is_some());
-    let words =
-        kind == filling::For::Changes && value.get("fill") == Some(&serde_json::Value::Bool(true));
+    let words = kind == filling::For::Changes
+        && (value.get("fill") == Some(&serde_json::Value::Bool(true))
+            || value.get("rows").is_some());
     let template = words || given && filling::asks(&value);
     // What fills placeholders is needed as a whole. Tables read it as well.
     let mut whole = String::new();

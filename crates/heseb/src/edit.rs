@@ -39,9 +39,11 @@ mod fill;
 mod grow;
 mod insert;
 pub mod patch;
+mod repeat;
 mod styles;
 
 use patch::{Content, Write};
+pub use repeat::EditRepeat;
 
 object! {
     /// The new content of a cell, as an object. Give exactly one of the properties.
@@ -158,6 +160,8 @@ object! {
         pub names: BTreeMap<String, EditCellSpec>,
         /// Rows to add to tables, by the name of the table: { "Sales": { "add": [["Desk", 320]] } }.
         pub tables: BTreeMap<String, EditTable>,
+        /// Rows of sheets to repeat for every entry of a list, by the name of the sheet: { "Invoice": [{ "at": "5", "in": "items", "as": "it" }] }. The cells of these rows are filled also without "fill".
+        pub rows: BTreeMap<String, Vec<EditRepeat>>,
         /// Data by name, for tables that take their new rows "from" it.
         pub data: BTreeMap<String, DataSet>,
         /// Whether the placeholders in the texts of the cells of the workbook, such as {{customer}}, are filled with the data.
@@ -196,7 +200,7 @@ pub struct Edited {
     pub warnings: Vec<Problem>,
     /// The cells that got new content.
     pub changed: usize,
-    /// The rows added to tables.
+    /// The rows added to tables, and those put in for rows that are repeated.
     pub rows_added: usize,
     /// The formulas whose stored results were worked out again.
     pub recalculated: usize,
@@ -1643,7 +1647,19 @@ pub fn edit_with_data_from(
     // is compared with its stored results before that, as it was.
     w.rows_from_data(&mut edit);
     let edit = edit;
+    let mut filler = None;
+    if let Some(words) = &words {
+        match medu_template::Filler::new(words, None, &crate::filling::bounds(limits)) {
+            Ok(f) => filler = Some(f),
+            Err(e) => w.wrong(e),
+        }
+    }
+    let repeats = match &mut filler {
+        Some(f) => w.repeats(&edit.rows, f).map_err(Error::Input)?,
+        None => Vec::new(),
+    };
     let mut growths = w.growths(&edit.tables);
+    growths.extend(w.repeated(&repeats));
     let mut earlier: Option<Earlier> = None;
     // Formulas that may give something else because rows were put in.
     let mut stirred: HashSet<Key> = HashSet::new();
@@ -1656,6 +1672,7 @@ pub fn edit_with_data_from(
             stirred = w.insert(&ins).map_err(Error::Input)?;
             w.inserted = Some(ins);
             growths = w.growths(&edit.tables);
+            growths.extend(w.repeated(&repeats));
         }
     }
     if w.problems.is_empty() {
@@ -1673,6 +1690,7 @@ pub fn edit_with_data_from(
             || !edit.names.is_empty()
             || edit.tables.values().any(|t| !t.add.is_empty());
         w.grow(&growths, keep).map_err(Error::Input)?;
+        w.copy_rows(&growths).map_err(Error::Input)?;
     } else if !w.problems.is_empty() {
         growths.clear();
     }
@@ -1830,8 +1848,19 @@ pub fn edit_with_data_from(
                         break 'cells;
                     }
                     if let Some(g) = growths.iter().find(|g| g.claims(si, now, col)) {
-                        let table = w.book.tables[g.table].name.clone();
                         let at = CellRef::new(row, col);
+                        if g.repeats {
+                            w.err(
+                                &path,
+                                format!("{at} stands in rows that are repeated"),
+                                Some(
+                                    "write the content into the template, or fill it from the data"
+                                        .into(),
+                                ),
+                            );
+                            break 'cells;
+                        }
+                        let table = w.book.tables[g.table].name.clone();
                         w.err(
                             &path,
                             format!("{at} is taken by the rows added to the table \"{table}\""),
@@ -1864,15 +1893,15 @@ pub fn edit_with_data_from(
         }
     }
     let mut style_book = styles::StyleBook::new();
-    let places = match &words {
-        Some(words) => w
-            .fill_texts(words, &growths, &mut style_book)
+    let places = match &mut filler {
+        Some(f) if edit.fill => w
+            .fill_texts(f, &growths, &mut style_book)
             .map_err(Error::Input)?,
-        None => 0,
+        _ => 0,
     };
     w.adopt(&follow, false);
     let mut rows_added = 0usize;
-    for g in &growths {
+    for g in growths.iter().filter(|g| !g.repeats) {
         let change = &edit.tables[&g.key];
         let rows = &change.add;
         rows_added += rows.len();
@@ -1880,6 +1909,15 @@ pub fn edit_with_data_from(
             .map_err(Error::Input)?;
     }
     w.adopt(&follow, true);
+    if let (Some(f), false) = (&mut filler, repeats.is_empty()) {
+        rows_added += growths
+            .iter()
+            .filter(|g| g.repeats)
+            .map(|g| g.by as usize)
+            .sum::<usize>();
+        w.fill_rows(&repeats, &growths, f, &mut style_book)
+            .map_err(Error::Input)?;
+    }
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
     }

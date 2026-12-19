@@ -71,7 +71,7 @@ An item is ticked when it works, is tested and is documented.
 ## 7. Templates and existing files
 - [x] Placeholders, repetition, conditions and components in descriptions and instructions, in the words of the sister projects
 - [x] Placeholders in a given XLSX or XLTX filled: cells, headers and footers, text boxes, titles of charts
-- [ ] Rows of a given XLSX or XLTX repeated over data
+- [x] Rows of a given XLSX or XLTX repeated over data
 - [x] Rows added to the tables of an existing XLSX
 - [x] What stands below a table moved down when it grows
 - [x] Change an existing XLSX by JSON instructions and leave everything else in it untouched
