@@ -14,6 +14,17 @@ use crate::formula::value::{Array, Value, general, length, parse_number};
 /// The longest text a cell holds, in UTF-16 units.
 pub const MAX_TEXT: usize = 32_767;
 
+/// The large or small form of a letter. Of a few, such as ß, it is two
+/// letters, and Excel is not known to write those.
+fn single(mut of: impl Iterator<Item = char>) -> R<char> {
+    match (of.next(), of.next()) {
+        (Some(c), None) => Ok(c),
+        _ => Err(Stop::Unknown(
+            "Heseb does not know how Excel writes a letter such as ß in capitals".into(),
+        )),
+    }
+}
+
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -306,7 +317,12 @@ pub const FUNCS: &[FuncDef] = &[
         txt(cx.text(&a[0])?.to_lowercase())
     }),
     func("UPPER", 1, 1, ALL, |cx, a| {
-        txt(cx.text(&a[0])?.to_uppercase())
+        let s = cx.text(&a[0])?;
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            out.push(single(c.to_uppercase())?);
+        }
+        txt(out)
     }),
     func("PROPER", 1, 1, ALL, |cx, a| {
         let s = cx.text(&a[0])?;
@@ -315,9 +331,9 @@ pub const FUNCS: &[FuncDef] = &[
         for c in s.chars() {
             if c.is_alphabetic() {
                 if start {
-                    out.extend(c.to_uppercase());
+                    out.push(single(c.to_uppercase())?);
                 } else {
-                    out.extend(c.to_lowercase());
+                    out.push(single(c.to_lowercase())?);
                 }
                 start = false;
             } else {

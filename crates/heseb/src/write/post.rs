@@ -11,7 +11,7 @@ use crate::build::{
 };
 use crate::edit::patch::{cell_text, number_text};
 use crate::formula::Value;
-use crate::model::{ChartKind, Labels, LineEnd};
+use crate::model::{ChartKind, Labels, LineEnd, Stacking};
 use crate::package::{Package, PackageLimits};
 use crate::steps::Steps;
 use crate::xml::{escape_attr, escape_text};
@@ -245,13 +245,6 @@ fn value_unasked(l: &Labels) -> bool {
     (l.series || l.size) && !(l.value || l.category || l.percent)
 }
 
-fn chart_needs_more(c: &PlanChart) -> bool {
-    c.kind == ChartKind::Bubble
-        || c.series
-            .iter()
-            .any(|s| labels_of(c, s).is_some_and(value_unasked))
-}
-
 /// The sizes of bubbles: the cells, and the numbers in them.
 fn sizes(plan: &Plan, r: ChartRange) -> String {
     let sheet = &plan.sheets[r.sheet];
@@ -305,9 +298,19 @@ fn chart_series(plan: &Plan, c: &PlanChart, s: &PlanSeries, xml: &str) -> Option
         if value_unasked(l) {
             without(&mut labels, "<c:showVal ", "/>");
         }
-        if l.size {
-            labels.push_str("<c:showBubbleSize val=\"1\"/>");
+        // What is not said is shown by some programs and not by others.
+        let mut shown = String::new();
+        let size = if l.size { "1" } else { "0" };
+        for part in ["LegendKey", "Val", "CatName", "SerName", "Percent"] {
+            let open = format!("<c:show{part} val=\"");
+            let on = labels.contains(&format!("{open}1\""));
+            without(&mut labels, &open, "/>");
+            shown.push_str(&format!("{open}{}\"/>", u8::from(on)));
         }
+        shown.push_str(&format!("<c:showBubbleSize val=\"{size}\"/>"));
+        let after = ["<c:separator>", "<c:showLeaderLines "];
+        let at = after.iter().filter_map(|p| labels.find(p)).min();
+        labels.insert_str(at.unwrap_or(labels.len()), &shown);
         xml.replace_range(a..b, &labels);
     }
     if c.kind == ChartKind::Bubble {
@@ -317,6 +320,57 @@ fn chart_series(plan: &Plan, c: &PlanChart, s: &PlanSeries, xml: &str) -> Option
         xml.insert_str(y, &sizes(plan, s.sizes?));
     }
     Some(xml)
+}
+
+/// The number format of the first cell of a range that is there. It is looked
+/// for among the first only.
+fn format_at(plan: &Plan, r: ChartRange) -> Option<&str> {
+    let cells = &plan.sheets[r.sheet].cells;
+    let rows = r.range.r1..=r.range.r2;
+    let mut places = rows.flat_map(|row| (r.range.c1..=r.range.c2).map(move |c| (row, c)));
+    let cell = places.by_ref().take(1000).find_map(|at| cells.get(&at))?;
+    plan.styles.get(cell.style as usize)?.format.as_deref()
+}
+
+/// Axes that take the format of their cells name it as well: not every
+/// program looks it up there.
+fn axis_formats(plan: &Plan, c: &PlanChart, xml: &mut String) {
+    const LINKED: &str = "<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/>";
+    if matches!(c.kind, ChartKind::Scatter | ChartKind::Bubble) {
+        return;
+    }
+    let values = |second: bool| {
+        let s = c.series.iter().find(|s| s.secondary == second)?;
+        format_at(plan, s.values)
+    };
+    let names = c.series.iter().find_map(|s| s.categories);
+    let names = names.and_then(|r| format_at(plan, r));
+    let mut seen = 0;
+    let mut at = 0;
+    while let Some(found) = xml[at..].find("Ax><c:axId ") {
+        let start = at + found;
+        let next = xml[start + 2..].find("Ax><c:axId ");
+        let end = next.map_or(xml.len(), |n| start + 2 + n);
+        let of_values = xml[..start].ends_with("<c:val");
+        let code = if of_values {
+            seen += 1;
+            if c.stacked == Stacking::Percent {
+                None
+            } else {
+                values(seen == 2)
+            }
+        } else {
+            names
+        };
+        at = start + 2;
+        if let (Some(code), Some(n)) = (code, xml[start..end].find(LINKED)) {
+            let new = format!(
+                "<c:numFmt formatCode=\"{}\" sourceLinked=\"1\"/>",
+                escape_attr(code)
+            );
+            xml.replace_range(start + n..start + n + LINKED.len(), &new);
+        }
+    }
 }
 
 fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
@@ -336,6 +390,7 @@ fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
         return Err(lost());
     }
     out.push_str(rest);
+    axis_formats(plan, c, &mut out);
     if c.kind == ChartKind::Bubble {
         // Texts cannot hold these marks: their < is escaped.
         let style = "<c:scatterStyle val=\"lineMarker\"/>";
@@ -900,11 +955,7 @@ pub(super) fn finish(
         .iter()
         .flat_map(|s| &s.tables)
         .any(|t| !t.rules.is_empty() || !t.sort.is_empty());
-    let charts = plan
-        .sheets
-        .iter()
-        .flat_map(|s| &s.charts)
-        .any(chart_needs_more);
+    let charts = plan.sheets.iter().any(|s| !s.charts.is_empty());
     let shapes = plan
         .sheets
         .iter()
@@ -995,11 +1046,9 @@ pub(super) fn finish(
             placed.sort_by_key(|c| (c.at.row, c.at.col));
             for c in placed {
                 n += 1;
-                if chart_needs_more(c) {
-                    let part = format!("xl/charts/chart{n}.xml");
-                    let xml = chart(plan, c, &pkg.read_text(&part)?)?;
-                    pkg.write(&part, xml.into_bytes());
-                }
+                let part = format!("xl/charts/chart{n}.xml");
+                let xml = chart(plan, c, &pkg.read_text(&part)?)?;
+                pkg.write(&part, xml.into_bytes());
             }
         }
     }

@@ -313,7 +313,7 @@ fn text() {
     assert_eq!(t("MID(\"Hello\",2,3)"), "ell");
     assert_eq!(n("LEN(\"Hello\")"), 5.0);
     assert_eq!(n("LEN(\"😀\")"), 2.0);
-    assert_eq!(t("UPPER(\"straße\")"), "STRASSE");
+    assert_eq!(t("UPPER(\"grün\")"), "GRÜN");
     assert_eq!(t("PROPER(\"hello wORLD\")"), "Hello World");
     assert_eq!(t("TRIM(\"  a   b  \")"), "a b");
     assert_eq!(t("SUBSTITUTE(\"a-b-c\",\"-\",\"+\")"), "a+b+c");

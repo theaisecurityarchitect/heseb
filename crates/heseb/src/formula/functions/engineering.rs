@@ -1,7 +1,5 @@
 //! Number systems, complex numbers, Bessel functions and units.
 
-use std::f64::consts::PI;
-
 use super::{ALL, FuncDef, MANY, NONE, func};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
@@ -335,159 +333,408 @@ fn complex_power(cx: &mut Cx, a: &[Value]) -> R<Value> {
 }
 
 // ---- Bessel functions
+//
+// Excel takes these from the approximations of the Handbook of Mathematical
+// Functions (Abramowitz and Stegun, 9.4 and 9.8) and of Hart, which are right
+// to about eight digits, and goes on from there by the recurrences. Two
+// values Excel is known to give, BESSELI(1.5,1) and BESSELJ(1.9,2), come out
+// to the last digit that way and not if they are calculated better.
 
-/// `J_0(x)` to `J_max(x)` for `x` above 0, downwards from far beyond, where
-/// they vanish, and scaled by `1 = J_0 + 2 J_2 + 2 J_4 + ...`.
-fn bessel_j(cx: &Cx, x: f64, top: usize) -> R<Vec<f64>> {
-    if x > 100_000.0 || top > 100_000 {
-        return Err(Stop::Unknown(
-            "the numbers are too large for Heseb to calculate with".into(),
-        ));
-    }
-    if x < 1e-5 {
-        // The first two terms of the series are exact here, and the way
-        // downwards would leave the range of numbers.
-        let h = x / 2.0;
-        let mut term = 1.0;
-        return Ok((0..=top.max(3))
-            .map(|k| {
-                if k > 0 {
-                    term *= h / k as f64;
-                }
-                term * (1.0 - h * h / (k as f64 + 1.0))
-            })
-            .collect());
-    }
-    let reach = (top as f64).max(x);
-    let start = (reach + 30.0 + 12.0 * reach.cbrt()).ceil() as usize;
-    cx.eng.tick(start as u64 / 4 + 1)?;
-    let mut out = vec![0.0; start + 1];
-    let (mut above, mut here) = (0.0, 1e-300);
-    let mut sum = 0.0;
-    let mut k = start;
-    loop {
-        out[k] = here;
-        if k.is_multiple_of(2) {
-            sum += if k == 0 { here } else { 2.0 * here };
-        }
-        if k == 0 {
-            break;
-        }
-        let below = 2.0 * k as f64 / x * here - above;
-        above = here;
-        here = below;
-        k -= 1;
-        if here.abs() > 1e200 {
-            // What is so small beside it counts as nothing.
-            for v in &mut out[k + 1..] {
-                if *v == 0.0 {
-                    // So is all that lies further up.
-                    break;
-                }
-                *v *= 1e-200;
-            }
-            above *= 1e-200;
-            here *= 1e-200;
-            sum *= 1e-200;
-        }
-    }
-    for v in &mut out {
-        *v /= sum;
-    }
-    Ok(out)
+/// `c[0] + c[1] y + c[2] y^2 + ...`
+fn poly(y: f64, c: &[f64]) -> f64 {
+    c.iter().rev().fold(0.0, |sum, c| c + y * sum)
 }
 
-/// `Y_n(x)` for `x` above 0: `Y_0` and `Y_1` by their sums over `J`, the
-/// others upwards from there.
-fn bessel_y(cx: &Cx, x: f64, n: usize) -> R<f64> {
-    let j = bessel_j(cx, x, 1)?;
-    let l = (x / 2.0).ln() + std::f64::consts::EULER_GAMMA;
-    let (mut s0, mut s1) = (0.0, 0.0);
-    let mut sign = -1.0;
-    for k in 1..j.len() / 2 {
-        let f = k as f64;
-        s0 += sign * j[2 * k] / f;
-        if let Some(v) = j.get(2 * k + 1) {
-            s1 += sign * (1.0 + 2.0 * f) / (f * (1.0 + f)) * v;
-        }
-        sign = -sign;
-    }
-    let y0 = 2.0 / PI * l * j[0] - 4.0 / PI * s0;
-    let y1 = -2.0 / (PI * x) * j[0] + 2.0 / PI * (l - 1.0) * j[1] - 2.0 / PI * s1;
-    if n == 0 {
-        return Ok(y0);
-    }
-    cx.eng.tick(n as u64 / 4 + 1)?;
-    let (mut below, mut here) = (y0, y1);
-    for k in 1..n {
-        let next = 2.0 * k as f64 / x * here - below;
-        below = here;
-        here = next;
-        if !here.is_finite() {
-            return num_err();
-        }
-    }
-    Ok(here)
-}
+/// `2 / pi` as far as these formulas know it.
+#[allow(clippy::approx_constant, reason = "Excel has no more digits of it")]
+const TWO_OVER_PI: f64 = 0.636_619_772;
 
-/// `I_n(x)` by its series, all of whose terms have one sign.
-fn bessel_i(cx: &Cx, x: f64, n: f64) -> R<f64> {
-    if x == 0.0 {
-        return Ok(f64::from(u8::from(n == 0.0)));
-    }
-    if x.abs() > 750.0 {
-        return num_err();
-    }
-    let h = x.abs() / 2.0;
-    let mut term = (n * h.ln() - super::special::ln_gamma(n + 1.0)).exp();
-    if n <= 20.0 {
-        // Exact where the logarithms would lose digits.
-        term = h.powi(n as i32) / super::special::gamma(n + 1.0);
-    }
-    let mut sum = term;
-    let mut k = 0.0;
-    while term > sum * 1e-17 && k < 5000.0 {
-        k += 1.0;
-        term *= h * h / (k * (n + k));
-        sum += term;
-    }
-    cx.eng.tick(k as u64 / 4 + 1)?;
-    Ok(if x < 0.0 && n % 2.0 == 1.0 { -sum } else { sum })
-}
-
-/// `K_n(x)` for `x` above 0: the integral of `e^(-x cosh t) cosh(n t)`, which
-/// equal steps add up to the last digit. Upwards from `K_0` and `K_1`.
-fn bessel_k(cx: &Cx, x: f64, n: usize) -> R<f64> {
-    let integral = |n: f64| {
-        let step = (0.5 / x.sqrt()).min(1.0 / 32.0);
-        let mut sum = 0.5;
-        let mut t = step;
-        loop {
-            // cosh t - 1 without cancelling; e^-x is put back at the end.
-            let s = (t / 2.0).sinh();
-            let v = (-2.0 * x * s * s).exp() * (n * t).cosh();
-            sum += v;
-            if v < sum * 1e-18 || t > 700.0 {
-                break;
-            }
-            t += step;
-        }
-        sum * step * (-x).exp()
+/// The two sums for `J` and `Y` of the orders 0 and 1 from 8 on.
+fn far(x: f64, one: bool) -> (f64, f64, f64, f64) {
+    let z = 8.0 / x;
+    let y = z * z;
+    let (shift, p, q) = if one {
+        (
+            2.356_194_491,
+            [
+                1.0,
+                0.183_105e-2,
+                -0.351_639_649_6e-4,
+                0.245_752_017_4e-5,
+                -0.240_337_019e-6,
+            ],
+            [
+                0.046_874_999_95,
+                -0.200_269_087_3e-3,
+                0.844_919_909_6e-5,
+                -0.882_289_87e-6,
+                0.105_787_412e-6,
+            ],
+        )
+    } else {
+        (
+            0.785_398_164,
+            [
+                1.0,
+                -0.109_862_862_7e-2,
+                0.273_451_040_7e-4,
+                -0.207_337_063_9e-5,
+                0.209_388_721_1e-6,
+            ],
+            [
+                -0.156_249_999_5e-1,
+                0.143_048_876_5e-3,
+                -0.691_114_765_1e-5,
+                0.762_109_516_1e-6,
+                -0.934_945_152e-7,
+            ],
+        )
     };
-    cx.eng.tick(2000 + n as u64 / 4)?;
-    let (mut below, mut here) = (integral(0.0), integral(1.0));
+    (
+        (TWO_OVER_PI / x).sqrt(),
+        x - shift,
+        poly(y, &p),
+        z * poly(y, &q),
+    )
+}
+
+/// `J_0` or `J_1` of `x` from 0 on.
+fn bessel_j01(x: f64, one: bool) -> f64 {
+    if x >= 8.0 {
+        let (root, at, p, q) = far(x, one);
+        return root * (at.cos() * p - at.sin() * q);
+    }
+    let y = x * x;
+    if one {
+        x * poly(
+            y,
+            &[
+                72_362_614_232.0,
+                -7_895_059_235.0,
+                242_396_853.1,
+                -2_972_611.439,
+                15_704.482_60,
+                -30.160_366_06,
+            ],
+        ) / poly(
+            y,
+            &[
+                144_725_228_442.0,
+                2_300_535_178.0,
+                18_583_304.74,
+                99_447.433_94,
+                376.999_139_7,
+                1.0,
+            ],
+        )
+    } else {
+        poly(
+            y,
+            &[
+                57_568_490_574.0,
+                -13_362_590_354.0,
+                651_619_640.7,
+                -11_214_424.18,
+                77_392.330_17,
+                -184.905_245_6,
+            ],
+        ) / poly(
+            y,
+            &[
+                57_568_490_411.0,
+                1_029_532_985.0,
+                9_494_680.718,
+                59_272.648_53,
+                267.853_271_2,
+                1.0,
+            ],
+        )
+    }
+}
+
+/// `Y_0` or `Y_1` of `x` above 0.
+fn bessel_y01(x: f64, one: bool) -> f64 {
+    if x >= 8.0 {
+        let (root, at, p, q) = far(x, one);
+        return root * (at.sin() * p + at.cos() * q);
+    }
+    let y = x * x;
+    let near = bessel_j01(x, one) * x.ln();
+    if one {
+        x * poly(
+            y,
+            &[
+                -0.490_060_494_3e13,
+                0.127_527_439_0e13,
+                -0.515_343_813_9e11,
+                0.734_926_455_1e9,
+                -0.423_792_272_6e7,
+                0.851_193_793_5e4,
+            ],
+        ) / poly(
+            y,
+            &[
+                0.249_958_057_0e14,
+                0.424_441_966_4e12,
+                0.373_365_036_7e10,
+                0.224_590_400_2e8,
+                0.102_042_605_0e6,
+                0.354_963_288_5e3,
+                1.0,
+            ],
+        ) + TWO_OVER_PI * (near - 1.0 / x)
+    } else {
+        poly(
+            y,
+            &[
+                -2_957_821_389.0,
+                7_062_834_065.0,
+                -512_359_803.6,
+                10_879_881.29,
+                -86_327.927_57,
+                228.462_273_3,
+            ],
+        ) / poly(
+            y,
+            &[
+                40_076_544_269.0,
+                745_249_964.8,
+                7_189_466.438,
+                47_447.264_70,
+                226.103_024_4,
+                1.0,
+            ],
+        ) + TWO_OVER_PI * near
+    }
+}
+
+/// `I_0` or `I_1` of `x` from 0 on.
+fn bessel_i01(x: f64, one: bool) -> f64 {
+    if x < 3.75 {
+        let y = (x / 3.75) * (x / 3.75);
+        return if one {
+            x * poly(
+                y,
+                &[
+                    0.5,
+                    0.878_905_94,
+                    0.514_988_69,
+                    0.150_849_34,
+                    0.265_873_3e-1,
+                    0.301_532e-2,
+                    0.324_11e-3,
+                ],
+            )
+        } else {
+            poly(
+                y,
+                &[
+                    1.0,
+                    3.515_622_9,
+                    3.089_942_4,
+                    1.206_749_2,
+                    0.265_973_2,
+                    0.360_768e-1,
+                    0.458_13e-2,
+                ],
+            )
+        };
+    }
+    let c = if one {
+        [
+            0.398_942_28,
+            -0.398_802_4e-1,
+            -0.362_018e-2,
+            0.163_801e-2,
+            -0.103_155_5e-1,
+            0.228_296_7e-1,
+            -0.289_531_2e-1,
+            0.178_765_4e-1,
+            -0.420_059e-2,
+        ]
+    } else {
+        [
+            0.398_942_28,
+            0.132_859_2e-1,
+            0.225_319e-2,
+            -0.157_565e-2,
+            0.916_281e-2,
+            -0.205_770_6e-1,
+            0.263_553_7e-1,
+            -0.164_763_3e-1,
+            0.392_377e-2,
+        ]
+    };
+    x.exp() / x.sqrt() * poly(3.75 / x, &c)
+}
+
+/// `K_0` or `K_1` of `x` above 0.
+#[allow(clippy::approx_constant, reason = "Excel has no more digits of it")]
+fn bessel_k01(x: f64, one: bool) -> f64 {
+    if x <= 2.0 {
+        let y = x * x / 4.0;
+        let near = (x / 2.0).ln() * bessel_i01(x, one);
+        return if one {
+            near + 1.0 / x
+                * poly(
+                    y,
+                    &[
+                        1.0,
+                        0.154_431_44,
+                        -0.672_785_79,
+                        -0.181_568_97,
+                        -0.191_940_2e-1,
+                        -0.110_404e-2,
+                        -0.468_6e-4,
+                    ],
+                )
+        } else {
+            -near
+                + poly(
+                    y,
+                    &[
+                        -0.577_215_66,
+                        0.422_784_20,
+                        0.230_697_56,
+                        0.348_859_0e-1,
+                        0.262_698e-2,
+                        0.107_50e-3,
+                        0.74e-5,
+                    ],
+                )
+        };
+    }
+    let c = if one {
+        [
+            1.253_314_14,
+            0.234_986_19,
+            -0.365_562_0e-1,
+            0.150_426_8e-1,
+            -0.780_353e-2,
+            0.325_614e-2,
+            -0.682_45e-3,
+        ]
+    } else {
+        [
+            1.253_314_14,
+            -0.783_235_8e-1,
+            0.218_956_8e-1,
+            -0.106_244_6e-1,
+            0.587_872e-2,
+            -0.251_540e-2,
+            0.532_08e-3,
+        ]
+    };
+    (-x).exp() / x.sqrt() * poly(2.0 / x, &c)
+}
+
+/// From the orders 0 and 1 upwards to `n`, each from the two before it.
+/// `sign` is that of the one two below.
+fn upwards(cx: &Cx, x: f64, n: usize, first: [f64; 2], sign: f64) -> R<f64> {
+    cx.eng.tick(n as u64 / 4 + 1)?;
+    let [mut below, mut here] = first;
     if n == 0 {
         return Ok(below);
     }
     for k in 1..n {
-        let next = 2.0 * k as f64 / x * here + below;
+        let next = k as f64 * (2.0 / x) * here + sign * below;
         below = here;
         here = next;
-        if !here.is_finite() {
-            return num_err();
+    }
+    if here.is_finite() {
+        Ok(here)
+    } else {
+        num_err()
+    }
+}
+
+/// How far above the order `n` the way downwards begins. A longer way would
+/// be more exact, and not what Excel does.
+fn above(n: usize) -> usize {
+    (40.0 * n as f64).sqrt() as usize
+}
+
+/// `J_n(x)` for `x` above 0.
+fn bessel_j(cx: &Cx, x: f64, n: usize) -> R<f64> {
+    if x > 100_000.0 {
+        return Err(Stop::Unknown(
+            "the numbers are too large for Heseb to calculate with".into(),
+        ));
+    }
+    if n < 2 || x > n as f64 {
+        return upwards(cx, x, n, [bessel_j01(x, false), bessel_j01(x, true)], -1.0);
+    }
+    let start = 2 * (n.midpoint(above(n)));
+    cx.eng.tick(start as u64 / 4 + 1)?;
+    let (mut up, mut here, mut sum, mut out) = (0.0, 1.0, 0.0, 0.0);
+    for k in (1..=start).rev() {
+        let below = k as f64 * (2.0 / x) * here - up;
+        up = here;
+        here = below;
+        if here.abs() > 1e10 {
+            for v in [&mut up, &mut here, &mut sum, &mut out] {
+                *v *= 1e-10;
+            }
+        }
+        // 1 = J_0 + 2 J_2 + 2 J_4 + ...
+        if k % 2 == 1 {
+            sum += here;
+        }
+        if k == n {
+            out = up;
         }
     }
-    Ok(here)
+    Ok(out / (2.0 * sum - here))
+}
+
+/// `Y_n(x)` for `x` above 0.
+fn bessel_y(cx: &Cx, x: f64, n: usize) -> R<f64> {
+    if x > 100_000.0 {
+        return Err(Stop::Unknown(
+            "the numbers are too large for Heseb to calculate with".into(),
+        ));
+    }
+    upwards(cx, x, n, [bessel_y01(x, false), bessel_y01(x, true)], -1.0)
+}
+
+/// `I_n(x)` for `x` above 0.
+fn bessel_i(cx: &Cx, x: f64, n: usize) -> R<f64> {
+    let out = if n < 2 {
+        bessel_i01(x, n == 1)
+    } else {
+        let start = 2 * (n + above(n));
+        cx.eng.tick(start as u64 / 4 + 1)?;
+        let (mut up, mut here, mut out) = (0.0, 1.0, 0.0);
+        for k in (1..=start).rev() {
+            let below = up + k as f64 * (2.0 / x) * here;
+            up = here;
+            here = below;
+            if here.abs() > 1e10 {
+                for v in [&mut up, &mut here, &mut out] {
+                    *v *= 1e-10;
+                }
+            }
+            if k == n {
+                out = up;
+            }
+        }
+        out * (bessel_i01(x, false) / here)
+    };
+    if out.is_finite() { Ok(out) } else { num_err() }
+}
+
+/// `K_n(x)` for `x` above 0.
+fn bessel_k(cx: &Cx, x: f64, n: usize) -> R<f64> {
+    upwards(cx, x, n, [bessel_k01(x, false), bessel_k01(x, true)], 1.0)
+}
+
+/// `J` and `I` at 0, and below it, where odd orders change their sign.
+fn mirrored(cx: &Cx, x: f64, n: usize, f: fn(&Cx, f64, usize) -> R<f64>) -> R<f64> {
+    if x == 0.0 {
+        return Ok(f64::from(u8::from(n == 0)));
+    }
+    let v = f(cx, x.abs(), n)?;
+    Ok(if x < 0.0 && n % 2 == 1 { -v } else { v })
 }
 
 fn bessel(
@@ -870,22 +1117,11 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("IMPOWER", 2, 2, ALL, complex_power),
     func("BESSELJ", 2, 2, ALL, |cx, a| {
-        bessel(
-            cx,
-            a,
-            |cx, x, n| {
-                if x == 0.0 {
-                    return Ok(f64::from(u8::from(n == 0)));
-                }
-                let j = bessel_j(cx, x.abs(), n)?[n];
-                Ok(if x < 0.0 && n % 2 == 1 { -j } else { j })
-            },
-            false,
-        )
+        bessel(cx, a, |cx, x, n| mirrored(cx, x, n, bessel_j), false)
     }),
     func("BESSELY", 2, 2, ALL, |cx, a| bessel(cx, a, bessel_y, true)),
     func("BESSELI", 2, 2, ALL, |cx, a| {
-        bessel(cx, a, |cx, x, n| bessel_i(cx, x, n as f64), false)
+        bessel(cx, a, |cx, x, n| mirrored(cx, x, n, bessel_i), false)
     }),
     func("BESSELK", 2, 2, ALL, |cx, a| bessel(cx, a, bessel_k, true)),
     func("CONVERT", 3, 3, ALL, convert),

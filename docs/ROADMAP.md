@@ -16,7 +16,8 @@ An item is ticked when it works, is tested and is documented.
 - [ ] Fuzzing with a coverage-guided fuzzer
 - [x] The same input gives the same bytes
 - [x] Files open in Excel without a repair message (eleven files opened by hand on 2026-12-19: the examples, comments, a password, a pivot table, moved rows, a table of 30,000 rows)
-- [ ] The same in LibreOffice and Numbers
+- [x] The same in LibreOffice (26.8: the examples and every kind of chart looked at; about 30,000 formulas calculated again there, each difference explained or mended)
+- [ ] The same in Numbers
 - [x] Rows of tables from JSON data handed over by the caller, for new and for existing workbooks
 - [x] The same from CSV
 - [x] Large sheets written without a second copy of their cells: half a million rows of five columns take 415 MB at the most (about 170 bytes a cell), with a formula in every row 880 MB
@@ -63,7 +64,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Bubble charts
 - [x] Axes, titles, legends, labels, trend lines, own colours
 - [x] Charts in the colours of a theme of one's own
-- [ ] Every kind of chart seen drawn in Excel (so far those of the examples; of the others only the XML is checked)
+- [ ] Every kind of chart seen drawn in Excel (so far those of the examples; the others were seen in LibreOffice)
 - [x] Pictures (PNG, JPEG, GIF, BMP) and text boxes
 - [x] Other shapes: lines, arrows, rectangles, ovals and more, with text
 - [x] Shapes turned by an angle

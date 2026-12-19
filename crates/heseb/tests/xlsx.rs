@@ -607,14 +607,15 @@ fn bubble_charts() {
     );
     assert!(
         a.contains(
-            "<c:dLblPos val=\"t\"/><c:showVal val=\"1\"/><c:showBubbleSize val=\"1\"/></c:dLbls><c:trendline>"
+            "<c:dLblPos val=\"t\"/><c:showLegendKey val=\"0\"/><c:showVal val=\"1\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"1\"/></c:dLbls><c:trendline>"
         ),
         "{a}"
     );
     let b = series[1];
     assert!(b.contains("!$E$2:$E$4</c:f>"), "{b}");
     assert!(
-        b.contains("<c:dLbls><c:showBubbleSize val=\"1\"/></c:dLbls>"),
+        b.contains("<c:showVal val=\"0\"/>")
+            && b.contains("<c:showBubbleSize val=\"1\"/></c:dLbls>"),
         "{b}"
     );
     // A text counts as zero.
@@ -685,11 +686,35 @@ fn charts_that_cannot_be_drawn() {
     }
 }
 
+/// Not every program looks up the format of the cells for an axis that takes
+/// it from there.
+#[test]
+fn axes_name_the_format_of_their_cells() {
+    let json = r#"{ "heseb": 1, "sheets": [{ "name": "S",
+        "rows": [["Day", "Share", "Cost"],
+            [{ "date": "2026-03-02", "format": "dd mmm" }, { "value": 0.5, "format": "0%" }, { "value": 3, "format": "0.00" }],
+            [{ "date": "2026-03-03", "format": "dd mmm" }, { "value": 0.7, "format": "0%" }, { "value": 4, "format": "0.00" }]],
+        "charts": [{ "type": "column", "at": "E1", "series": [
+            { "values": "B2:B3", "categories": "A2:A3" },
+            { "values": "C2:C3", "categories": "A2:A3", "type": "line", "axis": "secondary" }] }] }] }"#;
+    let done = heseb::render(json, &heseb::Limits::default()).expect("written");
+    let c = &parts(&done.xlsx)["xl/charts/chart1.xml"];
+    let formats: Vec<&str> = c
+        .split("<c:numFmt ")
+        .skip(1)
+        .map(|f| f.split("/>").next().expect("its end"))
+        .collect();
+    let linked = |f: &str| format!("formatCode=\"{f}\" sourceLinked=\"1\"");
+    for f in ["dd mmm", "0%", "0.00"] {
+        assert!(formats.contains(&linked(f).as_str()), "{f}: {formats:?}");
+    }
+}
+
 #[test]
 fn labels_show_only_what_was_asked_for() {
     let c = chart_xml(r#"{ "type": "column", "data": "A1:B4", "labels": "series" }"#);
     assert!(c.contains("<c:showSerName val=\"1\"/>"), "{c}");
-    assert!(!c.contains("<c:showVal "), "{c}");
+    assert!(c.contains("<c:showVal val=\"0\"/>"), "{c}");
     // A place given for the whole chart is left out where a series of
     // another kind does not know it.
     let c = chart_xml(

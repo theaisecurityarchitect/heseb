@@ -90,21 +90,6 @@ const EXACT: &[(&str, f64)] = &[
     (r#"LOGNORM.DIST(4,3.5,1.2,TRUE)"#, 0.03908355570680047),
     (r#"WEIBULL.DIST(105,20,100,TRUE)"#, 0.9295813900692768),
     (r#"WEIBULL.DIST(105,20,100,FALSE)"#, 0.03558886402450438),
-    (r#"BESSELJ(1.9,0)"#, 0.2818185593743855),
-    (r#"BESSELJ(1.9,2)"#, 0.32992572769238726),
-    (r#"BESSELJ(12.5,5)"#, 0.03473769976223973),
-    (r#"BESSELJ(3,20)"#, 1.2275946737992987e-15),
-    (r#"BESSELI(1.5,1)"#, 0.9816664285779075),
-    (r#"BESSELI(7,0)"#, 168.5939085102897),
-    (r#"BESSELI(7,4)"#, 51.00375039643626),
-    (r#"BESSELY(2.5,0)"#, 0.4980703596152319),
-    (r#"BESSELY(2.5,1)"#, 0.1459181379667858),
-    (r#"BESSELY(2.5,3)"#, -0.756055496753671),
-    (r#"BESSELY(0.01,1)"#, -63.67859628206066),
-    (r#"BESSELK(1.5,0)"#, 0.21380556264752573),
-    (r#"BESSELK(1.5,1)"#, 0.2773878004568438),
-    (r#"BESSELK(1.5,2)"#, 0.5836559632566508),
-    (r#"BESSELK(0.001,0)"#, 7.023688800562382),
     (r#"T.DIST(T.INV(0.02,7),7,TRUE)"#, 0.02),
     (r#"T.DIST.2T(T.INV.2T(0.05,60),60)"#, 0.05),
     (r#"CHISQ.DIST(CHISQ.INV(0.93,1),1,TRUE)"#, 0.93),
@@ -281,7 +266,6 @@ const DOCUMENTED: &[(&str, f64)] = &[
         r#"ODDLYIELD(DATE(2008,4,20),DATE(2008,6,15),DATE(2007,12,24),0.0375,99.875,100,2,0)"#,
         0.0451922,
     ),
-    (r#"BESSELI(1.5,1)"#, 0.981666428),
     (r#"CONVERT(1,"lbm","kg")"#, 0.45359237),
     (r#"CONVERT(68,"F","C")"#, 20.0),
     (r#"CONVERT(100,"ft2","m^2")"#, 9.290304),
@@ -418,6 +402,38 @@ fn exact_values() {
     }
 }
 
+/// Excel's own numbers, which it gives to fewer right digits than it could.
+#[test]
+fn bessel_functions_as_excel_has_them() {
+    // Known from Excel to the last digit.
+    near("BESSELI(1.5,1)", 0.981_666_428_475_166_05, 1e-16);
+    near("BESSELJ(1.9,2)", 0.329_925_828_669_785, 1e-15);
+    // From its documentation.
+    near("BESSELK(1.5,1)", 0.277_387_804, 2e-9);
+    near("BESSELY(2.5,1)", 0.145_918_138, 4e-9);
+    // The others are near the exact ones.
+    for (f, want) in [
+        (r#"BESSELJ(1.9,0)"#, 0.2818185593743855),
+        (r#"BESSELJ(1.9,2)"#, 0.32992572769238726),
+        (r#"BESSELJ(12.5,5)"#, 0.03473769976223973),
+        (r#"BESSELJ(3,20)"#, 1.2275946737992987e-15),
+        (r#"BESSELI(1.5,1)"#, 0.9816664285779075),
+        (r#"BESSELI(7,0)"#, 168.5939085102897),
+        (r#"BESSELI(7,4)"#, 51.00375039643626),
+        (r#"BESSELY(2.5,0)"#, 0.4980703596152319),
+        (r#"BESSELY(2.5,1)"#, 0.1459181379667858),
+        (r#"BESSELY(2.5,3)"#, -0.756055496753671),
+        (r#"BESSELY(0.01,1)"#, -63.67859628206066),
+        (r#"BESSELK(1.5,0)"#, 0.21380556264752573),
+        (r#"BESSELK(1.5,1)"#, 0.2773878004568438),
+        (r#"BESSELK(1.5,2)"#, 0.5836559632566508),
+        (r#"BESSELK(0.001,0)"#, 7.023688800562382),
+        (r#"BESSELI(1.5,1)"#, 0.981666428),
+    ] {
+        near(f, want, 4e-7);
+    }
+}
+
 #[test]
 fn documented_values() {
     for (f, want) in DOCUMENTED {
@@ -526,6 +542,7 @@ fn what_is_not_certain_is_said() {
         "GROUPBY({\"a\";\"b\"},{1;2},PERCENTOF)",
         "PIVOTBY({\"a\";\"b\"},,{1;2},SUM)",
         "BESSELJ(1E+300,2)",
+        "UPPER(\"straße\")",
         "CHISQ.INV(0.5,10000000000)",
     ] {
         assert!(!run(&[], f).1, "{f}");
@@ -807,7 +824,7 @@ fn far_ends_and_huge_parameters() {
             0.0,
             0.0,
         ),
-        ("BESSELJ(1E-120,1)", 5e-121, 1e-15),
+        ("BESSELJ(1E-120,1)", 5e-121, 1e-8),
         (
             "BESSELJ(0.00000999,2)/BESSELJ(0.00001001,2)",
             0.996_007_988_0,
@@ -1023,4 +1040,24 @@ fn data_in_groups() {
     ] {
         assert_eq!(one(&f), Value::Err(ErrKind::Value), "{f}");
     }
+}
+
+/// Four functions newer than the file format are stored without the mark of
+/// such, and Excel does not know them with it.
+#[test]
+fn new_functions_are_stored_as_excel_stores_them() {
+    use heseb::formula::functions::file_prefix;
+    for name in [
+        "NETWORKDAYS.INTL",
+        "WORKDAY.INTL",
+        "ISO.CEILING",
+        "ECMA.CEILING",
+        "SUM",
+    ] {
+        assert_eq!(file_prefix(name), "", "{name}");
+    }
+    for name in ["AGGREGATE", "CEILING.PRECISE", "IMTAN", "XLOOKUP"] {
+        assert_eq!(file_prefix(name), "_xlfn.", "{name}");
+    }
+    assert_eq!(file_prefix("FILTER"), "_xlfn._xlws.");
 }

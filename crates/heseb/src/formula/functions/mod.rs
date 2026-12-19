@@ -297,7 +297,9 @@ pub fn names() -> Vec<&'static str> {
 }
 
 /// The prefix a function carries in a file. Functions newer than the file
-/// format are stored as `_xlfn.NAME`, a few as `_xlfn._xlws.NAME`.
+/// format are stored as `_xlfn.NAME`, a few as `_xlfn._xlws.NAME`. Four new
+/// ones go without: `NETWORKDAYS.INTL`, `WORKDAY.INTL`, `ISO.CEILING` and
+/// `ECMA.CEILING`.
 pub fn file_prefix(name: &str) -> &'static str {
     const WS: &[&str] = &["FILTER", "SORT"];
     const FUTURE: &[&str] = &[
@@ -381,7 +383,6 @@ pub fn file_prefix(name: &str) -> &'static str {
         "IMSINH",
         "IMTAN",
         "ISFORMULA",
-        "ISO.CEILING",
         "ISOMITTED",
         "ISOWEEKNUM",
         "LAMBDA",
@@ -396,7 +397,6 @@ pub fn file_prefix(name: &str) -> &'static str {
         "MODE.SNGL",
         "MUNIT",
         "NEGBINOM.DIST",
-        "NETWORKDAYS.INTL",
         "NORM.DIST",
         "NORM.INV",
         "NORM.S.DIST",
@@ -458,14 +458,12 @@ pub fn file_prefix(name: &str) -> &'static str {
         "VSTACK",
         "WEBSERVICE",
         "WEIBULL.DIST",
-        "WORKDAY.INTL",
         "WRAPCOLS",
         "WRAPROWS",
         "XLOOKUP",
         "XMATCH",
         "XOR",
         "Z.TEST",
-        "ECMA.CEILING",
         "TRANSLATE",
         "DETECTLANGUAGE",
     ];
