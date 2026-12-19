@@ -402,7 +402,19 @@ impl<'a> Way<'a> {
             "SHA384" | "SHA-384" => Hash::Sha384,
             "SHA512" | "SHA-512" => Hash::Sha512,
             other => {
-                let name: String = other.chars().take(20).collect();
+                // The name comes from the file and goes to a screen or a log:
+                // only plain letters, and not many.
+                let name: String = other
+                    .chars()
+                    .take(20)
+                    .map(|c| {
+                        if c == ' ' || c.is_ascii_graphic() {
+                            c
+                        } else {
+                            '?'
+                        }
+                    })
+                    .collect();
                 return Err(Error::Unknown(format!(
                     "it hashes with {name}; saving it again in a current Office helps"
                 )));
@@ -673,5 +685,19 @@ mod tests {
         let mut slow = locked.clone();
         slow[at..at + text.len()].copy_from_slice(b"spinCount=\"4000000000\"      ");
         assert!(matches!(unlock(&slow, "a"), Err(Error::Unknown(_))));
+    }
+
+    #[test]
+    fn names_from_the_file_do_not_steer_a_terminal() {
+        let name = format!("\u{1b}[2J\u{202e}MD5\n\u{200b}ü{}", "x".repeat(5000));
+        let said = Way::read(&format!("hashAlgorithm=\"{name}\""))
+            .err()
+            .expect("an unknown way")
+            .to_string();
+        assert!(
+            said.contains("it hashes with ?[2J?MD5???xxxxxxxxx;"),
+            "{said}"
+        );
+        assert!(said.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
     }
 }
