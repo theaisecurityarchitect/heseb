@@ -313,6 +313,31 @@ fn wrap(cx: &mut Cx, a: &[Value], by_rows: bool) -> R<Value> {
 
 fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
     let arr = cx.array(&a[0])?;
+    if let Value::Array(fs) = &a[1] {
+        // With several functions Excel gives what each makes of the first
+        // line, in the shape of the functions.
+        if fs.data.len() > 100 {
+            return Err(Stop::Unknown(
+                "Heseb calculates this with up to 100 functions".into(),
+            ));
+        }
+        let line = if rows {
+            Array::row(row_of(&arr, 0))
+        } else {
+            Array::column(col_of(&arr, 0))
+        };
+        let line = Value::Array(Arc::new(line));
+        let mut data = Vec::with_capacity(fs.data.len());
+        for f in &fs.data {
+            cx.eng.tick(arr.data.len() as u64)?;
+            let v = {
+                let f = lambda(f)?;
+                cx.apply_lambda(&f, vec![line.clone()])?
+            };
+            data.push(single(cx, v)?);
+        }
+        return grid(fs.rows, fs.cols, data);
+    }
     let f = lambda(&a[1])?;
     // Of a range each line is a range itself, for SUBTOTAL and ROW.
     let area = match &a[0] {
@@ -397,27 +422,50 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func_a("SORT", 1, 4, NONE, |cx, a| {
         let arr = cx.array(&a[0])?;
-        let index = opt_int(cx, a.get(1), 1)?;
-        let order = opt_int(cx, a.get(2), 1)?;
+        // Both may be lists, to sort by several lines.
+        let list = |v: Option<&Value>| -> R<Vec<i64>> {
+            match v {
+                Some(Value::Empty) | None => Ok(vec![1]),
+                Some(v) => cx.array(v)?.data.iter().map(|v| cx.int(v)).collect(),
+            }
+        };
+        let (index, order) = (list(a.get(1))?, list(a.get(2))?);
         let by_col = opt_bool(cx, a.get(3), false)?;
         let width = if by_col { arr.rows } else { arr.cols };
-        if index < 1 || index as usize > width || !matches!(order, 1 | -1) {
+        if index.iter().any(|i| *i < 1 || *i as usize > width)
+            || order.iter().any(|o| !matches!(o, 1 | -1))
+        {
             return Err(ErrKind::Value.into());
         }
-        let k = index as usize - 1;
+        if order.len() != 1 && order.len() != index.len() {
+            return Err(super::open_question(
+                "for more or fewer directions than lines",
+            ));
+        }
         cx.eng.tick(arr.data.len() as u64 * 2)?;
-        cx.eng.tick(if by_col {
-            sort_cost((0..arr.cols).map(|c| arr.get(k, c)))
-        } else {
-            sort_cost((0..arr.rows).map(|r| arr.get(r, k)))
-        })?;
-        let cmp = |x: &Vec<Value>, y: &Vec<Value>| {
-            let o = sort_cmp(&x[k], &y[k]);
-            if order == -1 && !matches!(x[k], Value::Empty) && !matches!(y[k], Value::Empty) {
+        for i in &index {
+            let k = *i as usize - 1;
+            cx.eng.tick(if by_col {
+                sort_cost((0..arr.cols).map(|c| arr.get(k, c)))
+            } else {
+                sort_cost((0..arr.rows).map(|r| arr.get(r, k)))
+            })?;
+        }
+        let one = |x: &Value, y: &Value, order: i64| {
+            let o = sort_cmp(x, y);
+            if order == -1 && !matches!(x, Value::Empty) && !matches!(y, Value::Empty) {
                 o.reverse()
             } else {
                 o
             }
+        };
+        let cmp = |x: &Vec<Value>, y: &Vec<Value>| {
+            index
+                .iter()
+                .zip(order.iter().cycle())
+                .map(|(i, order)| one(&x[*i as usize - 1], &y[*i as usize - 1], *order))
+                .find(|o| *o != Ordering::Equal)
+                .unwrap_or(Ordering::Equal)
         };
         if by_col {
             let mut cols: Vec<Vec<Value>> = (0..arr.cols).map(|c| col_of(&arr, c)).collect();

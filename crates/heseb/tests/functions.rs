@@ -1154,3 +1154,85 @@ fn new_functions_are_stored_as_excel_stores_them() {
     }
     assert_eq!(file_prefix("FILTER"), "_xlfn._xlws.");
 }
+
+/// Found by comparing with what Excel stored in other people's workbooks.
+#[test]
+fn as_excel_stored_it() {
+    let cells = &[
+        ("A1", Value::text("foo")),
+        ("B1", Value::text("foo")),
+        ("C1", Value::text("bar")),
+        ("D1", Value::text("baz")),
+        ("E1", Value::text("bar")),
+        ("A2", Value::Num(1.0)),
+        ("B2", Value::Num(2.0)),
+        ("C2", Value::Num(4.0)),
+        ("D2", Value::Num(8.0)),
+        ("E2", Value::Num(16.0)),
+        ("F1", Value::Err(ErrKind::Div0)),
+    ];
+    for (f, want) in [
+        // Every criterion of a list counts, in each of the functions.
+        (r#"SUM(COUNTIFS(A1:E1,{"bar","baz"}))"#, 3.0),
+        (r#"SUM(SUMIFS(A2:E2,A1:E1,{"bar","baz"}))"#, 28.0),
+        (
+            r#"SUM(SUMIFS(A2:E2,A1:E1,{"bar","foo"},A2:E2,{">1";">3"}))"#,
+            42.0,
+        ),
+        (r#"SUM(AVERAGEIFS(A2:E2,A1:E1,{"bar","baz"}))"#, 18.0),
+        (r#"SUM(MAXIFS(A2:E2,A1:E1,{"foo","bar"}))"#, 18.0),
+        (r#"SUM(MINIFS(A2:E2,A1:E1,{"foo","bar"}))"#, 5.0),
+        // The average starts where its range starts, however long that is.
+        (r#"AVERAGEIF(A1:E1,"bar",A2)"#, 10.0),
+        // An error is something to count.
+        ("COUNTIF(A1:F1,1/0)", 1.0),
+        ("COUNTIFS(A1:F1,1/0)", 1.0),
+        ("COUNTIF(A1:F1,NA())", 0.0),
+        // As many values, lying another way.
+        ("SUMX2MY2({1;2;3},{1,1,1})", 11.0),
+        // The day before the first of January 1900.
+        ("EDATE(0,0)", 0.0),
+        ("EDATE(0,1)", 31.0),
+        // Halving stops where it meets the value.
+        (
+            r#"HLOOKUP("m",{"k","d","b","m","l","a","a";1,2,3,4,5,6,7},2)"#,
+            4.0,
+        ),
+        (r#"LOOKUP("d",{"d","b","s","r","a"},{1,2,3,4,5})"#, 1.0),
+        ("MATCH(2,{1,2,2,2,3})", 4.0),
+        ("MATCH(5,{1,2,2,2,3})", 5.0),
+        (r#"MATCH(1E+306,{1,"a",3,"b","c","d","e"})"#, 3.0),
+        // A list of places, of conditions, of things to sort by.
+        (
+            r#"VLOOKUP("bar",CHOOSE({1,2},{"foo";"bar"},{7;9}),2,0)"#,
+            9.0,
+        ),
+        ("SUM(IFS({1;5;9}<3,10,{1;5;9}<7,{1;20;3},TRUE,300))", 330.0),
+        (r#"SUM(SWITCH({1,2,3},1,10,2,20,300))"#, 330.0),
+        ("INDEX(SORT({2,1;1,9;1,3},{1,2}),1,2)", 3.0),
+        ("INDEX(SORT({2,1;1,9;1,3},{1,2},{1,-1}),1,2)", 9.0),
+        // Several functions read the first line.
+        ("SUM(BYROW({1,2;30,40},HSTACK(SUM,MAX)))", 5.0),
+        ("ROWS(BYCOL({1,2;30,40},VSTACK(SUM,MAX,MIN)))", 3.0),
+        // The end counts in the year of the start.
+        ("DATEDIF(DATE(2021,12,25),DATE(2024,8,10),\"yd\")", 228.0),
+    ] {
+        assert_eq!(run(cells, f), (Value::Num(want), true), "{f}");
+    }
+    for (f, want) in [
+        ("SUMX2MY2({1;2;3},{1,1})", ErrKind::NA),
+        (r#"SUMXMY2({1;2},{"a";"b"})"#, ErrKind::Div0),
+        (r#"MODE(1,"1",2)"#, ErrKind::Value),
+        (r#"SUMPRODUCT("4",2)"#, ErrKind::Value),
+        ("COUNTIF(1/0,1)", ErrKind::Div0),
+    ] {
+        assert_eq!(one(f), Value::Err(want), "{f}");
+    }
+    for f in [
+        "XLOOKUP(5,{1,9,3,7},{1,2,3,4},0,1,2)",
+        r#"ADDRESS(1,1,1,TRUE,"[Book]S")"#,
+        "MODE(H9,2,2)",
+    ] {
+        assert!(!run(cells, f).1, "{f}");
+    }
+}

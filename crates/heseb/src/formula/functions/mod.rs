@@ -83,6 +83,10 @@ fn open_question(what: &str) -> super::engine::Stop {
 pub const ALL: u32 = u32::MAX;
 /// No argument is lifted: the function takes ranges and arrays itself.
 pub const NONE: u32 = 0;
+/// Every second argument takes one value, from the second on.
+pub const ODD: u32 = 0xAAAA_AAAA;
+/// Every second argument takes one value, from the third on.
+pub const EVEN: u32 = 0x5555_5554;
 /// As many arguments as Excel allows.
 pub const MANY: u8 = 255;
 

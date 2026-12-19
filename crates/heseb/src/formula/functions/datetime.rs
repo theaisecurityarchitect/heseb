@@ -46,7 +46,12 @@ pub fn add_months(serial: f64, months: i64, to_end: bool) -> Result<f64, ErrKind
         return Err(ErrKind::Num);
     }
     let last = days_in_month(ny, nm);
-    let nd = if to_end { last } else { d.clamp(1, last) };
+    let nd = if to_end { last } else { d.min(last) };
+    // The day 0 of January 1900 is the day before the first of a month.
+    let first = serial_from_ymd(ny, nm, 1).ok_or(ErrKind::Num)?;
+    if nd == 0 {
+        return Ok(first - 1.0);
+    }
     serial_from_ymd(ny, nm, nd).ok_or(ErrKind::Num)
 }
 
@@ -369,14 +374,12 @@ pub const FUNCS: &[FuncDef] = &[
                 }
             }
             "YD" => {
-                let mut anchor_year = y2;
-                if (m2, d2) < (m1, d1) {
-                    anchor_year -= 1;
+                // Excel puts the end into the year of the start, or the next.
+                let year = y1 + i64::from((m2, d2) < (m1, d1));
+                if d2 > days_in_month(year, m2) {
+                    return Err(super::open_question("for the days up to a 29 February"));
                 }
-                let anchor =
-                    serial_from_ymd(anchor_year, m1, d1.min(days_in_month(anchor_year, m1)))
-                        .ok_or(ErrKind::Num)?;
-                e - anchor
+                serial_from_ymd(year, m2, d2).ok_or(ErrKind::Num)? - s
             }
             _ => return Err(ErrKind::Num.into()),
         })

@@ -278,8 +278,25 @@ impl<'e> Cx<'e> {
         }
     }
 
-    /// One value from anything: of an array or a range, the first.
+    /// The one value of an argument that takes one. Several are for Excel:
+    /// what it does with them differs from function to function.
     pub fn scalar(&self, v: &Value) -> R<Value> {
+        let several = match v {
+            Value::Ref(a) => a.range.area() > 1,
+            Value::Array(a) => a.data.len() > 1,
+            _ => false,
+        };
+        if several {
+            return Err(Stop::Unknown(
+                "Heseb cannot tell what Excel does with several values where one is expected"
+                    .into(),
+            ));
+        }
+        self.first(v)
+    }
+
+    /// The first value of anything.
+    pub fn first(&self, v: &Value) -> R<Value> {
         match v {
             Value::Ref(a) => self.eng.cell(a.sheet, a.range.r1, a.range.c1),
             Value::Refs(areas) => match areas.first() {
@@ -580,7 +597,7 @@ impl<'e> Cx<'e> {
                 let mut vals = Vec::with_capacity(args.len());
                 let mut lifted = false;
                 for (i, mut v) in args.into_iter().enumerate() {
-                    if lift >> i.min(31) & 1 == 1 {
+                    if lifts(lift, i) {
                         v = self.deref(v)?;
                         lifted |= matches!(v, Value::Array(_));
                     }
@@ -604,7 +621,7 @@ impl<'e> Cx<'e> {
         let refs: Vec<&Value> = vals
             .iter()
             .enumerate()
-            .filter(|(i, _)| lift >> (*i).min(31) & 1 == 1)
+            .filter(|(i, _)| lifts(lift, *i))
             .map(|(_, v)| v)
             .collect();
         let (rows, cols) = shape(&refs);
@@ -614,14 +631,14 @@ impl<'e> Cx<'e> {
         for r in 0..rows {
             for c in 0..cols {
                 for (i, v) in vals.iter().enumerate() {
-                    if lift >> i.min(31) & 1 == 1 {
+                    if lifts(lift, i) {
                         one[i] = at(v, r, c);
                     }
                 }
                 let v = self.apply(def, &one)?;
                 data.push(match v {
                     Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
-                    Value::Ref(_) | Value::Refs(_) => self.scalar(&v)?,
+                    Value::Ref(_) | Value::Refs(_) => self.first(&v)?,
                     other => other,
                 });
             }
@@ -640,7 +657,7 @@ impl<'e> Cx<'e> {
         };
         if !pass_errors {
             for (i, v) in vals.iter().enumerate() {
-                if lift >> i.min(31) & 1 == 1 {
+                if lifts(lift, i) {
                     if let Value::Err(e) = v {
                         return Ok(Value::Err(*e));
                     }
@@ -806,8 +823,12 @@ impl<'e> Cx<'e> {
         if args.len() % 2 != 0 {
             return Ok(Value::Err(ErrKind::Value));
         }
-        for pair in args.chunks(2) {
+        for (i, pair) in args.chunks(2).enumerate() {
             let c = self.eval(&pair[0])?;
+            let c = self.deref(c)?;
+            if matches!(c, Value::Array(_)) {
+                return self.ifs_of_many(c, &args[2 * i + 1..]);
+            }
             match to_bool(&self.scalar(&c)?) {
                 Err(e) => return Ok(Value::Err(e)),
                 Ok(true) => return self.eval(&pair[1]),
@@ -815,6 +836,50 @@ impl<'e> Cx<'e> {
             }
         }
         Ok(Value::Err(ErrKind::NA))
+    }
+
+    /// `IFS` once a condition has several values: each place by itself.
+    fn ifs_of_many(&mut self, first: Value, rest: &[Expr]) -> R<Value> {
+        let vals = self.each_value(first, rest)?;
+        self.each_place(&vals, |_, one| {
+            for pair in one.chunks(2) {
+                match to_bool(&pair[0]) {
+                    Err(e) => return Ok(Value::Err(e)),
+                    Ok(true) => return Ok(zero_if_empty(pair[1].clone())),
+                    Ok(false) => {}
+                }
+            }
+            Ok(Value::Err(ErrKind::NA))
+        })
+    }
+
+    /// The results of `f` for the values at each place of several arrays.
+    fn each_place(
+        &mut self,
+        vals: &[Value],
+        mut f: impl FnMut(&mut Self, &[Value]) -> R<Value>,
+    ) -> R<Value> {
+        let all: Vec<&Value> = vals.iter().collect();
+        let (rows, cols) = shape(&all);
+        self.eng.tick((rows * cols * vals.len()) as u64)?;
+        let mut data = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                let one: Vec<Value> = vals.iter().map(|v| at(v, r, c)).collect();
+                data.push(f(self, &one)?);
+            }
+        }
+        Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+    }
+
+    /// The values of several expressions, ranges as what stands in them.
+    fn each_value(&mut self, first: Value, rest: &[Expr]) -> R<Vec<Value>> {
+        let mut vals = vec![first];
+        for e in rest {
+            let v = self.eval(e)?;
+            vals.push(self.deref(v)?);
+        }
+        Ok(vals)
     }
 
     /// `IFERROR` and `IFNA`.
@@ -862,7 +927,18 @@ impl<'e> Cx<'e> {
     /// `CHOOSE`: the value at a place.
     fn call_choose(&mut self, args: &[Expr]) -> R<Value> {
         let i = self.eval(&args[0])?;
-        let i = self.scalar(&i)?;
+        let i = self.deref(i)?;
+        if matches!(i, Value::Array(_)) {
+            let vals = self.each_value(i, &args[1..])?;
+            return self.each_place(&vals, |cx, one| {
+                cx.eng.tick(length(&one[0]))?;
+                Ok(match to_num(&one[0]).map(f64::trunc) {
+                    Err(e) => Value::Err(e),
+                    Ok(i) if i < 1.0 || i as usize >= one.len() => Value::Err(ErrKind::Value),
+                    Ok(i) => zero_if_empty(one[i as usize].clone()),
+                })
+            });
+        }
         self.eng.tick(length(&i))?;
         let i = match to_num(&i) {
             Ok(n) => n.trunc(),
@@ -877,7 +953,30 @@ impl<'e> Cx<'e> {
     /// `SWITCH`: the value behind the one that equals the first.
     fn call_switch(&mut self, args: &[Expr]) -> R<Value> {
         let v = self.eval(&args[0])?;
-        let v = self.scalar(&v)?;
+        let v = self.deref(v)?;
+        if matches!(v, Value::Array(_)) {
+            let vals = self.each_value(v, &args[1..])?;
+            return self.each_place(&vals, |cx, one| {
+                let (v, rest) = (&one[0], &one[1..]);
+                if v.is_err() {
+                    return Ok(v.clone());
+                }
+                for pair in rest.as_chunks::<2>().0 {
+                    if pair[0].is_err() {
+                        return Ok(pair[0].clone());
+                    }
+                    let (order, cost) = compare_counted(v, &pair[0]);
+                    cx.eng.tick(cost)?;
+                    if order == Ordering::Equal && same_kind(v, &pair[0]) {
+                        return Ok(zero_if_empty(pair[1].clone()));
+                    }
+                }
+                Ok(match rest.len() % 2 {
+                    1 => zero_if_empty(rest[rest.len() - 1].clone()),
+                    _ => Value::Err(ErrKind::NA),
+                })
+            });
+        }
         if v.is_err() {
             return Ok(v);
         }
@@ -1172,7 +1271,7 @@ impl Engine {
                             Kind::Special => stack.extend(args.iter()),
                             Kind::Fn { lift, .. } => {
                                 for (i, a) in args.iter().enumerate() {
-                                    if lift >> i.min(31) & 1 == 1 {
+                                    if lifts(lift, i) {
                                         stack.push(a);
                                     }
                                 }
@@ -1329,7 +1428,7 @@ impl Engine {
                             Kind::Special => stack.extend(args.iter().map(|a| (a, single))),
                             Kind::Fn { lift, .. } => {
                                 for (i, a) in args.iter().enumerate() {
-                                    stack.push((a, lift >> i.min(31) & 1 == 1));
+                                    stack.push((a, lifts(lift, i)));
                                 }
                             }
                         }
@@ -1376,6 +1475,13 @@ pub fn at(v: &Value, r: usize, c: usize) -> Value {
         Value::Array(a) => a.get_broadcast(r, c),
         other => other.clone(),
     }
+}
+
+/// Whether the argument takes one value. The last two bits stand for all
+/// further arguments, which may come in pairs.
+const fn lifts(lift: u32, i: usize) -> bool {
+    let bit = if i > 31 { 30 + i % 2 } else { i };
+    lift >> bit & 1 == 1
 }
 
 /// A constant array.

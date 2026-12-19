@@ -536,10 +536,10 @@ impl Settle<'_> {
                 _ => !known,
             };
             match a {
-                // Several at once, as GROUPBY and PIVOTBY take them.
+                // Several at once, as GROUPBY and BYROW take them.
                 Expr::Call(stack, fs)
                     if want
-                        && matches!(name, "GROUPBY" | "PIVOTBY")
+                        && matches!(name, "GROUPBY" | "PIVOTBY" | "BYROW" | "BYCOL")
                         && matches!(stack.as_str(), "HSTACK" | "VSTACK") =>
                 {
                     for f in fs {

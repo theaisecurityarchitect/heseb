@@ -1,8 +1,8 @@
 //! Counting, averages, spread, ranks and simple regression.
 
-use super::math::{aligned, matching};
+use super::math::{aligned, matching, resized};
 use super::special::{beta_shares, binomial_density, erfc, gamma_shares, poisson_density};
-use super::{ALL, FuncDef, MANY, NONE, func, func_a};
+use super::{ALL, EVEN, FuncDef, MANY, NONE, ODD, func, func_a, func_e};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::R;
 use crate::formula::eval::{Cx, finite, to_num};
@@ -292,10 +292,10 @@ pub const FUNCS: &[FuncDef] = &[
         })?;
         ok((area.range.area() - filled) as f64)
     }),
-    func("COUNTIF", 2, 2, 0b10, |cx, a| {
+    func_e("COUNTIF", 2, 2, 0b10, |cx, a| {
         ok(matching(cx, None, a)?.1 as f64)
     }),
-    func("COUNTIFS", 2, MANY, NONE, |cx, a| {
+    func_e("COUNTIFS", 2, MANY, ODD, |cx, a| {
         ok(matching(cx, None, a)?.1 as f64)
     }),
     func("AVERAGE", 1, MANY, NONE, |cx, a| {
@@ -312,23 +312,23 @@ pub const FUNCS: &[FuncDef] = &[
         }
         ok(mean(&n))
     }),
-    func("AVERAGEIF", 2, 3, 0b010, |cx, a| {
+    func_e("AVERAGEIF", 2, 3, 0b010, |cx, a| {
         let values = match a.get(2) {
-            Some(v) if !matches!(v, Value::Empty) => v.clone(),
+            Some(v) if !matches!(v, Value::Empty) => resized(v, &a[0]),
             _ => a[0].clone(),
         };
         let (vals, _) = matching(cx, Some(&values), &a[..2])?;
         average_of(&vals)
     }),
-    func("AVERAGEIFS", 3, MANY, NONE, |cx, a| {
+    func_e("AVERAGEIFS", 3, MANY, EVEN, |cx, a| {
         let (vals, _) = matching(cx, Some(&a[0]), &a[1..])?;
         average_of(&vals)
     }),
-    func("MAXIFS", 3, MANY, NONE, |cx, a| {
+    func_e("MAXIFS", 3, MANY, EVEN, |cx, a| {
         let (vals, _) = matching(cx, Some(&a[0]), &a[1..])?;
         extreme_of(&vals, true)
     }),
-    func("MINIFS", 3, MANY, NONE, |cx, a| {
+    func_e("MINIFS", 3, MANY, EVEN, |cx, a| {
         let (vals, _) = matching(cx, Some(&a[0]), &a[1..])?;
         extreme_of(&vals, false)
     }),
@@ -672,6 +672,20 @@ fn extreme_of(vals: &[Value], max: bool) -> R<Value> {
 }
 
 fn mode(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    for v in a {
+        match v {
+            Value::Text(_) => return Err(ErrKind::Value.into()),
+            Value::Err(e) => return Err((*e).into()),
+            // Excel was seen to refuse an empty cell here.
+            Value::Ref(r)
+                if r.range.area() == 1
+                    && !matches!(cx.scalar(v)?, Value::Num(_) | Value::Err(_)) =>
+            {
+                return Err(super::open_question("for a single cell without a number"));
+            }
+            _ => {}
+        }
+    }
     let nums = cx.numbers(a)?;
     // The most frequent number; of several, the one that comes first.
     let v = sorted(nums.clone());

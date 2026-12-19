@@ -117,10 +117,51 @@ pub fn search_sorted(cx: &Cx, needle: &Value, hay: &[Value], ascending: bool) ->
         other => other,
     };
     let k = kind(needle);
-    // A binary search over the values of the same kind, as Excel does it;
-    // on values that are not sorted the answer is as arbitrary as Excel's.
-    let idx: Vec<usize> = (0..hay.len()).filter(|&i| kind(&hay[i]) == k).collect();
     let mut work = 0;
+    if ascending {
+        // Halving with the steps of Excel, so that values that are not
+        // sorted give what Excel gives. Where a value of another kind stands
+        // in the middle, the next one of the right kind counts.
+        let idx: Vec<usize> = (0..hay.len()).collect();
+        let (mut low, mut high) = (0, idx.len());
+        while low < high {
+            let middle = low + (high - low - 1) / 2;
+            let Some(mid) = (middle..high).find(|&i| kind(&hay[i]) == k) else {
+                work += (high - middle) as u64 / 8;
+                high = middle;
+                continue;
+            };
+            work += (mid - middle) as u64 / 8;
+            let (o, cost) = compare_counted(&hay[idx[mid]], needle);
+            work += cost;
+            match o {
+                Ordering::Less => low = mid + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => {
+                    // The last of those that follow and are the same.
+                    let mut same = |i: usize| {
+                        let (o, cost) = compare_counted(&hay[idx[i]], needle);
+                        work += cost + 1;
+                        o == Ordering::Equal
+                    };
+                    let mut at = mid;
+                    while at + 1 < high && at - mid < 1000 && same(at + 1) {
+                        at += 1;
+                    }
+                    if at - mid == 1000 {
+                        at += idx[at + 1..high].partition_point(|&i| {
+                            compare_counted(&hay[i], needle).0 == Ordering::Equal
+                        });
+                    }
+                    low = at + 1;
+                    break;
+                }
+            }
+        }
+        cx.eng.tick(work)?;
+        return Ok((0..low).rev().find(|&i| kind(&hay[i]) == k));
+    }
+    let idx: Vec<usize> = (0..hay.len()).filter(|&i| kind(&hay[i]) == k).collect();
     let pos = idx.partition_point(|&i| {
         let (o, cost) = compare_counted(&hay[i], needle);
         work += cost;
@@ -248,6 +289,23 @@ fn xsearch(
         return Err(ErrKind::Value.into());
     }
     cx.eng.tick(hay.len() as u64)?;
+    if order.abs() == 2 {
+        // Halving only finds what a look at each would in sorted values.
+        let wanted = if order > 0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        for pair in hay.windows(2) {
+            let (o, work) = compare_counted(&pair[0], &pair[1]);
+            cx.eng.tick(work)?;
+            if o != wanted || kind(&pair[0]) != kind(&pair[1]) {
+                return Err(super::open_question(
+                    "for a search by halves in values that are not sorted or not different",
+                ));
+            }
+        }
+    }
     search(cx, needle, hay, mode, order == -1)
 }
 
@@ -644,6 +702,9 @@ pub const FUNCS: &[FuncDef] = &[
         let mut s = String::new();
         if let Some(sheet) = a.get(4) {
             let name = cx.text(sheet)?;
+            if name.contains(['[', ']']) {
+                return Err(super::open_question("for the name of another workbook"));
+            }
             s.push_str(&quote_sheet(&name));
             s.push('!');
         }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::criteria::Criteria;
-use super::{ALL, FuncDef, MANY, NONE, func, func_a};
+use super::{ALL, EVEN, FuncDef, MANY, NONE, func, func_a, func_e};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, finite, power};
@@ -170,7 +170,7 @@ pub fn aligned(cx: &Cx, args: &[&Value]) -> R<(Vec<Arc<Array>>, u64)> {
 
 /// The range of the same size as `like` that starts where `v` starts, as
 /// `SUMIF` reads its third argument.
-fn resized(v: &Value, like: &Value) -> Value {
+pub fn resized(v: &Value, like: &Value) -> Value {
     match (v, like) {
         (Value::Ref(a), Value::Ref(l)) => {
             let mut range = a.range;
@@ -199,6 +199,11 @@ pub fn matching(cx: &Cx, values: Option<&Value>, pairs: &[Value]) -> R<(Vec<Valu
     }
     let mut ranges: Vec<&Value> = Vec::new();
     let mut crits = Vec::new();
+    for v in pairs.iter().step_by(2).chain(values) {
+        if let Value::Err(e) = v {
+            return Err((*e).into());
+        }
+    }
     for pair in pairs.chunks(2) {
         ranges.push(&pair[0]);
         crits.push(Criteria::new(&cx.scalar(&pair[1])?));
@@ -726,6 +731,10 @@ pub const FUNCS: &[FuncDef] = &[
         let refs: Vec<&Value> = a.iter().collect();
         let (grids, _) = aligned(cx, &refs)?;
         let n = grids.first().map_or(0, |g| g.data.len());
+        // Single cells count as the values in them.
+        if n == 1 && grids.iter().any(|g| matches!(g.data[0], Value::Text(_))) {
+            return Err(ErrKind::Value.into());
+        }
         cx.eng.tick((n * grids.len()) as u64 / 2 + 1)?;
         let mut sum = 0.0;
         for i in 0..n {
@@ -750,7 +759,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("SUMXMY2", 2, 2, NONE, |cx, a| {
         pairwise(cx, a, |x, y| (x - y) * (x - y))
     }),
-    func("SUMIF", 2, 3, 0b010, |cx, a| {
+    func_e("SUMIF", 2, 3, 0b010, |cx, a| {
         let values = match a.get(2) {
             Some(v) if !matches!(v, Value::Empty) => resized(v, &a[0]),
             _ => a[0].clone(),
@@ -758,7 +767,7 @@ pub const FUNCS: &[FuncDef] = &[
         let (vals, _) = matching(cx, Some(&values), &a[..2])?;
         ok(sum_values(&vals)?)
     }),
-    func("SUMIFS", 3, MANY, NONE, |cx, a| {
+    func_e("SUMIFS", 3, MANY, EVEN, |cx, a| {
         let (vals, _) = matching(cx, Some(&a[0]), &a[1..])?;
         ok(sum_values(&vals)?)
     }),
@@ -1106,14 +1115,24 @@ fn ceiling_precise(cx: &mut Cx, a: &[Value]) -> R<Value> {
 }
 
 fn pairwise(cx: &mut Cx, a: &[Value], f: fn(f64, f64) -> f64) -> R<Value> {
-    let (grids, _) = aligned(cx, &[&a[0], &a[1]])?;
-    let mut sum = 0.0;
+    let grids = [cx.array(&a[0])?, cx.array(&a[1])?];
+    if grids[0].data.len() != grids[1].data.len() {
+        return Err(ErrKind::NA.into());
+    }
+    cx.eng.tick(grids[0].data.len() as u64)?;
+    let (mut sum, mut any) = (0.0, false);
     for (x, y) in grids[0].data.iter().zip(&grids[1].data) {
         match (x, y) {
             (Value::Err(e), _) | (_, Value::Err(e)) => return Err((*e).into()),
-            (Value::Num(x), Value::Num(y)) => sum += f(*x, *y),
+            (Value::Num(x), Value::Num(y)) => {
+                sum += f(*x, *y);
+                any = true;
+            }
             _ => {}
         }
+    }
+    if !any {
+        return Err(ErrKind::Div0.into());
     }
     ok(sum)
 }
