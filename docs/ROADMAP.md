@@ -11,7 +11,9 @@ An item is ticked when it works, is tested and is documented.
 - [x] Limits for input size, depth, counts and calculation steps; tests with hostile and randomly broken input
 - [ ] Fuzzing with a coverage-guided fuzzer
 - [x] The same input gives the same bytes
-- [ ] Files open without a repair message in Excel, LibreOffice and Numbers (so far only checked by reading the files back and in Quick Look)
+- [x] Files open in Excel without a repair message (ten files opened by hand on 2026-12-19: the examples, comments, a password, a pivot table, moved rows)
+- [ ] The same for a sheet of more than 20,000 cells, whose rows are written another way
+- [ ] The same in LibreOffice and Numbers
 - [x] Rows of tables from JSON data handed over by the caller, for new and for existing workbooks
 - [ ] The same from CSV
 - [x] Large sheets written without a second copy of their cells: half a million rows of five columns take 415 MB at the most (about 170 bytes a cell), with a formula in every row 880 MB
@@ -52,7 +54,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Bubble charts
 - [x] Axes, titles, legends, labels, trend lines, own colours
 - [x] Charts in the colours of a theme of one's own
-- [ ] Charts seen drawn in Excel (so far their XML is checked, not their picture)
+- [ ] Every kind of chart seen drawn in Excel (so far those of the examples; of the others only the XML is checked)
 - [x] Pictures (PNG, JPEG, GIF, BMP) and text boxes
 - [x] Other shapes: lines, arrows, rectangles, ovals and more, with text
 - [x] Shapes turned by an angle
@@ -61,7 +63,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Page setup, print areas, repeated titles, headers and footers, page breaks
 - [x] Notes, protected sheets and cells
 - [x] Comments with authors, dates, answers and "resolved"
-- [x] Encryption with a password (AES-256, opened again by an independent script; not yet seen opened in Excel)
+- [x] Encryption with a password (AES-256, opened again by an independent script; opened in Excel by hand)
 - [x] Defined names, document properties
 
 ## 7. Templates and existing files
