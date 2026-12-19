@@ -104,7 +104,12 @@ fn combin(n: f64, k: f64) -> Result<f64, ErrKind> {
     let mut r = 1.0;
     let mut i = 0.0;
     while i < k {
-        r = r * (n - i) / (i + 1.0);
+        let next = r * (n - i);
+        r = if next.is_finite() {
+            next / (i + 1.0)
+        } else {
+            r / (i + 1.0) * (n - i)
+        };
         i += 1.0;
         // It only grows, and soon no number can hold it.
         if i > 1e6 || !r.is_finite() {

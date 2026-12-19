@@ -504,6 +504,14 @@ pub(super) struct Follow<'g> {
     pub height: Cell<u32>,
     /// The first of those rows, if it is known.
     pub first: Cell<Option<u32>>,
+    /// The formulas of rules that hold for more cells than before.
+    pub wider: RefCell<HashSet<(usize, String)>>,
+}
+
+/// How many cells a list of ranges names.
+pub(super) fn cells_of(list: &str) -> u64 {
+    let words = list.split_ascii_whitespace();
+    words.filter_map(Range::parse).map(|r| r.area()).sum()
 }
 
 impl<'g> Follow<'g> {
@@ -522,6 +530,7 @@ impl<'g> Follow<'g> {
             insert: Some(ins),
             height: Cell::new(1),
             first: Cell::new(None),
+            wider: RefCell::default(),
         }
     }
 
@@ -548,6 +557,7 @@ impl<'g> Follow<'g> {
             insert: None,
             height: Cell::new(1),
             first: Cell::new(None),
+            wider: RefCell::default(),
         }
     }
 
@@ -1666,6 +1676,7 @@ impl Work<'_, '_> {
             return Err("the workbook is too large to add rows to its tables".into());
         }
         self.work = follow.work.get();
+        self.wider_rules.extend(follow.wider.take());
         self.tell(&follow);
         self.members.clear();
         self.arrays.clear();
@@ -3089,6 +3100,7 @@ fn sheet_rules(
     let mut later = later_lists(xml)?.into_iter();
     // A rule of several rows means other cells in each of them.
     let mut rule = Spot::FREE;
+    let mut wider = false;
     patch::map_elements(xml, &mut |at| {
         if at.depth == 1 && CELLS.contains(&at.name) {
             return Change::skip();
@@ -3104,6 +3116,9 @@ fn sheet_rules(
                 };
                 let list = list.unwrap_or_default();
                 let new = follow.places(&list, si, false);
+                wider = new
+                    .as_deref()
+                    .is_some_and(|n| cells_of(n) > cells_of(&list));
                 rule = if same_row(&list) && new.as_deref().is_none_or(same_row) {
                     Spot::FREE
                 } else {
@@ -3132,6 +3147,7 @@ fn sheet_rules(
                 }
             }
             "sparklineGroup" => {
+                wider = false;
                 rule = Spot::FREE;
                 Change::default()
             }
@@ -3164,6 +3180,10 @@ fn sheet_rules(
                     .and_then(|t| follow.places(&unescape(t), si, sparkline)),
             ),
             "formula" | "formula1" | "formula2" | "f" => {
+                if let Some(t) = at.text.filter(|_| wider) {
+                    let t = unescape(t).into_owned();
+                    follow.wider.borrow_mut().insert((si, t));
+                }
                 let spot = if sparkline {
                     Spot {
                         one: One::Row,

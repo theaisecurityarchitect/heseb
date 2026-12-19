@@ -253,6 +253,35 @@ pub fn reaches_out(name: &str) -> Option<&'static str> {
     OUTSIDE.iter().find(|n| **n == name).copied()
 }
 
+/// Functions that run programs, read files or hide what they do. They belong
+/// to workbooks with macros and their names, or to add-ins. Heseb takes none
+/// of them in a new formula, but a template may hold them.
+const RUNS: &[&str] = &[
+    "CALL",
+    "DDE",
+    "EVALUATE",
+    "EXEC",
+    "EXECUTE",
+    "FILES",
+    "FOPEN",
+    "IMPORTCSV",
+    "IMPORTTEXT",
+    "INITIATE",
+    "PY",
+    "REGISTER",
+    "REGISTER.ID",
+    "RUN",
+    "SQL.REQUEST",
+];
+
+/// The name of a function that runs something, where a formula calls it.
+pub fn runs(name: &str) -> Option<&'static str> {
+    if name.starts_with("_XLL.") {
+        return Some("functions of add-ins");
+    }
+    RUNS.iter().find(|n| **n == name).copied()
+}
+
 /// Finds a function by its name in upper case.
 pub fn lookup(name: &str) -> Option<&'static FuncDef> {
     table().get(name)

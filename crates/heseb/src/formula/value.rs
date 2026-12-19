@@ -378,7 +378,7 @@ pub fn same_start(a: &str, b: &str) -> usize {
 
 /// The same, with the steps it counts as because of long texts: for what was
 /// looked at, not for how long they are.
-fn text_cmp_counted(a: &str, b: &str) -> (Ordering, u64) {
+pub fn text_cmp_counted(a: &str, b: &str) -> (Ordering, u64) {
     // What both begin with decides nothing, and bytes are compared fast.
     let start = same_start(a, b);
     let begin = start as u64 / 32;

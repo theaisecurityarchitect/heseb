@@ -27,7 +27,8 @@ use crate::decode::{Cx, Decode, Defs, decode_object, segment as esc, suggest};
 use crate::formula::Value;
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
 use crate::formula::check::{
-    bare, check, names_that_reach_out, note_outside, outside_warning, sound,
+    NameGraph, NameIn, check, first_way_out, name_key, note_copy, note_outside, note_text,
+    outside_warning, sound,
 };
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
@@ -322,6 +323,8 @@ struct Work<'a, 'l> {
     sheets: Vec<Option<SheetIndex>>,
     problems: Vec<Problem>,
     warnings: Vec<Problem>,
+    /// The formulas of rules that hold for more cells than before, by sheet.
+    wider_rules: HashSet<(usize, String)>,
     ops: BTreeMap<Key, SetOp>,
     now: Option<f64>,
     /// The cells that array formulas and data tables fill, without the
@@ -970,7 +973,7 @@ impl Work<'_, '_> {
         }
         // A name that means another cell for every cell is not known here,
         // nor one that cannot be read. A formula that uses it is neither.
-        let mut readable: Vec<(&str, Option<u32>, Arc<Expr>)> = Vec::new();
+        let mut bodies: Vec<Option<Arc<Expr>>> = Vec::new();
         for n in &self.book.names {
             let scope = n.scope.map(|s| s as u32);
             let body = n.refers.trim();
@@ -978,39 +981,47 @@ impl Work<'_, '_> {
             let body = (body.len() <= crate::formula::parse::MAX_FORMULA_LEN)
                 .then(|| parse_stored(body).ok())
                 .flatten()
-                .filter(fixed);
-            match body {
-                Some(e) => {
-                    let e = Arc::new(e);
-                    eng.define_name(&n.name, scope, Arc::clone(&e));
-                    readable.push((&n.name, scope, e));
-                }
-                None => eng.forget_name(&n.name, scope),
+                .map(Arc::new);
+            match &body {
+                Some(e) if fixed(e) => eng.define_name(&n.name, scope, Arc::clone(e)),
+                _ => eng.forget_name(&n.name, scope),
             }
+            bodies.push(body);
+        }
+        // The same for a name that holds what Heseb does not know, or that
+        // uses one of these.
+        let names: Vec<NameIn> = (self.book.names.iter().zip(&bodies))
+            .map(|(n, e)| NameIn {
+                name: &n.name,
+                sheet: n.scope.map(|s| self.book.sheets[s].name.as_str()),
+                expr: e.as_deref(),
+                text: &n.refers,
+            })
+            .collect();
+        let graph = NameGraph::new(&names);
+        let unknown = self.book.names.iter().zip(&bodies).enumerate();
+        let unknown = unknown.filter(|(_, (n, e))| {
+            let scope = n.scope.map_or(0, |s| s as u32);
+            let known = |e: &Arc<Expr>| fixed(e) && sound(e, &eng, scope, CellRef::new(0, 0), None);
+            !e.as_ref().is_some_and(known)
+        });
+        let unknown = graph.spread(unknown.map(|(i, _)| (i, ())).collect());
+        for (n, _) in (self.book.names.iter().zip(unknown)).filter(|(_, u)| u.is_some()) {
+            eng.forget_name(&n.name, n.scope.map(|s| s as u32));
         }
         if changed {
-            let names: Vec<(String, Arc<Expr>)> = readable
-                .iter()
-                .map(|(name, _, e)| (bare(name), Arc::clone(e)))
+            let ways = names.iter().enumerate().filter_map(|(i, n)| {
+                let what = match n.expr {
+                    Some(e) => first_way_out(e),
+                    None => crate::book::calls_out(n.text),
+                };
+                Some((i, what?))
+            });
+            let ways = graph.spread(ways.collect());
+            let ways = names.iter().zip(ways);
+            eng.reaching = ways
+                .filter_map(|(n, what)| Some((name_key(n.name, n.sheet), what?)))
                 .collect();
-            eng.reaching = names_that_reach_out(&names);
-            for n in &self.book.names {
-                let known = eng.reaching.contains_key(&bare(&n.name));
-                // Also where Heseb cannot read the formula of the name.
-                let first = || crate::book::calls_out(&n.refers);
-                if let (false, Some(what)) = (known, first()) {
-                    eng.reaching.insert(bare(&n.name), what);
-                }
-            }
-        }
-        // The same for a name that holds what Heseb does not know.
-        let unsound: Vec<(&str, Option<u32>)> = readable
-            .iter()
-            .filter(|(_, scope, e)| !sound(e, &eng, scope.unwrap_or(0), CellRef::new(0, 0), None))
-            .map(|(name, scope, _)| (*name, *scope))
-            .collect();
-        for (name, scope) in unsound {
-            eng.forget_name(name, scope);
         }
         eng.iterates = self.book.iterates;
         let mut at: HashMap<Key, u32> = HashMap::new();
@@ -1153,7 +1164,7 @@ impl Work<'_, '_> {
                         let table = eng.table_at(key.0 as u32, cell);
                         if let Some(from) = from {
                             // A copy is one more formula that asks outside.
-                            for f in note_outside(&e, &eng, key.0 as u32) {
+                            for f in note_copy(&e, &eng, key.0 as u32) {
                                 self.err(&path, f.message, f.hint);
                             }
                             // It stands in the file already, and is treated
@@ -1198,6 +1209,21 @@ impl Work<'_, '_> {
                         };
                         at.insert(key, idx);
                     }
+                }
+            }
+        }
+        if changed {
+            // A rule that holds for more cells than before asks outside once
+            // for each of them.
+            for (si, text) in std::mem::take(&mut self.wider_rules) {
+                let found = match parse_stored(&text) {
+                    Ok(e) => note_outside(&e, &eng, si as u32),
+                    Err(_) => note_text(&text, &eng),
+                };
+                let sheet = self.book.sheets[si].name.clone();
+                for f in found {
+                    let message = format!("a rule on the sheet \"{sheet}\": {}", f.message);
+                    self.err("", message, f.hint);
                 }
             }
         }
@@ -1653,6 +1679,7 @@ pub fn edit_with(
         limits,
         problems: Vec::new(),
         warnings: Vec::new(),
+        wider_rules: HashSet::new(),
         ops: BTreeMap::new(),
         now: None,
         members: HashMap::new(),

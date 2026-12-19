@@ -576,6 +576,7 @@ fn moved_rules(
             super::grow::Spot::FREE
         })
     };
+    let mut wider = false;
     let out = patch::map_elements(xml, &mut |at| {
         let mut c = Change::default();
         match at.name {
@@ -591,10 +592,16 @@ fn moved_rules(
                     let (first, tall) = height(&cells);
                     follow.first.set(first);
                     follow.height.set(tall);
+                    let new = ins.list(si, &cells).filter(|_| on);
+                    wider = new
+                        .is_some_and(|n| super::grow::cells_of(&n) > super::grow::cells_of(&cells));
                 }
                 c.attrs.extend(list(at, "sqref"));
             }
-            "sparklineGroup" => follow.height.set(1),
+            "sparklineGroup" => {
+                wider = false;
+                follow.height.set(1);
+            }
             "sheetView" | "pane" | "customSheetView" => c.attrs.extend(list(at, "topLeftCell")),
             "selection" => {
                 c.attrs.extend(list(at, "activeCell"));
@@ -639,6 +646,10 @@ fn moved_rules(
                 c.text = at.text.and_then(|t| ins.list(si, &unescape(t)));
             }
             "formula" | "formula1" | "formula2" | "f" => {
+                if let Some(t) = at.text.filter(|_| wider) {
+                    let t = unescape(t).into_owned();
+                    follow.wider.borrow_mut().insert((si, t));
+                }
                 c.text = at.text.and_then(|t| formula(&unescape(t)));
             }
             _ if on => return anchor.element(at, ins, si),
@@ -977,6 +988,7 @@ impl Work<'_, '_> {
             return Err("the workbook is too large to put rows in".into());
         }
         self.work = follow.work.get();
+        self.wider_rules.extend(follow.wider.take());
         self.tell(&follow);
         self.members.clear();
         self.arrays.clear();

@@ -36,9 +36,10 @@ impl Default for PackageLimits {
 }
 
 /// The largest part that only says how parts belong together, and the most
-/// of all of these that are read. Each entry in them is kept in memory.
-const MAX_LINKS: u64 = 8 << 20;
-const MAX_ALL_LINKS: u64 = 32 << 20;
+/// of all of these that are read. A sheet may have 65,530 links, with
+/// addresses of two thousand characters.
+const MAX_LINKS: u64 = 128 << 20;
+const MAX_ALL_LINKS: u64 = 256 << 20;
 
 #[derive(Debug, Clone)]
 enum Content {
@@ -108,7 +109,8 @@ impl<'a> Package<'a> {
             if file.encrypted() {
                 return Err("the file is protected with a password".into());
             }
-            if file.is_dir() {
+            let folder = file.unix_mode().is_some_and(|m| m & 0o170_000 == 0o040_000);
+            if file.is_dir() || folder && file.size() == 0 {
                 // Folders carry nothing; they are left out when writing.
                 continue;
             }
@@ -484,7 +486,7 @@ mod tests {
 
     #[test]
     fn parts_about_parts_are_small() {
-        let file = archive(&[("_rels/.rels", &vec![b' '; 9 << 20]), ("a.xml", b"2")]);
+        let file = archive(&[("_rels/.rels", &vec![b' '; 129 << 20]), ("a.xml", b"2")]);
         let mut p = Package::open(&file, &PackageLimits::default()).expect("open");
         assert!(p.read("_rels/.rels").is_err() && p.read("a.xml").is_ok());
     }

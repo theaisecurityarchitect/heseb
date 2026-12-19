@@ -3,14 +3,14 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use super::criteria::{has_wildcards, wildcard_match};
+use super::criteria::{Wild, has_wildcards};
 use super::text::txt;
 use super::{FuncDef, NONE, func, func_a, func_e};
 use crate::addr::{MAX_COLS, MAX_ROWS, Range, col_name, quote_sheet};
 use crate::formula::ast::{ErrKind, Expr, display};
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::Cx;
-use crate::formula::value::{AreaRef, Array, Value, compare_counted, length};
+use crate::formula::value::{AreaRef, Array, Value, compare_counted, length, long};
 
 /// How a value is looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,12 +56,12 @@ pub fn search(
     if mode == Mode::Wildcard {
         if let Value::Text(p) = needle {
             let pattern: Vec<char> = p.chars().take(255).flat_map(char::to_lowercase).collect();
+            let pattern = Wild::new(&pattern);
             for i in order {
                 if let Value::Text(t) = &hay[i] {
                     let text: Vec<char> = t.chars().flat_map(char::to_lowercase).collect();
-                    let mut work = length(&hay[i]) / 8;
-                    let fits = wildcard_match(&pattern, &text, &mut work);
-                    cx.eng.tick(work)?;
+                    let (fits, turns) = pattern.fits(&text);
+                    cx.eng.tick((length(&hay[i]) + long(turns)) / 8)?;
                     if fits {
                         return Ok(Some(i));
                     }

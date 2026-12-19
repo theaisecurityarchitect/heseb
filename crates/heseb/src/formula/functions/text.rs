@@ -1,13 +1,15 @@
 //! Functions on text. Lengths and positions count as Excel counts them, in
 //! UTF-16 units: a letter is one, most emoji are two.
 
-use super::criteria::wildcard_match;
+use std::borrow::Cow;
+
+use super::criteria::Wild;
 use super::math::round_half;
 use super::{ALL, FuncDef, MANY, NONE, func, func_a, func_e};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_text};
-use crate::formula::value::{Array, Value, general, parse_number};
+use crate::formula::value::{Array, Value, general, length, parse_number};
 
 /// The longest text a cell holds, in UTF-16 units.
 pub const MAX_TEXT: usize = 32_767;
@@ -57,8 +59,83 @@ fn find_units(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
         .map(|i| start + i / 4)
 }
 
+/// A text in which is searched with or without regard to case. Places are
+/// those of the text searched, which in lower case may be longer.
+struct Hay<'a> {
+    text: &'a str,
+    /// In lower case, if that counts the same.
+    low: Cow<'a, str>,
+    /// For each byte of it the character in `text` it comes from, where the
+    /// two differ in length.
+    from: Option<Vec<usize>>,
+}
+
+/// Each character in lower case by itself, so that none depends on where it
+/// stands, as the last sigma of a Greek word does.
 fn lower(s: &str) -> String {
-    s.to_lowercase()
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+impl<'a> Hay<'a> {
+    fn new(text: &'a str, insensitive: bool) -> Self {
+        if !insensitive {
+            return Self {
+                text,
+                low: text.into(),
+                from: None,
+            };
+        }
+        let low = lower(text);
+        let same = |c: char| c.to_lowercase().map(char::len_utf8).sum::<usize>() == c.len_utf8();
+        let from = (!text.chars().all(same)).then(|| {
+            let mut from = Vec::with_capacity(low.len());
+            for (i, c) in text.char_indices() {
+                let len: usize = c.to_lowercase().map(char::len_utf8).sum();
+                from.extend(std::iter::repeat_n(i, len));
+            }
+            from
+        });
+        Self {
+            text,
+            low: low.into(),
+            from,
+        }
+    }
+
+    /// The place in the text as written. `None` inside of a character.
+    fn place(&self, at: usize) -> Option<usize> {
+        match &self.from {
+            None => Some(at),
+            Some(_) if at >= self.low.len() => Some(self.text.len()),
+            Some(from) => (at == 0 || from[at] != from[at - 1]).then(|| from[at]),
+        }
+    }
+
+    /// The place searched that stands for a place in the text as written.
+    fn place_of(&self, at: usize) -> usize {
+        match &self.from {
+            None => at,
+            Some(from) => from.partition_point(|f| *f < at),
+        }
+    }
+
+    /// The first place from `at` on where `needle`, in lower case if that
+    /// counts the same, stands as whole characters.
+    fn find(&self, needle: &str, mut at: usize) -> Option<usize> {
+        loop {
+            let i = at + self.low.get(at..)?.find(needle)?;
+            if self.place(i).is_some() && self.place(i + needle.len()).is_some() {
+                return Some(i);
+            }
+            at = i + self.low[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+
+    /// The text as written between two places.
+    fn part(&self, from: usize, to: usize) -> &'a str {
+        let place = |at| self.place(at).unwrap_or(self.text.len());
+        self.text.get(place(from)..place(to)).unwrap_or_default()
+    }
 }
 
 fn group_thousands(int: &str) -> String {
@@ -145,11 +222,7 @@ fn before_after(cx: &mut Cx, a: &[Value], before: bool) -> R<Value> {
     if instance == 0 {
         return Err(ErrKind::Value.into());
     }
-    let (hay, needle) = if insensitive {
-        (lower(&text), lower(&delim))
-    } else {
-        (text.clone(), delim.clone())
-    };
+    let needle = if insensitive { lower(&delim) } else { delim };
     if needle.is_empty() {
         return txt(if before == (instance > 0) {
             String::new()
@@ -157,14 +230,13 @@ fn before_after(cx: &mut Cx, a: &[Value], before: bool) -> R<Value> {
             text
         });
     }
-    // Lower-casing can change byte lengths; fall back to the plain text then.
-    let hay = if hay.len() == text.len() {
-        hay
-    } else {
-        text.clone()
-    };
-    let mut hits: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
-    hits.truncate(MAX_TEXT);
+    let hay = Hay::new(&text, insensitive);
+    let mut hits: Vec<usize> = Vec::new();
+    let mut at = 0;
+    while let Some(i) = hay.find(&needle, at) {
+        hits.push(i);
+        at = i + needle.len();
+    }
     let n = instance.unsigned_abs() as usize;
     let pos = if n <= hits.len() {
         Some(if instance > 0 {
@@ -180,9 +252,9 @@ fn before_after(cx: &mut Cx, a: &[Value], before: bool) -> R<Value> {
     let out = match pos {
         Some(p) => {
             if before {
-                &text[..p]
+                hay.part(0, p)
             } else {
-                &text[p + needle.len()..]
+                hay.part(p + needle.len(), hay.low.len())
             }
         }
         // The end of the text counts as one more delimiter.
@@ -303,39 +375,51 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("SEARCH", 2, 3, ALL, |cx, a| {
         let needle = lower(&cx.text(&a[0])?);
-        let hay = lower(&cx.text(&a[1])?);
+        let text = cx.text(&a[1])?;
         let start = match a.get(2) {
             Some(v) => cx.int(v)?,
             None => 1,
         };
-        let hay_u = units(&hay);
-        if start < 1 || start as usize > hay_u.len() + 1 {
+        if start < 1 || start as usize > text.encode_utf16().count() + 1 {
             return Err(ErrKind::Value.into());
         }
         let start = start as usize - 1;
+        // The first character that begins there or later.
+        let mut begin = text.len();
+        let mut unit = 0;
+        for (i, c) in text.char_indices() {
+            if unit >= start {
+                begin = i;
+                break;
+            }
+            unit += c.len_utf16();
+        }
+        let found = |place: usize| -> R<Value> {
+            let before = text.get(..place).unwrap_or_default().encode_utf16().count();
+            Ok(Value::Num(before as f64 + 1.0))
+        };
+        let hay = Hay::new(&text, true);
         if !needle.contains(['*', '?', '~']) {
-            cx.eng.tick(hay_u.len() as u64 / 8 + 1)?;
-            return match find_units(&hay_u, &units(&needle), start) {
-                Some(i) => Ok(Value::Num(i as f64 + 1.0)),
+            let at = hay.find(&needle, hay.place_of(begin));
+            return match at.and_then(|at| hay.place(at)) {
+                Some(place) => found(place),
                 None => Err(ErrKind::Value.into()),
             };
         }
         // With wildcards: the first place from which the pattern fits.
         let mut pattern: Vec<char> = needle.chars().take(255).collect();
         pattern.push('*');
-        let hay_c: Vec<char> = hay.chars().collect();
-        let mut unit_pos = 0;
-        for (i, c) in hay_c.iter().enumerate() {
-            if unit_pos >= start {
-                cx.eng.tick((hay_c.len() - i) as u64 + 1)?;
-                let mut work = 0;
-                let fits = wildcard_match(&pattern, &hay_c[i..], &mut work);
-                cx.eng.tick(work)?;
-                if fits {
-                    return Ok(Value::Num(unit_pos as f64 + 1.0));
-                }
+        let pattern = Wild::new(&pattern);
+        let rest = text.get(begin..).unwrap_or_default();
+        let low: Vec<char> = lower(rest).chars().collect();
+        let mut at = 0;
+        for (i, c) in rest.char_indices() {
+            let (fits, turns) = pattern.fits(&low[at..]);
+            cx.eng.tick(1 + turns as u64 / 2)?;
+            if fits {
+                return found(begin + i);
             }
-            unit_pos += c.len_utf16();
+            at += c.to_lowercase().count();
         }
         Err(ErrKind::Value.into())
     }),
@@ -586,6 +670,8 @@ pub const FUNCS: &[FuncDef] = &[
             let mut out = Vec::new();
             if let Some(v) = v {
                 cx.each(v, &mut |x, _| {
+                    // Read here, put into lower case and compared.
+                    cx.eng.tick(length(x))?;
                     let s = to_text(x)?;
                     if !s.is_empty() {
                         out.push(s);
@@ -613,54 +699,42 @@ pub const FUNCS: &[FuncDef] = &[
             if ds.is_empty() {
                 return Ok(vec![s.to_owned()]);
             }
+            let hay = Hay::new(s, insensitive);
+            let ds: Vec<String> = ds
+                .iter()
+                .map(|d| if insensitive { lower(d) } else { d.clone() })
+                .collect();
             let mut parts = Vec::new();
-            let mut rest = s;
-            // Where each delimiter was found last, so that it is not looked
-            // for again before that is passed.
-            let mut next: Vec<Option<usize>> = vec![Some(0); ds.len()];
-            let mut known = vec![false; ds.len()];
-            loop {
+            let mut at = 0;
+            // Where each delimiter stands next. It is looked for again only
+            // when that is passed.
+            let mut next: Vec<Option<usize>> = Vec::with_capacity(ds.len());
+            for d in &ds {
+                next.push(hay.find(d, 0));
+                cx.eng.tick(s.len() as u64 / 8 + 1)?;
+            }
+            while parts.len() <= MAX_TEXT {
                 // The delimiter that comes first; of several at one place, the longest.
                 let mut best: Option<(usize, usize)> = None;
-                let at = s.len() - rest.len();
                 cx.eng.tick(ds.len() as u64)?;
-                for (k, d) in ds.iter().enumerate() {
-                    let found = if known[k] && next[k].is_none_or(|p| p >= at) {
-                        next[k].map(|p| p - at)
-                    } else if insensitive {
-                        cx.eng.tick(rest.len() as u64)?;
-                        let (lr, ld) = (rest.to_lowercase(), d.to_lowercase());
-                        if lr.len() == rest.len() {
-                            lr.find(&ld)
-                        } else {
-                            rest.find(d.as_str())
-                        }
-                    } else {
-                        rest.find(d.as_str())
-                    };
-                    if !known[k] || next[k].is_some_and(|p| p < at) {
-                        cx.eng.tick(found.unwrap_or(rest.len()) as u64 / 8)?;
+                for (d, next) in ds.iter().zip(&mut next) {
+                    if next.is_some_and(|p| p < at) {
+                        *next = hay.find(d, at);
+                        let seen = next.unwrap_or(hay.low.len()).saturating_sub(at);
+                        cx.eng.tick(seen as u64 / 8 + 1)?;
                     }
-                    (known[k], next[k]) = (true, found.map(|i| i + at));
-                    if let Some(i) = found {
+                    if let Some(i) = *next {
                         if best.is_none_or(|(bi, bl)| i < bi || (i == bi && d.len() > bl)) {
                             best = Some((i, d.len()));
                         }
                     }
                 }
-                match best {
-                    Some((i, l)) => {
-                        parts.push(rest[..i].to_owned());
-                        rest = &rest[i + l..];
-                    }
-                    None => {
-                        parts.push(rest.to_owned());
-                        break;
-                    }
-                }
-                if parts.len() > MAX_TEXT {
+                let Some((i, l)) = best else {
+                    parts.push(hay.part(at, hay.low.len()).to_owned());
                     break;
-                }
+                };
+                parts.push(hay.part(at, i).to_owned());
+                at = i + l;
             }
             if ignore_empty {
                 parts.retain(|p| !p.is_empty());

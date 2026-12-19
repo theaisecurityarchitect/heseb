@@ -2,7 +2,6 @@
 //! number of arguments, and references that exist.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use super::ast::{BinOp, ErrKind, Expr, SheetRef, TableItem};
 use super::engine::Engine;
@@ -45,6 +44,13 @@ pub fn sound(expr: &Expr, eng: &Engine, sheet: u32, cell: CellRef, table: Option
     look(expr, eng, sheet, cell, table, false).is_empty()
 }
 
+/// Whether what follows the # of an address is a place in the workbook.
+/// "[file]S!A1" is one in another.
+pub fn is_inside(place: &str) -> bool {
+    let sheet = place.split_once('!').map_or("", |(s, _)| s);
+    !place.contains(['[', '\\', '/']) && !sheet.contains(':')
+}
+
 /// Where a link made by a formula leads, if that is to a page, a mail or a
 /// place in the workbook. Anything else may be a file or a program.
 fn leads_to_the_web(target: &Expr) -> bool {
@@ -55,10 +61,9 @@ fn leads_to_the_web(target: &Expr) -> bool {
         joined = true;
     }
     let Expr::Str(s) = first else { return false };
-    // A place in the workbook: "#[file]S!A1" is one in another, so the sheet
-    // must stand there already where more is joined on.
+    // Where more is joined on, the sheet must stand there already.
     if let Some(place) = s.strip_prefix('#') {
-        return !place.contains(['[', '\\', ':']) && (!joined || place.contains('!'));
+        return is_inside(place) && (!joined || place.contains('!'));
     }
     let s = s.to_ascii_lowercase();
     ["https://", "http://", "mailto:"]
@@ -75,51 +80,133 @@ fn way_out(e: &Expr) -> Option<&'static str> {
             .first()
             .is_some_and(|a| !leads_to_the_web(a))
             .then_some("HYPERLINK"),
-        Expr::Call(name, _) => functions::reaches_out(name),
+        Expr::Call(name, _) => functions::reaches_out(name).or_else(|| functions::runs(name)),
         _ => None,
     }
 }
 
-/// The names of a workbook that reach out of it, by themselves or through
-/// others, in lower case and without their sheet.
-pub fn names_that_reach_out(names: &[(String, Arc<Expr>)]) -> HashMap<String, &'static str> {
-    let mut out: HashMap<String, &'static str> = HashMap::new();
-    let mut used_by: HashMap<String, Vec<&str>> = HashMap::new();
-    let mut open: Vec<String> = Vec::new();
-    for (name, expr) in names {
-        expr.walk(|e| {
-            if let Some(what) = way_out(e) {
-                if out.insert(name.clone(), what).is_none() {
-                    open.push(name.clone());
-                }
-            }
-            if let Expr::Name(n) | Expr::Call(n, _) = e {
-                used_by.entry(bare(n)).or_default().push(name);
-            }
-        });
-    }
-    while let Some(name) = open.pop() {
-        let what = out[&name];
-        for user in used_by.remove(&name).unwrap_or_default() {
-            if !out.contains_key(user) {
-                out.insert(user.to_owned(), what);
-                open.push(user.to_owned());
-            }
-        }
-    }
-    out
+/// A name of a workbook, for finding out what it uses.
+pub struct NameIn<'a> {
+    /// The name.
+    pub name: &'a str,
+    /// The sheet it belongs to.
+    pub sheet: Option<&'a str>,
+    /// Its formula, if Heseb can read it.
+    pub expr: Option<&'a Expr>,
+    /// Its formula as stored.
+    pub text: &'a str,
 }
 
-/// A name in lower case, without the sheet it belongs to.
-pub fn bare(name: &str) -> String {
-    let name = name.rsplit_once('!').map_or(name, |(_, n)| n);
-    name.to_lowercase()
+/// Which names of a workbook use which others.
+pub struct NameGraph {
+    /// The names, in lower case and with their sheet.
+    at: HashMap<String, usize>,
+    /// Those of the same name on any sheet, by that name.
+    alike: HashMap<String, usize>,
+    group: Vec<usize>,
+    /// The names that use a name, and those that use any of a group.
+    used_by: Vec<Vec<usize>>,
+    group_used_by: Vec<Vec<usize>>,
+}
+
+/// How the names of a workbook are kept: in lower case, with the sheet in
+/// front if they belong to one.
+pub fn name_key(name: &str, sheet: Option<&str>) -> String {
+    match sheet {
+        Some(s) => format!("{}!{}", s.to_lowercase(), name.to_lowercase()),
+        None => name.to_lowercase(),
+    }
+}
+
+fn bare(name: &str) -> &str {
+    name.rsplit_once('!').map_or(name, |(_, n)| n)
+}
+
+impl NameGraph {
+    /// Reads what the names use. Of a formula Heseb cannot read, every word
+    /// counts as a name.
+    pub fn new(names: &[NameIn]) -> Self {
+        let mut out = Self {
+            at: HashMap::new(),
+            alike: HashMap::new(),
+            group: Vec::new(),
+            used_by: vec![Vec::new(); names.len()],
+            group_used_by: Vec::new(),
+        };
+        for (i, n) in names.iter().enumerate() {
+            out.at.insert(name_key(n.name, n.sheet), i);
+            let next = out.group_used_by.len();
+            let g = *out.alike.entry(n.name.to_lowercase()).or_insert(next);
+            if g == next {
+                out.group_used_by.push(Vec::new());
+            }
+            out.group.push(g);
+        }
+        for (i, n) in names.iter().enumerate() {
+            if let Some(e) = n.expr {
+                e.walk(|e| {
+                    if let Expr::Name(used) | Expr::Call(used, _) = e {
+                        out.uses(i, used, n.sheet);
+                    }
+                });
+            } else {
+                let in_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\' | '?');
+                for used in n.text.split(|c| !in_name(c)).filter(|w| !w.is_empty()) {
+                    out.uses(i, used, None);
+                }
+            }
+        }
+        out
+    }
+
+    fn uses(&mut self, user: usize, name: &str, sheet: Option<&str>) {
+        let exact = match (name.contains('!'), sheet) {
+            (true, _) => self.at.get(&name.to_lowercase()),
+            (false, Some(_)) => self.at.get(&name_key(name, sheet)),
+            // It depends on the sheet where the name is used.
+            (false, None) => {
+                if let Some(g) = self.alike.get(&name.to_lowercase()) {
+                    self.group_used_by[*g].push(user);
+                }
+                return;
+            }
+        };
+        if let Some(i) = exact.or_else(|| self.at.get(&bare(name).to_lowercase())) {
+            self.used_by[*i].push(user);
+        }
+    }
+
+    /// What holds for some names and for all that use them.
+    pub fn spread<T: Copy>(&self, start: Vec<(usize, T)>) -> Vec<Option<T>> {
+        let mut out = vec![None; self.used_by.len()];
+        let mut groups = vec![false; self.group_used_by.len()];
+        let mut open = start;
+        while let Some((i, what)) = open.pop() {
+            if out[i].is_some() {
+                continue;
+            }
+            out[i] = Some(what);
+            open.extend(self.used_by[i].iter().map(|u| (*u, what)));
+            let g = self.group[i];
+            if !std::mem::replace(&mut groups[g], true) {
+                open.extend(self.group_used_by[g].iter().map(|u| (*u, what)));
+            }
+        }
+        out
+    }
+}
+
+/// The first that a formula does itself to reach out of the workbook.
+pub fn first_way_out(expr: &Expr) -> Option<&'static str> {
+    let mut first = None;
+    expr.walk(|e| first = first.or_else(|| way_out(e)));
+    first
 }
 
 /// Notes what in a new formula reaches out of the workbook, also through the
 /// names of the workbook. Where that is not wanted, it is a finding.
 pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
-    let mut out = Vec::new();
+    let mut out: Vec<Finding> = Vec::new();
     expr.walk(|e| {
         if let Some(what) = way_out(e) {
             outside(what, None, eng, &mut out);
@@ -133,7 +220,7 @@ pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
         if matches!(e, Expr::Call(..)) && functions::lookup(n).is_some() {
             return;
         }
-        if let Some(what) = eng.reaching.get(&bare(n)) {
+        if let Some(what) = eng.reaches_by(n, sheet) {
             outside(what, Some(n), eng, &mut out);
         } else if eng.closed && eng.name(n, sheet).is_some_and(|d| !d.known) {
             out.push(finding(
@@ -144,6 +231,45 @@ pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
             ));
         }
     });
+    let mut seen = HashSet::new();
+    out.retain(|f| seen.insert(f.message.clone()));
+    out
+}
+
+/// The same for a copy of a formula of the file, which is not checked any
+/// further: where nothing may reach out, it may not call what Heseb does not
+/// know either.
+pub fn note_copy(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
+    let mut out = note_outside(expr, eng, sheet);
+    if !eng.closed {
+        return out;
+    }
+    let mut bound = HashSet::new();
+    expr.walk(|e| bound.extend(bound_names(e).map(str::to_lowercase)));
+    expr.walk(|e| {
+        let Expr::Call(name, _) = e else { return };
+        let known = functions::lookup(name).is_some()
+            || functions::runs(name).is_some()
+            || eng.name(name, sheet).is_some()
+            || bound.contains(&name.to_lowercase());
+        if !known && out.len() < 10 {
+            out.push(finding(
+                format!(
+                    "Heseb does not know {name}, so it cannot tell whether that reaches out of the workbook, which is switched off here"
+                ),
+                None,
+            ));
+        }
+    });
+    out
+}
+
+/// The same for a formula Heseb cannot read.
+pub fn note_text(formula: &str, eng: &Engine) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if let Some(what) = crate::book::calls_out(formula) {
+        outside(what, None, eng, &mut out);
+    }
     out
 }
 

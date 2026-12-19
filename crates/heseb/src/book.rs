@@ -373,23 +373,6 @@ pub fn relationships(
 /// name, and how often.
 pub type Outside = BTreeMap<String, usize>;
 
-/// Functions that run programs or read files where a workbook with macros or
-/// its names may hold them. In new formulas Heseb knows none of them.
-const RUNS: &[&str] = &[
-    "CALL",
-    "EXEC",
-    "EXECUTE",
-    "FOPEN",
-    "IMPORTCSV",
-    "IMPORTTEXT",
-    "INITIATE",
-    "PY",
-    "REGISTER",
-    "REGISTER.ID",
-    "RUN",
-    "SQL.REQUEST",
-];
-
 /// Goes over what in a stored formula reaches out of the workbook or runs
 /// something: functions, other workbooks, other programs.
 fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
@@ -417,7 +400,7 @@ fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
                 found(what);
             } else if name == "HYPERLINK" {
                 found("HYPERLINK");
-            } else if let (Some(what), true) = (RUNS.iter().find(|r| **r == name), called()) {
+            } else if let Some(what) = crate::formula::functions::runs(name).filter(|_| called()) {
                 found(what);
             }
             continue;
@@ -485,7 +468,9 @@ fn outside_kind(kind: &str, external: bool, target: &str) -> Option<String> {
         "hyperlink" => {
             let to = target.trim_start().to_ascii_lowercase();
             let web = ["https://", "http://", "mailto:"];
-            let here = to.starts_with('#') && !to.contains(['[', '\\', ':']);
+            let here = to
+                .strip_prefix('#')
+                .is_some_and(crate::formula::check::is_inside);
             if !external || here || web.iter().any(|w| to.starts_with(w)) {
                 return None;
             }
@@ -544,27 +529,31 @@ impl<'a> Book<'a> {
         }
         // The formulas of rules and of the columns of tables.
         let sheets = self.sheets.iter().filter(|s| s.cells).map(|s| &s.part);
-        let mut parts: Vec<String> = sheets.cloned().collect();
-        parts.extend(self.pkg.names().map(str::to_owned).filter(|n| {
-            let n = n.to_ascii_lowercase();
-            n.contains("tables/") && n.ends_with(".xml")
-        }));
+        let tables = self.tables.iter().map(|t| &t.part);
+        let parts: Vec<String> = sheets.chain(tables).cloned().collect();
         for part in parts {
             let text = self.pkg.read_text(&part)?;
             let mut r = Reader::new(&text);
+            let mut in_cells = false;
             while let Some((t, _)) = r.next_token().map_err(|e| bad(&part, e))? {
-                let Token::Start { name, empty, .. } = t else {
-                    continue;
+                let (name, empty) = match t {
+                    Token::Start { name, empty, .. } => (name, empty),
+                    Token::End { name } => {
+                        in_cells &= local(name) != "sheetData";
+                        continue;
+                    }
+                    _ => continue,
                 };
-                // <f> is the formula of a cell, which is counted there, but
-                // <xm:f> one of a rule.
+                in_cells |= local(name) == "sheetData" && !empty;
+                // <f> in a cell is counted there; elsewhere it belongs to a
+                // rule.
                 let rule = match local(name) {
                     "formula"
                     | "formula1"
                     | "formula2"
                     | "calculatedColumnFormula"
                     | "totalsRowFormula" => true,
-                    "f" => name.starts_with("xm:"),
+                    "f" => !in_cells,
                     _ => false,
                 };
                 if rule && !empty {

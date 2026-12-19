@@ -750,7 +750,8 @@ the content of the file stays readable.
 A workbook may have up to 1000 sheets, 4 million cells with content, 1000
 tables, 500 charts, 200 pivot tables and 2000 pictures and text boxes; pictures may come to
 256 MB together; a cell holds up to 32767 characters and a formula up
-to 8192. The input may be 64 MB, and data handed over beside it 512 MB, with
+to 8192. The input may be 64 MB; cells, rows and other parts written as objects take
+more memory, so that about 2.6 million of them fit. Data handed over beside it may be 512 MB, with
 up to 8 million values and rows in all data together. The calculation stops after a fixed number
 of steps; what is left is calculated by Excel. All texts, comments, notes and
 formulas in the cells may come to 512 MB, where a range counts the text in

@@ -31,8 +31,10 @@ harmful. Heseb follows and runs none of it, and keeps it when the workbook is
 changed. For a workbook from outside this is worth a look.
 
 With `--closed`, changes may not add a formula that reaches out. That counts
-for copies as well, where a table or a list grows, and for formulas that use a
-name of the workbook that reaches out or that Heseb cannot read.
+for copies as well, where a table or a list grows, for rules that then hold for
+more cells, and for formulas that use a name of the workbook that reaches out
+or that Heseb cannot read. A copy that calls a function Heseb does not know,
+such as one of a macro or an add-in, is refused too.
 
 ## The changes
 

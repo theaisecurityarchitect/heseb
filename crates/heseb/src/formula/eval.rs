@@ -85,7 +85,11 @@ impl<'e> Cx<'e> {
                 Err(e) => Value::Err(e),
             }),
             Expr::Name(n) => self.eval_name(n),
-            Expr::Array(rows) => constants(rows),
+            Expr::Array(rows) => {
+                let cells = rows.iter().map(Vec::len).sum::<usize>();
+                self.eng.tick(cells as u64)?;
+                constants(rows)
+            }
             Expr::Unary(..) => self.unaries(e),
             Expr::Binary(..) => self.binaries(e),
             Expr::Call(name, args) => self.call(name, args),
@@ -448,13 +452,19 @@ impl<'e> Cx<'e> {
                 Ok(match v {
                     Value::Array(a) => {
                         self.eng.tick(a.data.len() as u64 / 4 + 1)?;
+                        if op != UnOp::Pos {
+                            self.eng.tick(a.data.iter().map(length).sum())?;
+                        }
                         Value::Array(Arc::new(Array {
                             rows: a.rows,
                             cols: a.cols,
                             data: a.data.iter().map(f).collect(),
                         }))
                     }
-                    other => f(&other),
+                    other => {
+                        self.eng.tick(length(&other))?;
+                        f(&other)
+                    }
                 })
             }
         }
@@ -1533,7 +1543,13 @@ fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> (Value, u64) {
         }
         BinOp::Range | BinOp::Union | BinOp::Intersect => Value::Err(ErrKind::Value),
     };
-    let cost = if op == BinOp::Concat { length(&v) } else { 0 };
+    // Looking for a number in a text means reading it.
+    let read = length(a) + length(b);
+    let cost = if op == BinOp::Concat {
+        length(&v).max(read / 2)
+    } else {
+        read
+    };
     (v, cost)
 }
 

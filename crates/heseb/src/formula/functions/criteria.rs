@@ -4,7 +4,9 @@
 use std::cmp::Ordering;
 
 use crate::formula::ast::ErrKind;
-use crate::formula::value::{Value, length, long, num_cmp, parse_number, same_start, text_cmp};
+use crate::formula::value::{
+    Value, length, long, num_cmp, parse_number, same_start, text_cmp_counted,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -19,12 +21,30 @@ enum Op {
 #[derive(Debug, Clone, PartialEq)]
 enum Operand {
     Num(f64),
-    Text(Vec<char>),
+    Text(Words),
     Bool(bool),
     /// Nothing after the operator. The flag says whether an empty text
     /// counts as blank too.
     Blank(bool),
     Err(ErrKind),
+}
+
+/// A text a condition names.
+#[derive(Debug, Clone, PartialEq)]
+struct Words {
+    /// In lower case.
+    lower: String,
+    wild: Wild,
+}
+
+impl Words {
+    fn new(lower: String) -> Self {
+        let chars: Vec<char> = lower.chars().collect();
+        Self {
+            wild: Wild::new(&chars),
+            lower,
+        }
+    }
 }
 
 /// A condition on one cell.
@@ -76,12 +96,8 @@ impl Criteria {
                 } else if let Some(e) = ErrKind::parse(rest) {
                     Operand::Err(e)
                 } else {
-                    Operand::Text(
-                        rest.chars()
-                            .take(255)
-                            .flat_map(char::to_lowercase)
-                            .collect(),
-                    )
+                    let lower = rest.chars().take(255).flat_map(char::to_lowercase);
+                    Operand::Text(Words::new(lower.collect()))
                 };
                 let text = matches!(&operand, Operand::Text(_)) && !rest.contains(['*', '?', '~']);
                 Self {
@@ -99,9 +115,9 @@ impl Criteria {
     /// operator asks for what begins with it.
     pub fn of_database(v: &Value) -> Self {
         let mut c = Self::new(v);
-        if let (Value::Text(s), Op::Eq, Operand::Text(pattern)) = (v, c.op, &mut c.operand) {
+        if let (Value::Text(s), Op::Eq, Operand::Text(words)) = (v, c.op, &mut c.operand) {
             if !s.starts_with('=') {
-                pattern.push('*');
+                *words = Words::new(format!("{}*", words.lower));
                 c.plain = None;
             }
         }
@@ -133,7 +149,7 @@ impl Criteria {
                 }
                 _ => self.op == Op::Ne,
             },
-            Operand::Text(pattern) => match v {
+            Operand::Text(words) => match v {
                 Value::Text(t) => match self.op {
                     Op::Eq | Op::Ne => {
                         if let Some(p) = &self.plain {
@@ -156,12 +172,14 @@ impl Criteria {
                         }
                         *work += length(v) / 8;
                         let text: Vec<char> = t.chars().flat_map(char::to_lowercase).collect();
-                        wildcard_match(pattern, &text, work) == (self.op == Op::Eq)
+                        let (fits, turns) = words.wild.fits(&text);
+                        *work += long(turns) / 8;
+                        fits == (self.op == Op::Eq)
                     }
                     _ => {
-                        *work += length(v) / 8;
-                        let p: String = pattern.iter().collect();
-                        by_order(text_cmp(t, &p))
+                        let (order, cost) = text_cmp_counted(t, &words.lower);
+                        *work += cost;
+                        by_order(order)
                     }
                 },
                 _ => self.op == Op::Ne,
@@ -190,32 +208,48 @@ impl Criteria {
     }
 }
 
-/// Whether `text` fits `pattern`, where `*` stands for any run of characters,
-/// `?` for one, and `~` takes the next character as it is. Both sides are
-/// expected in lower case. `work` grows by the steps it counts as if it goes
-/// back often.
-pub fn wildcard_match(pattern: &[char], text: &[char], work: &mut u64) -> bool {
-    // Pattern as tokens, so that an escaped star is not a star.
-    #[derive(Clone, Copy, PartialEq)]
-    enum T {
-        Any,
-        One,
-        Ch(char),
-    }
-    let mut toks = Vec::with_capacity(pattern.len());
-    let mut i = 0;
-    while i < pattern.len() {
-        match pattern[i] {
-            '~' if i + 1 < pattern.len() && matches!(pattern[i + 1], '*' | '?' | '~') => {
-                toks.push(T::Ch(pattern[i + 1]));
-                i += 1;
+/// A piece of a pattern, so that an escaped star is not a star.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Piece {
+    Any,
+    One,
+    Ch(char),
+}
+
+/// A pattern where `*` stands for any run of characters, `?` for one, and
+/// `~` takes the next character as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wild(Vec<Piece>);
+
+impl Wild {
+    /// Reads a pattern, which is expected in lower case.
+    pub fn new(pattern: &[char]) -> Self {
+        let mut toks = Vec::with_capacity(pattern.len());
+        let mut i = 0;
+        while i < pattern.len() {
+            match pattern[i] {
+                '~' if i + 1 < pattern.len() && matches!(pattern[i + 1], '*' | '?' | '~') => {
+                    toks.push(Piece::Ch(pattern[i + 1]));
+                    i += 1;
+                }
+                '*' => toks.push(Piece::Any),
+                '?' => toks.push(Piece::One),
+                c => toks.push(Piece::Ch(c)),
             }
-            '*' => toks.push(T::Any),
-            '?' => toks.push(T::One),
-            c => toks.push(T::Ch(c)),
+            i += 1;
         }
-        i += 1;
+        Self(toks)
     }
+
+    /// Whether a text in lower case fits, and how many characters were
+    /// looked at, where going back counts again.
+    pub fn fits(&self, text: &[char]) -> (bool, usize) {
+        walk(&self.0, text)
+    }
+}
+
+fn walk(toks: &[Piece], text: &[char]) -> (bool, usize) {
+    use Piece as T;
     // The classic two-pointer walk with one point to fall back to.
     let (mut p, mut t) = (0, 0);
     let (mut star, mut mark) = (None, 0);
@@ -249,8 +283,7 @@ pub fn wildcard_match(pattern: &[char], text: &[char], work: &mut u64) -> bool {
             },
         }
     };
-    *work += long(turns) / 8;
-    fits
+    (fits, turns)
 }
 
 /// Whether a text holds wildcards.
@@ -296,6 +329,6 @@ mod tests {
     fn wildcards_do_not_blow_up() {
         let p: Vec<char> = "*a*a*a*a*a*a*a*a*a*b".chars().collect();
         let t: Vec<char> = "a".repeat(2000).chars().collect();
-        assert!(!wildcard_match(&p, &t, &mut 0));
+        assert!(!Wild::new(&p).fits(&t).0);
     }
 }

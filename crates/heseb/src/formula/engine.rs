@@ -326,8 +326,8 @@ pub struct Engine {
     pub closed: bool,
     /// What the new formulas use that reaches out, and how often.
     pub outside: RefCell<BTreeMap<&'static str, usize>>,
-    /// The names of an existing workbook that reach out of it, in lower
-    /// case and without their sheet, and by which function.
+    /// The names of an existing workbook that reach out of it, as
+    /// [`super::check::name_key`] writes them, and by which function.
     pub reaching: HashMap<String, &'static str>,
     /// The last regular expression read, and whether without regard to case.
     pub(super) pattern: RefCell<Option<(String, bool, Arc<super::regex::Regex>)>>,
@@ -605,6 +605,23 @@ impl Engine {
             self.sheets.get(sheet as usize)?.name.to_lowercase()
         );
         self.names.get(&local).or_else(|| self.names.get(&lower))
+    }
+
+    /// The function by which a name, as `sheet` sees it, reaches out of the
+    /// workbook.
+    pub fn reaches_by(&self, name: &str, sheet: u32) -> Option<&'static str> {
+        if self.reaching.is_empty() {
+            return None;
+        }
+        let mut key = name.to_lowercase();
+        if !key.contains('!') {
+            let here = self.sheets.get(sheet as usize)?.name.to_lowercase();
+            key = format!("{here}!{key}");
+        }
+        if !self.names.contains_key(&key) {
+            key = key.rsplit('!').next()?.to_owned();
+        }
+        self.reaching.get(&key).copied()
     }
 
     /// All defined names.

@@ -606,7 +606,11 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(e) => {
-            err!("heseb: {}\n\n{USAGE}", heseb::decode::visible(&e));
+            err!("heseb: {}", heseb::decode::visible(&e));
+            // What was asked for was right if a file is the trouble.
+            if !e.starts_with("cannot ") {
+                err!("\n{USAGE}");
+            }
             ExitCode::from(2)
         }
     }
