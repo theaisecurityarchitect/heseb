@@ -2600,6 +2600,11 @@ fn arrays_held_at_once_are_bounded() {
         format!("SUM({})", many(long, 250)),
         format!("{}{long}{}", format!("{long}+(").repeat(50), ")".repeat(50)),
         "ROWS(TEXT(IF(SEQUENCE(500)>0,REPT(\"x\",32000)),REPT(\"@\",255)))".to_owned(),
+        // Functions keep what stood around them.
+        format!(
+            "ROWS(HSTACK({}))",
+            many("LET(a,SEQUENCE(1000000),b,a,LAMBDA(a))", 100)
+        ),
     ] {
         let start = Instant::now();
         let got = formula_on_two_sheets(&f);
@@ -2686,5 +2691,33 @@ fn names_used_thousands_of_times_are_looked_at_once() {
     let start = Instant::now();
     let json = r#"{ "heseb": 1, "cells": { "Data": { "J1": 1 } } }"#;
     edit(&zip_of(&parts), json, &limits).unwrap_or_else(|e| panic!("{e}"));
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+#[test]
+fn functions_in_functions_do_not_exhaust_the_stack() {
+    for f in [
+        "ISERROR(REDUCE(0,SEQUENCE(100000),LAMBDA(a,i,LAMBDA(a))))",
+        "ISERROR(REDUCE(0,SEQUENCE(100000),LAMBDA(a,i,HSTACK(LAMBDA(a),1))))",
+    ] {
+        let got = formula_on_two_sheets(f);
+        assert!(got.contains("deeper in each other"), "{f}: {got}");
+    }
+    let got = formula_on_two_sheets(
+        "ROWS(MAP(SEQUENCE(1000),LAMBDA(i,LET(a,SEQUENCE(1000),LAMBDA(a)))))",
+    );
+    assert!(got.contains("functions as results"), "{got}");
+}
+
+#[test]
+fn results_that_fill_many_cells_are_bounded() {
+    let limits = Limits {
+        cells: 100_000,
+        ..Limits::default()
+    };
+    let row = vec![serde_json::json!({ "formula": "=SEQUENCE(50000)" }); 300];
+    let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S", "rows": [row] }] });
+    let start = Instant::now();
+    assert!(heseb::render(&doc.to_string(), &limits).is_err());
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }

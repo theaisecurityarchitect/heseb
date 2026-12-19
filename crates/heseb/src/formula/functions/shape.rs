@@ -174,6 +174,7 @@ impl Items {
 pub fn single(cx: &Cx, v: Value) -> R<Value> {
     match &v {
         Value::Array(a) if a.several() => Ok(Value::Err(ErrKind::Calc)),
+        Value::Lambda(_) => Err(super::open_question("for functions as results")),
         _ => cx.scalar(&v),
     }
 }

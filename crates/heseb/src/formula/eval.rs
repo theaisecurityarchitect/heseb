@@ -2,13 +2,15 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, TableRef, UnOp};
 use super::engine::{Engine, MAX_ARRAY_CELLS, MAX_HELD, R, Stop};
 use super::functions::{self, Kind};
-use super::value::{AreaRef, Array, Lambda, Value, compare_counted, general, length, parse_number};
+use super::value::{
+    AreaRef, Array, Lambda, MAX_FUNCTIONS, Value, compare_counted, general, length, parse_number,
+};
 use crate::addr::{CellRef, Range};
 
 /// How many expressions may be under way inside each other, through functions,
@@ -17,6 +19,8 @@ const MAX_FRAMES: u32 = 256;
 /// What a call of a `LAMBDA` counts on top, because more of Heseb's own
 /// functions lie between its expressions.
 const CALL_FRAMES: u32 = 2;
+/// How deep functions made with `LAMBDA` may lie in each other.
+const MAX_NESTED: u32 = 200;
 /// Stands behind a parameter that was left out. No name is written so.
 const LEFT_OUT: &str = "?";
 
@@ -79,8 +83,8 @@ impl<'e> Cx<'e> {
         self.frames -= 1;
         // What was held inside is gone but for the result.
         self.held.set(held);
-        if let Ok(Value::Array(a)) = &out {
-            self.hold(a)?;
+        if let Ok(v) = &out {
+            self.hold_value(v)?;
         }
         out
     }
@@ -115,6 +119,7 @@ impl<'e> Cx<'e> {
                 params: Vec::new(),
                 body: Arc::new(e.clone()),
                 scope: Vec::new(),
+                depth: 0,
             }))),
             Expr::Optional(_) => Ok(Value::Err(ErrKind::Name)),
         }
@@ -305,6 +310,57 @@ impl<'e> Cx<'e> {
             return Ok(());
         }
         let cells = self.held.get().saturating_add(a.data.len());
+        self.held.set(cells);
+        self.room(cells)
+    }
+
+    /// The same for any value. A function made with `LAMBDA` keeps the
+    /// values of the names around it.
+    fn hold_value(&self, v: &Value) -> R<()> {
+        match v {
+            Value::Array(a) => {
+                if a.data.iter().any(|v| matches!(v, Value::Lambda(_))) {
+                    if a.data.len() > MAX_FUNCTIONS {
+                        return Err(Self::too_much());
+                    }
+                    return self.hold_kept(v);
+                }
+                self.hold(a)
+            }
+            Value::Lambda(l) if !l.scope.is_empty() => self.hold_kept(v),
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts what only this value keeps, through functions in functions.
+    pub fn hold_kept(&self, v: &Value) -> R<()> {
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        let mut todo = vec![v];
+        let (mut cells, mut work) = (0usize, 0u64);
+        while let Some(v) = todo.pop() {
+            work += 1;
+            // Something else keeps it, too, unless all its owners were met.
+            let mut last = |at: usize, owners: usize| {
+                let n = seen.entry(at).or_default();
+                *n += 1;
+                *n == owners
+            };
+            let inside: Box<dyn Iterator<Item = &Value>> = match v {
+                Value::Array(a) if last(Arc::as_ptr(a) as usize, Arc::strong_count(a)) => {
+                    cells = cells.saturating_add(a.data.len());
+                    work += a.data.len() as u64 / 8;
+                    Box::new(a.data.iter())
+                }
+                Value::Lambda(l) if last(Arc::as_ptr(l) as usize, Arc::strong_count(l)) => {
+                    Box::new(l.scope.iter().map(|(_, v)| v))
+                }
+                _ => continue,
+            };
+            let kept = inside.filter(|v| matches!(v, Value::Array(_) | Value::Lambda(_)));
+            todo.extend(kept);
+        }
+        self.eng.tick(work)?;
+        let cells = self.held.get().saturating_add(cells);
         self.held.set(cells);
         self.room(cells)
     }
@@ -1172,7 +1228,15 @@ impl<'e> Cx<'e> {
         let mut parts = 0;
         args[args.len() - 1].walk(|_| parts += 1);
         self.eng.tick(parts + 8 * self.scope.len() as u64)?;
+        let depth = 1 + self.scope.iter().map(|(_, v)| v.depth()).max().unwrap_or(0);
+        // Letting go of them goes as deep as they lie in each other.
+        if depth > MAX_NESTED {
+            return Err(Stop::Unknown(
+                "its functions lie deeper in each other than Heseb follows".into(),
+            ));
+        }
         Ok(Value::Lambda(Arc::new(Lambda {
+            depth,
             params,
             body: Arc::new(args[args.len() - 1].clone()),
             scope: self.scope.clone(),

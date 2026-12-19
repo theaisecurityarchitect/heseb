@@ -1460,7 +1460,7 @@ mod tests {
             "A1#",
             "#N/A",
             "Rate*Budget!Total",
-            "1.5E20+0.001",
+            "1.5E+20+0.001",
         ] {
             assert_eq!(rt(f), f, "{f}");
         }

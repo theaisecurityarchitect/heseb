@@ -922,6 +922,7 @@ impl Work<'_, '_> {
                 Value::Err(ErrKind::parse(v.trim()).unwrap_or(ErrKind::Value))
             }),
             CellKind::Date => raw.map_or(Value::Empty, |v| match date::parse_iso(v.trim()) {
+                Some(n) if self.book.date1904 => Value::Num(n - date::FROM_1904),
                 Some(n) => Value::Num(n),
                 None => Value::text(v),
             }),
@@ -1158,7 +1159,11 @@ impl Work<'_, '_> {
                             eng.note_formula(si as u32, cell, expr);
                             continue;
                         }
-                        eng.set_opaque(si as u32, cell, why.unwrap_or_default())
+                        let idx = eng.set_opaque(si as u32, cell, why.unwrap_or_default());
+                        if array && c.dynamic {
+                            eng.may_fill(idx);
+                        }
+                        idx
                     }
                 };
                 at.insert(key, idx);
@@ -1278,6 +1283,9 @@ impl Work<'_, '_> {
         // for the time cannot give the value the file has stored.
         eng.now = if changed { self.now } else { None };
         eng.max_steps = self.limits.calc_steps;
+        eng.max_filled = self.limits.cells as usize;
+        // The file says which cells its results fill.
+        eng.sizes_told = !changed;
         eng.deadline = self.limits.calc_time.map(|d| Instant::now() + d);
         if self.problems.is_empty() {
             eng.calculate();
@@ -1446,6 +1454,8 @@ struct Reach<'x> {
     budget: u64,
     /// Whether the changes say what time it is.
     clock: bool,
+    /// The places of pivot tables that Excel will fill anew.
+    anew: Vec<(usize, Range)>,
 }
 
 impl Reach<'_> {
@@ -1594,6 +1604,20 @@ impl Reach<'_> {
             let Some(hot) = self.hot.get(sheet) else {
                 return true;
             };
+            if self.anew.iter().any(|(s, a)| *s == sheet && a.overlaps(&r)) {
+                return true;
+            }
+            // A result whose size may have changed may fill these cells now.
+            for f in self.eng.may_be_filled_by(sheet as u32, &r) {
+                let fm = &self.eng.formulas[f as usize];
+                let owner = (fm.sheet as usize, fm.cell.row, fm.cell.col);
+                match self.marks.get(&owner) {
+                    _ if owner == key => {}
+                    Some(Mark::Open) => next.push(owner),
+                    Some(Mark::Clean) | None => {}
+                    Some(_) => return true,
+                }
+            }
             for (&(_, col), what) in hot.range((r.r1, 0)..=(r.r2, u32::MAX)) {
                 if self.budget == 0 {
                     return true;
@@ -1616,6 +1640,23 @@ impl Reach<'_> {
         next.sort_unstable();
         next.dedup();
         next.into_iter().any(|k| self.affected(k, depth + 1))
+    }
+
+    /// Whether something in a range may differ from the file.
+    fn changes_in(&mut self, sheet: usize, r: Range) -> bool {
+        let Some(hot) = self.hot.get(sheet) else {
+            return true;
+        };
+        let here: Vec<Hot> = hot
+            .range((r.r1, 0)..=(r.r2, u32::MAX))
+            .filter(|((_, col), _)| (r.c1..=r.c2).contains(col))
+            .map(|(_, what)| *what)
+            .collect();
+        self.budget = self.budget.saturating_sub(here.len() as u64);
+        here.into_iter().any(|what| match what {
+            Hot::Changed => true,
+            Hot::Formula(k) => self.affected(k, 0),
+        })
     }
 }
 
@@ -2192,7 +2233,34 @@ pub fn edit_with(
         let unchanged = |key: &Key, new: &Value, stored: &Value| {
             same_value(was.get(key).unwrap_or(stored), new)
         };
-        let after = w.load(true, &distrust);
+        let mut after = w.load(true, &distrust);
+        // Excel fills some pivot tables anew when it opens the file. Where
+        // their source may change, nobody knows what they show then.
+        let mut pivots = w.book.pivots_filled_on_opening();
+        pivots.retain(|p| {
+            let Some((sheet, r)) = p.source_in(&w.book) else {
+                return true;
+            };
+            let changed = w
+                .ops
+                .keys()
+                .any(|k| k.0 == sheet && r.contains(CellRef::new(k.1, k.2)));
+            let formulas = w.sheets[sheet].as_ref().is_some_and(|s| {
+                s.cells
+                    .iter()
+                    .any(|c| c.formula.is_some() && r.contains(CellRef::new(c.row, c.col)))
+            });
+            changed || formulas
+        });
+        if !pivots.is_empty() {
+            let places: Vec<(u32, Range)> =
+                pivots.iter().map(|p| (p.sheet as u32, p.place)).collect();
+            after.eng.forget_readers(
+                &places,
+                "it reads a pivot table that Excel fills anew when it opens the file",
+            );
+        }
+        let after = after;
         if !w.problems.is_empty() {
             return Err(Error::Invalid(w.problems));
         }
@@ -2324,6 +2392,7 @@ pub fn edit_with(
             hot: vec![BTreeMap::new(); w.sheets.len()],
             marks: HashMap::with_capacity(items.len()),
             clock: w.now.is_some(),
+            anew: Vec::new(),
             budget: w.limits.cells.saturating_mul(8).max(1_000_000),
         };
         let moves = grow::Moves::new(&growths);
@@ -2388,6 +2457,37 @@ pub fn edit_with(
         for g in &growths {
             for (row, col) in g.totals_now() {
                 reach.hot[g.sheet].insert((row, col), Hot::Changed);
+            }
+        }
+        // One pivot table may be the source of another.
+        let open = reach.marks.iter().filter(|(_, m)| matches!(m, Mark::Open));
+        let open: Vec<Key> = open.map(|(k, _)| *k).collect();
+        loop {
+            let before = pivots.len();
+            pivots.retain(|p| {
+                let filled = match p.source_in(&w.book) {
+                    Some((sheet, r)) => {
+                        reach.changes_in(sheet, r)
+                            || reach
+                                .anew
+                                .iter()
+                                .any(|(s, a)| *s == sheet && a.overlaps(&r))
+                    }
+                    None => true,
+                };
+                if filled {
+                    reach.anew.push((p.sheet, p.place));
+                    // What was taken for the same may not be.
+                    for k in &open {
+                        if matches!(reach.marks.get(k), Some(Mark::Clean)) {
+                            reach.marks.insert(*k, Mark::Open);
+                        }
+                    }
+                }
+                !filled
+            });
+            if pivots.len() == before {
+                break;
             }
         }
         for item in &items {

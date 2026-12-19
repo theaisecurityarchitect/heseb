@@ -96,3 +96,54 @@ fn totals_are_given_only_where_they_are_shown() {
         assert_eq!(ask(plain, f), want, "{f}");
     }
 }
+
+/// The values of a sheet by cell; empty where none is stored.
+fn values(xlsx: &[u8], sheet: &str) -> std::collections::BTreeMap<String, String> {
+    let text = fixture::text(&fixture::unzip(xlsx), sheet);
+    text.split("<c r=\"")
+        .skip(1)
+        .map(|c| {
+            let cell = c.split_once("</c>").map_or(c, |x| x.0);
+            let value = cell.split_once("<v>").and_then(|v| v.1.split_once("</v>"));
+            let name = c.split_once('"').unwrap().0.to_owned();
+            (name, value.map_or(String::new(), |v| v.0.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn what_reads_a_pivot_table_follows_its_source() {
+    let json = serde_json::json!({ "heseb": 1, "sheets": [
+        { "name": "Ask", "cells": {
+            "A1": { "formula": "=GETPIVOTDATA(\"Amount\",Sum!A3,\"Region\",\"x\")" },
+            "A2": { "formula": "=A1*2" },
+            "A3": { "formula": "=SUM(Data!B2:B3)" },
+            "A4": { "formula": "=Data!D1+1" } } },
+        { "name": "Data", "rows": [["Region", "Amount", null, 1], ["x", 1], ["y", 2]] },
+        { "name": "Sum", "pivots": [{ "source": "Data!A1:B3", "at": "A3", "rows": ["Region"],
+            "values": [{ "field": "Amount" }] }] }
+    ] });
+    let limits = Limits::default();
+    let file = heseb::render(&json.to_string(), &limits).unwrap_or_else(|e| panic!("{e}"));
+    let after = |cell: &str| {
+        let change = format!(r#"{{ "heseb": 1, "cells": {{ "Data": {{ "{cell}": 100 }} }} }}"#);
+        let done =
+            heseb::edit::edit(&file.xlsx, &change, &limits).unwrap_or_else(|e| panic!("{e}"));
+        let v = values(&done.xlsx, "xl/worksheets/sheet1.xml");
+        ["A1", "A2", "A3", "A4"].map(|c| v[c].clone())
+    };
+    assert_eq!(after("B2"), ["", "", "102", "2"]);
+    assert_eq!(after("D1"), ["1", "2", "3", "101"]);
+}
+
+#[test]
+fn a_source_cannot_ask_its_own_pivot_table() {
+    let json = serde_json::json!({ "heseb": 1, "sheets": [
+        { "name": "Data", "rows": [["Region", "Amount"], ["x", 1],
+            ["y", { "formula": "=GETPIVOTDATA(\"Amount\",Sum!A3,\"Region\",\"x\")" }]] },
+        { "name": "Sum", "pivots": [{ "source": "Data!A1:B3", "at": "A3", "rows": ["Region"],
+            "values": [{ "field": "Amount" }] }] }
+    ] });
+    let said = heseb::render(&json.to_string(), &Limits::default()).expect_err("a circle");
+    assert!(said.to_string().contains("in a circle"), "{said}");
+}

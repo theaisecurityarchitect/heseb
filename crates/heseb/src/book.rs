@@ -107,6 +107,34 @@ pub struct BookTable {
     pub part: String,
 }
 
+/// A pivot table that Excel fills anew when it opens the file.
+#[derive(Debug, Clone)]
+pub struct BookPivot {
+    /// The sheet it stands on.
+    pub sheet: usize,
+    /// The cells it may fill.
+    pub place: Range,
+    /// Its source as the file names it: a sheet, a range, a name.
+    source: Option<(Option<String>, Option<String>, Option<String>)>,
+}
+
+impl BookPivot {
+    /// The cells it counts, if that can be told.
+    pub fn source_in(&self, book: &Book<'_>) -> Option<(usize, Range)> {
+        match self.source.as_ref()? {
+            (Some(sheet), Some(range), None) => {
+                Some((book.sheet_by_name(sheet)?, Range::parse(range)?))
+            }
+            (_, None, Some(name)) => {
+                let name = name.to_lowercase();
+                let t = book.tables.iter().find(|t| t.name.to_lowercase() == name)?;
+                Some((t.sheet, t.range))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A shared text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedString {
@@ -772,6 +800,70 @@ impl<'a> Book<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The pivot tables that Excel fills anew when it opens the file. Those
+    /// that cannot be read are left out.
+    pub fn pivots_filled_on_opening(&mut self) -> Vec<BookPivot> {
+        let mut out = Vec::new();
+        let parts: Vec<String> = self.sheets.iter().map(|s| s.part.clone()).collect();
+        for (sheet, part) in parts.iter().enumerate() {
+            let Ok(rels) = relationships(&mut self.pkg, part) else {
+                continue;
+            };
+            for (_, kind, target) in rels {
+                if kind.ends_with("/pivotTable") && out.len() < 10_000 {
+                    out.extend(self.read_pivot(sheet, &target).ok().flatten());
+                }
+            }
+        }
+        out
+    }
+
+    fn read_pivot(&mut self, sheet: usize, part: &str) -> Result<Option<BookPivot>, String> {
+        let cache = relationships(&mut self.pkg, part)?
+            .into_iter()
+            .find(|r| r.1.ends_with("/pivotCacheDefinition"));
+        let Some((_, _, cache)) = cache else {
+            return Ok(None);
+        };
+        let first = |text: &str, wanted: &str| -> Option<String> {
+            let mut r = Reader::new(text);
+            while let Ok(Some((t, _))) = r.next_token() {
+                if let Token::Start { name, attrs, .. } = t {
+                    if local(name) == wanted {
+                        return Some(attrs.to_owned());
+                    }
+                }
+            }
+            None
+        };
+        let text = self.pkg.read_text(&cache)?;
+        let Some(head) = first(&text, "pivotCacheDefinition") else {
+            return Ok(None);
+        };
+        if !matches!(attr(&head, "refreshOnLoad").as_deref(), Some("1" | "true")) {
+            return Ok(None);
+        }
+        let source = first(&text, "worksheetSource").map(|a| {
+            let get = |name: &str| attr(&a, name).map(std::borrow::Cow::into_owned);
+            (get("sheet"), get("ref"), get("name"))
+        });
+        let text = self.pkg.read_text(part)?;
+        let place = first(&text, "location").and_then(|a| Range::parse(&attr(&a, "ref")?));
+        let Some(place) = place else {
+            return Ok(None);
+        };
+        // It may grow downwards.
+        let place = Range {
+            r2: MAX_ROWS - 1,
+            ..place
+        };
+        Ok(Some(BookPivot {
+            sheet,
+            place,
+            source,
+        }))
     }
 
     /// The index of a sheet by its name, without regard to case.

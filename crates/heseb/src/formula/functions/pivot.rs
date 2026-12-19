@@ -8,7 +8,7 @@ use crate::addr::CellRef;
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::Cx;
-use crate::formula::value::{AreaRef, Value, parse_number, text_cmp};
+use crate::formula::value::{AreaRef, Value, length, num_eq, parse_number, text_cmp};
 use crate::model::PivotFunction;
 
 /// A pivot table of the workbook, as far as `GETPIVOTDATA` minds.
@@ -246,12 +246,14 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let (mut down, mut across, mut both) = (false, false, false);
     let mut alike = false;
     for r in 1..source.rows {
-        let fits = |list: &[usize], alike: &mut bool| {
+        let mut long = 0;
+        let mut fits = |list: &[usize], alike: &mut bool| {
             asked
                 .iter()
                 .filter(|x| list.contains(&x.0))
                 .all(|(f, want)| {
                     let v = source.get(r, *f);
+                    long += length(v);
                     let label = Label::of(v);
                     *alike |= label != *want && nearly(&label, want);
                     label == *want
@@ -261,6 +263,7 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
             cx.eng.tick(t.len() as u64 / 8)?;
         }
         let (d, c) = (fits(&p.rows, &mut alike), fits(&p.columns, &mut alike));
+        cx.eng.tick(long)?;
         down |= d;
         across |= c;
         if d && c {
@@ -288,6 +291,9 @@ fn nearly(a: &Label, b: &Label) -> bool {
         (Label::Number(_), Label::Text(t)) | (Label::Text(t), Label::Number(_)) => {
             parse_number(t).is_some()
         }
+        (Label::Number(a), Label::Number(b)) => num_eq(f64::from_bits(*a), f64::from_bits(*b)),
+        // What an empty label is called depends on the language.
+        (Label::Blank, Label::Text(t)) => t.starts_with('(') && t.ends_with(')'),
         (Label::Bool(_), Label::Text(_)) | (Label::Text(_), Label::Bool(_)) => true,
         (Label::Text(a), Label::Text(b)) => a.trim() == b.trim(),
         _ => false,

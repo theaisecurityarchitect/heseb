@@ -76,6 +76,9 @@ pub struct SheetData {
     /// Formulas that may spill and are not calculated yet, by
     /// column, then by row.
     pending_spills: BTreeMap<u32, BTreeSet<(u32, u32)>>,
+    /// Formulas whose result is not known and may fill cells, with all the
+    /// cells it may fill at most.
+    unsized_spills: Vec<(u32, Range)>,
     /// The rows that are not shown, and whether a filter hides them.
     /// `SUBTOTAL` and `AGGREGATE` leave such rows out.
     pub hidden_rows: HashMap<u32, bool>,
@@ -119,6 +122,52 @@ impl SheetData {
                 self.pending_spills.remove(&cell.col);
             }
         }
+    }
+
+    /// Whether something stands in a cell that no result may cover.
+    fn stands(slot: &Slot) -> bool {
+        slot.formula.is_some() || slot.spill_of.is_none()
+    }
+
+    /// Tells each formula of unknown size that may fill a cell of a range,
+    /// until `found` says that it is enough. Gives how many places were
+    /// looked at.
+    fn filled_by_unsized(&self, range: &Range, found: &mut dyn FnMut(u32) -> bool) -> u64 {
+        let mut work = 0;
+        for &(f, r) in &self.unsized_spills {
+            work += 1;
+            if !r.overlaps(range) {
+                continue;
+            }
+            // A result fills a rectangle from its formula on. If it cannot
+            // reach the nearest cell, it reaches none.
+            let reach = Range {
+                r2: r.r1.max(range.r1),
+                c2: r.c1.max(range.c1),
+                ..r
+            };
+            let free = !self.meets_merged(&reach)
+                && self.cols.range(r.c1..=reach.c2).all(|(&col, rows)| {
+                    rows.range(r.r1..=reach.r2).all(|(&row, slot)| {
+                        work += 1;
+                        (row, col) == (r.r1, r.c1) || !Self::stands(slot)
+                    })
+                });
+            if free && !found(f) {
+                break;
+            }
+        }
+        work
+    }
+
+    /// The first formula of unknown size that may fill a cell of a range.
+    fn first_unsized(&self, range: &Range) -> (Option<u32>, u64) {
+        let mut first = None;
+        let work = self.filled_by_unsized(range, &mut |f| {
+            first = Some(f);
+            false
+        });
+        (first, work)
     }
 
     /// The cell, if it has content.
@@ -340,6 +389,13 @@ pub struct Engine {
     /// The pivot tables that are filled here. `None` while they are not
     /// known.
     pub pivots: Option<Vec<super::functions::pivot::PivotInfo>>,
+    /// Whether the size of every result is known from the file, also of
+    /// those that are not calculated.
+    pub sizes_told: bool,
+    /// The most cells that results may fill beside their formulas.
+    pub max_filled: usize,
+    /// How many they fill so far.
+    filled: usize,
     /// Whether new formulas that reach out of the workbook are refused.
     pub closed: bool,
     /// What the new formulas use that reaches out, and how often.
@@ -364,6 +420,7 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             max_steps: DEFAULT_MAX_STEPS,
+            max_filled: 4 * MAX_ARRAY_CELLS,
             ..Self::default()
         }
     }
@@ -471,6 +528,12 @@ impl Engine {
             },
         );
         idx
+    }
+
+    /// Says that the result of a formula that is not calculated may fill
+    /// cells, and that nobody knows which.
+    pub fn may_fill(&mut self, f: u32) {
+        self.formulas[f as usize].may_spill = true;
     }
 
     /// Puts an array formula of a file into its first cell. Its result has
@@ -806,12 +869,80 @@ impl Engine {
     /// known.
     pub fn result(&self, sheet: u32, row: u32, col: u32) -> Option<Value> {
         let Some(slot) = self.sheets[sheet as usize].slot(row, col) else {
-            return Some(Value::Empty);
+            let at = Range::cell(CellRef::new(row, col));
+            let open = self.sheets[sheet as usize].first_unsized(&at).0;
+            return open.is_none().then_some(Value::Empty);
         };
         let by = slot.formula.or(slot.spill_of);
-        let known =
-            by.is_none_or(|f| matches!(self.formulas[f as usize].outcome, Outcome::Value(_)));
+        let known = by.is_none_or(|f| self.is_known(f));
         known.then(|| slot.value.clone())
+    }
+
+    fn is_known(&self, f: u32) -> bool {
+        matches!(self.formulas[f as usize].outcome, Outcome::Value(_))
+    }
+
+    /// The formulas whose results are not known and may fill a cell of a
+    /// range.
+    pub fn may_be_filled_by(&self, sheet: u32, range: &Range) -> Vec<u32> {
+        let mut all = Vec::new();
+        self.sheets[sheet as usize].filled_by_unsized(range, &mut |f| {
+            all.push(f);
+            true
+        });
+        all
+    }
+
+    /// Stops where a result of unknown size may fill what is read.
+    fn sure_of(&self, sheet: u32, range: &Range) -> R<()> {
+        let s = &self.sheets[sheet as usize];
+        if s.unsized_spills.is_empty() {
+            return Ok(());
+        }
+        let (by, work) = s.first_unsized(range);
+        self.tick(work)?;
+        match by {
+            Some(_) => Err(Stop::Unknown(
+                "it reads cells that another formula, whose result is not known here, may fill"
+                    .into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Notes which cells a formula may fill whose result is not known. The
+    /// size of the result, in rows and columns, may be.
+    fn note_unsized(&mut self, f: u32, size: Option<(usize, usize)>) {
+        let fm = &self.formulas[f as usize];
+        if self.sizes_told || !fm.may_spill || fm.fitted {
+            return;
+        }
+        let (cell, sheet) = (fm.cell, fm.sheet as usize);
+        let (rows, cols) = size.unwrap_or((MAX_ROWS as usize, MAX_COLS as usize));
+        let end = |from: u32, n: usize, max: u32| (from as usize + n.max(1)).min(max as usize) - 1;
+        let mut r = Range {
+            r1: cell.row,
+            c1: cell.col,
+            r2: end(cell.row, rows, MAX_ROWS) as u32,
+            c2: end(cell.col, cols, MAX_COLS) as u32,
+        };
+        let s = &self.sheets[sheet];
+        // Up to what stands below and beside it.
+        if let Some(column) = s.cols.get(&cell.col) {
+            let mut below = column.range(cell.row + 1..=r.r2.max(cell.row + 1));
+            if let Some((row, _)) = below.find(|(_, slot)| SheetData::stands(slot)) {
+                r.r2 = r.r2.min(row - 1);
+            }
+        }
+        let mut beside = s.cols.range(cell.col + 1..=r.c2.max(cell.col + 1));
+        if let Some((col, _)) =
+            beside.find(|(_, rows)| rows.get(&cell.row).is_some_and(SheetData::stands))
+        {
+            r.c2 = r.c2.min(col - 1);
+        }
+        if r.area() > 1 {
+            self.sheets[sheet].unsized_spills.push((f, r));
+        }
     }
 
     /// The value of a cell during a calculation.
@@ -829,6 +960,7 @@ impl Engine {
                 if !s.pending_spills.is_empty() {
                     self.spills_ready(sheet, Range::cell(CellRef::new(row, col)))?;
                 }
+                self.sure_of(sheet, &Range::cell(CellRef::new(row, col)))?;
                 Ok(Value::Empty)
             }
         }
@@ -840,6 +972,7 @@ impl Engine {
         if !s.pending_spills.is_empty() {
             self.spills_ready(a.sheet, a.range)?;
         }
+        self.sure_of(a.sheet, &a.range)?;
         for (&col, rows) in s.cols.range(a.range.c1..=a.range.c2) {
             self.tick(1)?;
             for (&row, slot) in rows.range(a.range.r1..=a.range.r2) {
@@ -910,6 +1043,15 @@ impl Engine {
     /// Calculates every formula. Afterwards each has an outcome, and cells
     /// hold their values.
     pub fn calculate(&mut self) {
+        self.filled = 0;
+        for s in &mut self.sheets {
+            s.unsized_spills.clear();
+        }
+        for f in 0..self.formulas.len() as u32 {
+            if self.formulas[f as usize].opaque {
+                self.note_unsized(f, None);
+            }
+        }
         for f in 0..self.formulas.len() as u32 {
             if self.formulas[f as usize].state == State::Done {
                 continue;
@@ -1047,6 +1189,14 @@ impl Engine {
     }
 
     fn finish(&mut self, f: u32, outcome: Outcome) {
+        self.finish_sized(f, outcome, None);
+    }
+
+    /// The same where the size of a result is known that is not.
+    fn finish_sized(&mut self, f: u32, outcome: Outcome, size: Option<(usize, usize)>) {
+        if matches!(outcome, Outcome::Unknown(_)) {
+            self.note_unsized(f, size);
+        }
         let fm = &mut self.formulas[f as usize];
         fm.outcome = outcome;
         fm.state = State::Done;
@@ -1092,7 +1242,8 @@ impl Engine {
                 _ => (1, 1),
             };
             if (rows, cols) != (u64::from(r.rows()), u64::from(r.cols())) {
-                self.finish(f, Outcome::Unknown(SIZE.into()));
+                let size = Some((rows as usize, cols as usize));
+                self.finish_sized(f, Outcome::Unknown(SIZE.into()), size);
                 return;
             }
         }
@@ -1108,12 +1259,13 @@ impl Engine {
             // Below what is in use stands the same over and over.
             (_, Value::Array(a)) if a.more > 0 => {
                 if a.more * a.cols > MAX_REPEATED {
-                    self.finish(
+                    self.finish_sized(
                         f,
                         Outcome::Unknown(
                             "its result goes on far below the rows in use; name only the rows that matter"
                                 .into(),
                         ),
+                        Some((a.height(), a.cols)),
                     );
                     return;
                 }
@@ -1152,6 +1304,25 @@ impl Engine {
                     free
                 };
                 if fits {
+                    let cells = a.data.len();
+                    let other = self.sheets[sheet].first_unsized(&range).0;
+                    let why = if other.is_some() {
+                        Some(
+                            "another formula, whose result is not known here, may fill the same cells",
+                        )
+                    } else if self.filled > self.max_filled {
+                        Some("the formulas of the workbook fill more cells than it may have")
+                    } else if self.tick(cells as u64).is_err() {
+                        Some("the calculation budget ran out")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        let size = Some((a.rows, a.cols));
+                        self.finish_sized(f, Outcome::Unknown(why.into()), size);
+                        return;
+                    }
+                    self.filled += cells;
                     for r in 0..a.rows {
                         for c in 0..a.cols {
                             if r == 0 && c == 0 {
@@ -1276,6 +1447,9 @@ impl Engine {
             fm.state = State::Done;
             fm.opaque = true;
             fm.spill = None;
+        }
+        for &f in &readers {
+            self.note_unsized(f, None);
         }
         if !readers.is_empty() {
             for s in &mut self.sheets {

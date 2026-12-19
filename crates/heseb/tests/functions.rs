@@ -1296,3 +1296,67 @@ fn what_is_not_known_stays_with_excel() {
     }
     assert_eq!(one("MATCH(3,{5,3,2,2,1},-1)"), Value::Num(2.0));
 }
+
+#[test]
+fn cells_next_to_a_result_of_unknown_size_are_not_empty() {
+    let known = |formulas: &[(&str, &str)], asked: &str| {
+        let mut eng = Engine::new();
+        eng.add_sheet("S");
+        eng.set_value(0, CellRef::parse("A9").unwrap(), Value::Num(7.0));
+        let mut last = 0;
+        for (at, f) in formulas.iter().chain([&("Z1", asked)]) {
+            let expr = Arc::new(parse(f).unwrap());
+            last = eng.set_formula(0, CellRef::parse(at).unwrap(), expr, None);
+        }
+        eng.calculate();
+        !matches!(eng.formulas[last as usize].outcome, Outcome::Unknown(_))
+    };
+    for size in ["RANDARRAY(3)", "SEQUENCE(1100000)", "SORT(H1:H9,1,{1,1})"] {
+        let a1 = [("A1", size)];
+        for f in [
+            "A2+10",
+            "COUNT(A2:A8)",
+            "SUM(A:A)",
+            "COUNTBLANK(B2:B9)",
+            "B1",
+        ] {
+            assert!(!known(&a1, f), "{size}: {f}");
+        }
+        // What stands below ends it, and above it there is nothing.
+        for f in ["A10+1", "COUNT(A9:A20)", "SUM(A10:C20)"] {
+            assert!(known(&a1, f), "{size}: {f}");
+        }
+    }
+    assert!(known(&[("A3", "RANDARRAY(3)")], "COUNT(A1:A2)"));
+    assert!(!known(&[("A1", "RANDARRAY(3)"), ("A4", "1+1")], "A2"));
+    assert!(known(&[("A1", "RANDARRAY(3)"), ("A4", "1+1")], "A5"));
+    assert!(known(&[("A1", "SEQUENCE(3)")], "A2+A7"));
+}
+
+#[test]
+fn formulas_as_texts_and_lines_without_a_rest() {
+    let formula = |f: &str| {
+        let mut eng = Engine::new();
+        eng.add_sheet("S");
+        eng.set_formula(
+            0,
+            CellRef::parse("A1").unwrap(),
+            Arc::new(parse(f).unwrap()),
+            None,
+        );
+        let ask = Arc::new(parse("FORMULATEXT(A1)").unwrap());
+        let i = eng.set_formula(0, CellRef::parse("B1").unwrap(), ask, None);
+        eng.calculate();
+        eng.formulas[i as usize].outcome.clone()
+    };
+    assert_eq!(
+        formula("MATCH(9.99999999999999E+307,C:C)"),
+        Outcome::Value(Value::Text("=MATCH(9.99999999999999E+307,C:C)".into()))
+    );
+    assert!(matches!(
+        formula("1+123456789012345678"),
+        Outcome::Unknown(_)
+    ));
+    assert_eq!(one("INDEX(LINEST({2;4;6},{1;2;3}),1)"), Value::Num(2.0));
+    assert!(!run(&[], "SUM(LINEST({2;4;6},{1;2;3},TRUE,TRUE))").1);
+}

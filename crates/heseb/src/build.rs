@@ -2417,6 +2417,48 @@ impl Builder<'_> {
     }
 
     /// The order of the rows of a table, as places in the input, and the
+    /// Circles are mistakes.
+    fn report_circles(&mut self) {
+        let circles: Vec<Vec<u32>> = self
+            .eng
+            .circles
+            .iter()
+            .take(5)
+            .map(|c| c.formulas.clone())
+            .collect();
+        for circle in circles {
+            let Some(&first) = circle.first() else {
+                continue;
+            };
+            let mut names: Vec<String> = circle
+                .iter()
+                .take(6)
+                .map(|&f| {
+                    let p = &self.pending[f as usize];
+                    format!(
+                        "{}!{}{}",
+                        quote_sheet(&self.sheets[p.sheet].name),
+                        col_name(p.cell.col),
+                        p.cell.row + 1
+                    )
+                })
+                .collect();
+            if circle.len() > 6 {
+                names.push("…".into());
+            }
+            names.push(names[0].clone());
+            let path = Arc::clone(&self.pending[first as usize].path);
+            self.err(
+                &path,
+                format!(
+                    "the formulas need each other in a circle: {}",
+                    names.join(" → ")
+                ),
+                Some("a formula cannot use its own result, not even through other cells".into()),
+            );
+        }
+    }
+
     /// columns they are sorted by. An empty order is that of the input.
     #[allow(clippy::type_complexity)]
     fn table_order(
@@ -3360,6 +3402,7 @@ impl Builder<'_> {
             return;
         }
         self.eng.max_steps = self.limits.calc_steps;
+        self.eng.max_filled = self.limits.cells as usize;
         self.eng.deadline = self.limits.calc_time.map(|d| Instant::now() + d);
         for (si, s) in self.sheets.iter().enumerate() {
             let rows = s.rows.iter().filter(|(_, r)| r.hidden);
@@ -3367,45 +3410,7 @@ impl Builder<'_> {
         }
         self.eng.calculate();
 
-        // Circles are mistakes.
-        let circles: Vec<Vec<u32>> = self
-            .eng
-            .circles
-            .iter()
-            .take(5)
-            .map(|c| c.formulas.clone())
-            .collect();
-        for circle in circles {
-            let Some(&first) = circle.first() else {
-                continue;
-            };
-            let mut names: Vec<String> = circle
-                .iter()
-                .take(6)
-                .map(|&f| {
-                    let p = &self.pending[f as usize];
-                    format!(
-                        "{}!{}{}",
-                        quote_sheet(&self.sheets[p.sheet].name),
-                        col_name(p.cell.col),
-                        p.cell.row + 1
-                    )
-                })
-                .collect();
-            if circle.len() > 6 {
-                names.push("…".into());
-            }
-            names.push(names[0].clone());
-            let path = Arc::clone(&self.pending[first as usize].path);
-            self.err(
-                &path,
-                format!(
-                    "the formulas need each other in a circle: {}",
-                    names.join(" → ")
-                ),
-                Some("a formula cannot use its own result, not even through other cells".into()),
-            );
-        }
+        self.report_circles();
         if self.eng.out_of_budget {
             self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
         }
@@ -3416,6 +3421,8 @@ impl Builder<'_> {
         // Now that they are known they can be asked.
         if self.cx.count() == 0 && self.eng.asks_pivots() {
             self.eng.recalculate();
+            // A pivot table may count what asks it.
+            self.report_circles();
             self.plan_pivots();
         }
 

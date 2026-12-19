@@ -852,8 +852,13 @@ pub fn fmt_number(n: f64) -> String {
     // Rust never writes an exponent with `{}`; very large and very small
     // numbers are shorter and safer with one.
     if s.len() > 20 {
+        // Excel writes the sign of the exponent always.
         let e = format!("{n:E}");
-        return e;
+        return if e.contains("E-") {
+            e
+        } else {
+            e.replace('E', "E+")
+        };
     }
     s
 }

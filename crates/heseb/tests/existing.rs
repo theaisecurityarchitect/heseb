@@ -2278,3 +2278,36 @@ fn newer_functions_written_plainly_give_one_value() {
     let (sheet, _) = data_after(&with_data(rows, ""), r#"{ "B2": 9 }"#);
     assert!(cell(&sheet, "C1").contains("<v>9</v>"), "{sheet}");
 }
+
+#[test]
+fn a_result_that_grows_is_not_taken_for_empty() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1" cm="1"><f t="array" ref="A1:A2">SEQUENCE(B1)</f><v>1</v></c><c r="B1"><v>2</v></c>"#,
+        r#"<c r="D1"><f>A3+10</f><v>10</v></c><c r="E1"><f>SUM(A3:A9)</f><v>0</v></c><c r="F1"><f>SUM(A20:A30)</f><v>0</v></c><c r="H1"><v>5</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c></row>"#,
+    );
+    let file = with_data(rows, "");
+    let (s, _) = data_after(&file, r#"{ "B1": 4, "G1": { "formula": "=SUM(A3:A9)" } }"#);
+    for c in ["D1", "E1", "G1"] {
+        assert!(!cell(&s, c).contains("<v>"), "{c}: {s}");
+    }
+    // Four cells never reach so far.
+    assert!(cell(&s, "F1").contains("<v>0</v>"), "{s}");
+    // Nothing it reads has changed.
+    let (s, _) = data_after(&file, r#"{ "H1": 4 }"#);
+    for (c, v) in [("D1", "<v>10</v>"), ("E1", "<v>0</v>")] {
+        assert!(cell(&s, c).contains(v), "{c}: {s}");
+    }
+}
+
+#[test]
+fn days_written_as_dates_count_from_1904_too() {
+    let rows = r#"<row r="1"><c r="A1" t="d"><v>2026-01-31</v></c></row>"#;
+    let mut parts = unzip(&with_data(rows, ""));
+    let book =
+        text(&parts, "xl/workbook.xml").replace("<workbookPr ", "<workbookPr date1904=\"1\" ");
+    parts.insert("xl/workbook.xml".into(), book.into_bytes());
+    let parts: Vec<(String, Vec<u8>)> = parts.into_iter().collect();
+    let (s, _) = data_after(&zip_of(&parts), r#"{ "B1": { "formula": "=A1+1" } }"#);
+    assert!(cell(&s, "B1").contains("<v>44592</v>"), "{s}");
+}

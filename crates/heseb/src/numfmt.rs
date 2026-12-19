@@ -438,6 +438,10 @@ enum Names {
     /// None: that of the workbook.
     #[default]
     Own,
+    /// What is set in the system, for dates and times alike.
+    System,
+    /// Other figures or another calendar, or something nobody knows here.
+    Other,
     /// One that Heseb has names for.
     In(&'static Locale),
     Unknown,
@@ -464,10 +468,18 @@ impl Names {
         if let Ok(code) = u32::from_str_radix(&tag, 16) {
             // The long date and the time of the system.
             if matches!(code, 0xf800 | 0xf400) {
+                return Self::System;
+            }
+            // Above the language stand a calendar and the figures. 1 is the
+            // usual one for both.
+            if (code >> 16) & 0xff > 1 || code >> 24 > 1 {
+                return Self::Other;
+            }
+            let code = code & 0xffff;
+            if code == 0 {
                 return Self::Own;
             }
-            // The lower ten bits are the language, the next six the region;
-            // above them stand other figures and calendars.
+            // The lower ten bits are the language, the next six the region.
             let lang: &Locale = match (code & 0x3ff, code >> 10) {
                 (0x09, 0..=0x3f) => &Locale::EN,
                 // Austria has another January.
@@ -480,6 +492,12 @@ impl Names {
                 _ => return Self::Unknown,
             };
             return Self::In(lang);
+        }
+        if tag.starts_with("x-sys") {
+            return Self::System;
+        }
+        if tag.contains(',') || tag.starts_with("x-") || tag.contains('@') {
+            return Self::Other;
         }
         let mut parts = tag.split('-');
         let (lang, region) = (parts.next(), parts.next());
@@ -877,14 +895,17 @@ impl Format {
             })
     }
 
-    /// Whether a short name, or the first letter of one, is asked for in
-    /// another language than English: how Excel shortens there changed.
-    fn shortens(&self) -> bool {
-        self.sections.iter().any(|s| {
-            !matches!(s.names, Names::Own | Names::In(&Locale::EN))
-                && s.toks
-                    .iter()
-                    .any(|t| matches!(t, Tok::Month(3 | 5..) | Tok::Day(3)))
+    /// Whether a section depends on the system, or asks in another language
+    /// than English for what is not certain there: short names, which
+    /// changed over time, and the words for morning and afternoon.
+    fn depends(&self) -> bool {
+        self.sections.iter().any(|s| match s.names {
+            Names::Own | Names::In(&Locale::EN) => false,
+            Names::System | Names::Other => true,
+            Names::In(_) | Names::Unknown => s
+                .toks
+                .iter()
+                .any(|t| matches!(t, Tok::Month(3 | 5..) | Tok::Day(3) | Tok::AmPm(..))),
         })
     }
 
@@ -1132,7 +1153,7 @@ fn render_date(
         .iter()
         .any(|t| matches!(t, Tok::Year(_) | Tok::Month(_) | Tok::Day(_)));
     let loc = match sec.names {
-        Names::Own => loc,
+        Names::Own | Names::System | Names::Other => loc,
         Names::In(names) => &Locale {
             months: names.months,
             days: names.days,
@@ -1648,7 +1669,7 @@ pub fn format_value(code: &str, v: &Value, loc: &Locale) -> Option<String> {
 
 /// What the function `TEXT` gives. Days may be counted from 1904.
 pub fn text_value(code: &str, v: &Value, from_1904: bool) -> Result<String, NotShown> {
-    if Format::parse(code).is_ok_and(|f| f.shortens()) {
+    if Format::parse(code).is_ok_and(|f| f.depends()) {
         return Err(NotShown::Unsure);
     }
     show(code, v, &Locale::EN, from_1904)
@@ -1776,7 +1797,17 @@ mod tests {
         assert_eq!(t("[$-de-DE]dddd").unwrap(), "Freitag");
         assert_eq!(t("[$-40C]dddd d mmmm").unwrap(), "vendredi 15 mars");
         assert_eq!(t("[$-409]mmm d").unwrap(), "Mar 15");
-        assert_eq!(t("[$-F800]dddd").unwrap(), "Friday");
+        assert_eq!(t("[$-10409]d/m/yyyy").unwrap(), "15/3/2024");
+        for c in [
+            "[$-F800]dddd",
+            "[$-x-systime]h:mm",
+            "[$-2000401]0",
+            "[$-1070000]d/m/yyyy",
+            "[$-en-US,200]0",
+            "[$-411]AM/PM h:mm",
+        ] {
+            assert_eq!(t(c), Err(NotShown::Unsure), "{c}");
+        }
         assert_eq!(t("[$-41D]yyyy-mm-dd").unwrap(), "2024-03-15");
         for c in [
             "[$-41D]mmmm",

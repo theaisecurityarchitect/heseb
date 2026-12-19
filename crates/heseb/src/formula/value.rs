@@ -165,6 +165,28 @@ pub struct Lambda {
     pub body: Arc<Expr>,
     /// The names that were bound where it was made.
     pub scope: Vec<(String, Value)>,
+    /// How deep functions lie in each other in what these names hold.
+    pub depth: u32,
+}
+
+/// The most values an array has that holds functions, too.
+pub const MAX_FUNCTIONS: usize = 1000;
+
+impl Value {
+    /// How deep functions lie in each other here.
+    pub fn depth(&self) -> u32 {
+        match self {
+            Self::Lambda(l) => l.depth,
+            // Larger ones hold none.
+            Self::Array(a) if a.data.len() <= MAX_FUNCTIONS => a
+                .data
+                .iter()
+                .map(|v| if let Self::Lambda(l) = v { l.depth } else { 0 })
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
 }
 
 /// A value in a calculation.

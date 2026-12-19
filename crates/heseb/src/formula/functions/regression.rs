@@ -202,7 +202,15 @@ fn fit(p: &Points, with_constant: bool) -> R<Fit> {
         }
         b
     };
-    let factors = solve(y[..k].to_vec());
+    let mut factors = solve(y[..k].to_vec());
+    if let ([x], [factor]) = (&p.x[..], &mut factors[..]) {
+        // The short way for one variable loses nothing in between: the
+        // points of a line through whole numbers give a whole number.
+        let off = x.iter().map(|x| x - x_means[0]);
+        let squares: f64 = off.clone().map(|x| x * x).sum();
+        let products: f64 = off.zip(&p.y).map(|(x, y)| x * (y - y_mean)).sum();
+        *factor = products / squares;
+    }
     // The inverse of the triangle, column by column, gives the spreads.
     let mut spread = vec![0.0; k + 1];
     let mut at_means = 0.0;
@@ -284,6 +292,12 @@ fn estimate(cx: &mut Cx, a: &[Value], logarithms: bool) -> R<Value> {
     } else {
         Value::Err(ErrKind::NA)
     });
+    if f.rest == 0.0 && f.explained > 0.0 && f.freedom > 0.0 {
+        // Excel divides by what rounding has left, whatever that is.
+        return Err(super::open_question(
+            "for the errors of points that lie on a line exactly",
+        ));
+    }
     let whole = f.explained + f.rest;
     let pairs = [
         (

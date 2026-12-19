@@ -375,7 +375,8 @@ call themselves, before or after Heseb.
 - Rows cannot be removed from tables or put in between. Sheets cannot be added, removed or renamed.
 - Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the
-  file and reads the cells again. The same holds for pivot tables.
+  file and reads the cells again. The same holds for pivot tables; formulas
+  that read one whose source has changed are left to Excel.
 - In a workbook that counts dates from 1904, formulas that turn days into
   numbers or back, such as `YEAR` and `DATE`, are not calculated here; those
   the changes touch are left to Excel.

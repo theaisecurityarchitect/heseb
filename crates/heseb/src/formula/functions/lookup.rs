@@ -850,7 +850,20 @@ pub const FUNCS: &[FuncDef] = &[
         Value::Ref(r) => {
             let first = CellRef::new(r.range.r1, r.range.c1);
             match cx.eng.formula_at(r.sheet, first)? {
-                Some(f) => txt(format!("={}", display(f))),
+                Some(f) => {
+                    let mut long = false;
+                    f.walk(|e| {
+                        if let Expr::Num(n) = e {
+                            long |= format!("{:.14e}", n).parse() != Ok(*n);
+                        }
+                    });
+                    if long {
+                        return Err(super::open_question(
+                            "for a formula with a number of more than 15 digits",
+                        ));
+                    }
+                    txt(format!("={}", display(f)))
+                }
                 None => Err(ErrKind::NA.into()),
             }
         }

@@ -295,6 +295,8 @@ known, such as `"@"` for a number with many digits, is left to Excel. So are a
 few other questions without a sure answer: `INDEX` with a row but no column in
 several columns (write `INDEX(A1:B6,3,0)`), `MATCH(…,-1)` in values that are
 equal or not sorted, and amounts such as `"€5"` read from a text.
+Where the size of a result is not known, as with `RANDARRAY`, formulas that read
+the empty cells below it or beside it are left to Excel as well.
 
 `WEBSERVICE`, `IMAGE`, `RTD`, the `CUBE…` functions, `STOCKHISTORY`,
 `TRANSLATE`, `DETECTLANGUAGE` and `COPILOT` send what they are given out of
