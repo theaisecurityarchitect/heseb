@@ -109,7 +109,7 @@ fn value_xml(prefix: &str, v: &Value) -> (Option<&'static str>, String) {
 }
 
 /// The attributes of a tag written again, without those `drop` names.
-fn copy_attrs(out: &mut String, attrs: &str, drop: &[&str]) {
+pub(super) fn copy_attrs(out: &mut String, attrs: &str, drop: &[&str]) {
     for a in Attrs::new(attrs).flatten() {
         if drop.contains(&a.name) {
             continue;

@@ -34,6 +34,7 @@ use crate::object;
 use crate::{Error, Limits, Problem, date};
 
 mod grow;
+mod insert;
 pub mod patch;
 mod styles;
 
@@ -321,6 +322,8 @@ struct Work<'a, 'l> {
     work: u64,
     /// The bytes of the new content so far.
     bytes: usize,
+    /// The rows put into sheets to make room.
+    inserted: Option<insert::Inserts>,
 }
 
 /// The formulas that groups of cells of a sheet share: where each stands
@@ -1225,20 +1228,16 @@ impl Work<'_, '_> {
                 }
             }
         }
+        let all = Earlier {
+            distrust,
+            unsure,
+            was,
+        };
         if growths.is_empty() {
-            return Earlier {
-                distrust,
-                unsure,
-                was,
-            };
+            return all;
         }
         let moves = grow::Moves::new(growths);
-        let to = |k: Key| moves.after(k);
-        Earlier {
-            distrust: distrust.into_iter().map(to).collect(),
-            unsure: unsure.into_iter().map(to).collect(),
-            was: was.into_iter().map(|(k, v)| (to(k), v)).collect(),
-        }
+        all.moved(|k| moves.after(k))
     }
 
     /// The value the calculator has for a formula, if it has one.
@@ -1261,6 +1260,17 @@ struct Earlier {
     /// another one now, however small the difference; next to the stored
     /// one it may differ in the last digits all the time.
     was: HashMap<Key, Value>,
+}
+
+impl Earlier {
+    /// The same for cells that have moved.
+    fn moved(self, to: impl Fn(Key) -> Key) -> Self {
+        Self {
+            distrust: self.distrust.into_iter().map(&to).collect(),
+            unsure: self.unsure.into_iter().map(&to).collect(),
+            was: self.was.into_iter().map(|(k, v)| (to(k), v)).collect(),
+        }
+    }
 }
 
 /// What is known of a formula that was in the file.
@@ -1553,6 +1563,7 @@ pub fn edit_with_data(
         wide: Vec::new(),
         work: 0,
         bytes: 0,
+        inserted: None,
     };
     if let Some(now) = &edit.now {
         match date::parse_iso(now) {
@@ -1588,12 +1599,28 @@ pub fn edit_with_data(
     w.rows_from_data(&mut edit);
     let edit = edit;
     let mut growths = w.growths(&edit.tables);
+    let mut earlier: Option<Earlier> = None;
+    // Formulas that may give something else because rows were put in.
+    let mut stirred: HashSet<Key> = HashSet::new();
+    if w.problems.is_empty() {
+        let inserts = w.inserts(&growths).map_err(Error::Input)?;
+        if let Some(ins) = inserts.filter(|_| w.problems.is_empty()) {
+            if w.has_formulas() {
+                earlier = Some(w.earlier(&[]).moved(|k| ins.key(k)));
+            }
+            stirred = w.insert(&ins).map_err(Error::Input)?;
+            w.inserted = Some(ins);
+            growths = w.growths(&edit.tables);
+        }
+    }
     if w.problems.is_empty() {
         w.room(&growths).map_err(Error::Input)?;
     }
-    let mut earlier: Option<Earlier> = None;
     if w.problems.is_empty() && growths.iter().any(|g| g.by > 0) {
-        if w.has_formulas() {
+        if let Some(e) = earlier.take() {
+            let moves = grow::Moves::new(&growths);
+            earlier = Some(e.moved(|k| moves.after(k)));
+        } else if w.has_formulas() {
             earlier = Some(w.earlier(&growths));
         }
         w.grow(&growths).map_err(Error::Input)?;
@@ -1676,7 +1703,10 @@ pub fn edit_with_data(
         };
         match target {
             Some((si, range)) if range.area() == 1 => {
-                if let Some(op) = w.spec(spec, &path) {
+                if let Some(mut op) = w.spec(spec, &path) {
+                    if let Some(ins) = &w.inserted {
+                        op = ins.adopt(op, si);
+                    }
                     w.set((si, range.r1, range.c1), op);
                 }
             }
@@ -1742,12 +1772,14 @@ pub fn edit_with_data(
             };
             let before = w.problems.len();
             'cells: for row in range.r1..=range.r2 {
+                // Places are those of the file as it was handed in.
+                let now = w.inserted.as_ref().map_or(row, |i| i.row(si, row));
                 for col in range.c1..=range.c2 {
                     // One mistake says enough about a range.
                     if w.problems.len() > before {
                         break 'cells;
                     }
-                    if let Some(g) = growths.iter().find(|g| g.claims(si, row, col)) {
+                    if let Some(g) = growths.iter().find(|g| g.claims(si, now, col)) {
                         let table = w.book.tables[g.table].name.clone();
                         let at = CellRef::new(row, col);
                         w.err(
@@ -1773,7 +1805,10 @@ pub fn edit_with_data(
                             }
                         }
                     }
-                    w.set((si, row, col), one);
+                    if let Some(ins) = &w.inserted {
+                        one = ins.adopt(one, si);
+                    }
+                    w.set((si, now, col), one);
                 }
             }
         }
@@ -2069,13 +2104,18 @@ pub fn edit_with_data(
             budget: w.limits.cells.saturating_mul(8).max(1_000_000),
         };
         let moves = grow::Moves::new(&growths);
+        let stirred: HashSet<Key> = stirred.iter().map(|k| moves.after(*k)).collect();
         for item in &items {
             let mark = match (&item.new, &item.stored) {
                 (Some(n), Some(s)) if unchanged(&item.key, n, s) => Mark::Clean,
                 (Some(_), _) => Mark::Dirty,
                 // A data table tries out other inputs; what it gives can
                 // change while everything it names gives the same.
-                (None, Some(_)) if !item.table && !moves.came(item.key) => Mark::Open,
+                (None, Some(_))
+                    if !item.table && !moves.came(item.key) && !stirred.contains(&item.key) =>
+                {
+                    Mark::Open
+                }
                 (None, _) => Mark::Dirty,
             };
             reach.marks.insert(item.key, mark);

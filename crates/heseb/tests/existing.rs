@@ -1121,23 +1121,32 @@ fn rows_that_cannot_be_added() {
         r#", "cells": { "Data": { "B6": 1 } }"#,
         "B6 is taken by the rows",
     );
-    let five = r#"{ "Orders": { "add": [[1], [1], [1], [1], [1]] } }"#;
-    says(&file, five, "", "A9, below the table");
-    let merged = with_table(
-        ORDERS,
-        ORDERS_TABLE,
-        r#"<mergeCells count="1"><mergeCell ref="D6:E7"/></mergeCells>"#,
-    );
-    says(&merged, one, "", "merged cells D6:E7");
-    let array = with_table(
-        &ORDERS.replace(
-            r#"<row r="9">"#,
-            r#"<row r="6"><c r="E6"><f t="array" ref="D6:E7">1+1</f><v>2</v></c></row><row r="9">"#,
-        ),
+    // Rows put in would cut through what keeps together.
+    let cut = with_table(
+        &ORDERS
+            .replace(
+                r#"<c r="F5">"#,
+                r#"<c r="E5"><f t="array" ref="E5:E12">F3:F10</f><v>1</v></c><c r="F5">"#,
+            )
+            .replace("r=\"9\"", "r=\"7\"")
+            .replace("A9", "A7"),
         ORDERS_TABLE,
         "",
     );
-    says(&array, one, "", "that one formula fills");
+    let two = r#"{ "Orders": { "add": [[1], [1]] } }"#;
+    says(
+        &cut,
+        two,
+        "",
+        "cut through the cells that one formula fills in E5:E12",
+    );
+    let end = with_table(
+        &format!("{ORDERS}<row r=\"1048576\"><c r=\"H1048576\"><v>1</v></c></row>"),
+        ORDERS_TABLE,
+        "",
+    );
+    let five = r#"{ "Orders": { "add": [[1], [1], [1], [1], [1]] } }"#;
+    says(&end, five, "", "would move below row 1048576");
     let note = with_table_and(
         ORDERS,
         ORDERS_TABLE,
@@ -1604,4 +1613,118 @@ fn new_rows_come_from_data() {
     assert!(e.contains("/data: the data handed over is"), "{e}");
     let e = error(json, Some("{"));
     assert!(e.contains("not valid JSON"), "{e}");
+}
+
+/// What stands below the table of [`SHARES`]: a second table, a merged cell,
+/// formulas that name it from above, below and the other sheet.
+const BELOW: &str = r#"<row r="7" ht="30" customHeight="1" s="1" customFormat="1"><c r="A7" s="1" t="inlineStr"><is><t>Notes</t></is></c></row><row r="8"><c r="A8" t="inlineStr"><is><t>k</t></is></c><c r="B8" t="inlineStr"><is><t>v</t></is></c><c r="H8"><f t="shared" ref="H8:H9" si="3">B9+1</f><v>8</v></c></row><row r="9"><c r="A9"><v>1</v></c><c r="B9"><v>7</v></c><c r="H9"><f t="shared" si="3"/><v>1</v></c></row><row r="12"><c r="A12"><f>SUM(B9:B9)+B5</f><v>11</v></c><c r="B12"><f t="array" ref="B12:B13">B9:B10*2</f><v>14</v></c><c r="C12"><f>ROW()</f><v>12</v></c></row><row r="13"><c r="B13"><v>0</v></c></row>"#;
+
+#[test]
+fn what_stands_below_a_table_moves_down() {
+    let rows = SHARES
+        .replace("<f>SUM(B$2:B2)</f><v>1</v>", "<f>SUM(B2:B20)</f><v>15</v>")
+        .replace("<f>SUM(B$2:B3)</f><v>2</v>", "<f>$B$9</f><v>7</v>");
+    let rules = r##"<mergeCells count="1"><mergeCell ref="A7:C7"/></mergeCells><conditionalFormatting sqref="B9:B10 D1"><cfRule type="expression" priority="1"><formula>B9&gt;$B$9</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" sqref="G2"><formula1>$A$8:$A$9</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="A12" location="B9"/></hyperlinks><rowBreaks count="2"><brk id="3" max="16383"/><brk id="11" max="16383"/></rowBreaks>"##;
+    let drawing = r#"<xdr:wsDr xmlns:xdr="d"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>13</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>20</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp textlink="Data!$B$9"/></xdr:twoCellAnchor><xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:row>8</xdr:row><xdr:rowOff>5</xdr:rowOff></xdr:to><xdr:sp/></xdr:twoCellAnchor><xdr:twoCellAnchor><xdr:from><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp/></xdr:twoCellAnchor></xdr:wsDr>"#;
+    let note = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>a</author></authors><commentList><comment ref="A2" authorId="0"><text/></comment><comment ref="B9" authorId="0"><text/></comment></commentList></comments>"#;
+    let boxes = r##"<xml xmlns:v="v" xmlns:x="x"><v:shape><x:ClientData ObjectType="Note"><x:Anchor>1, 15, 7, 2, 3, 15, 11, 4</x:Anchor><x:Row>8</x:Row><x:Column>1</x:Column></x:ClientData></v:shape></xml>"##;
+    let second = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="2" name="Second" displayName="Second" ref="A8:B10"><autoFilter ref="A8:B10"/><tableColumns count="2"><tableColumn id="1" name="k"/><tableColumn id="2" name="v"/></tableColumns></table>"#;
+    let chart = r#"<c:chart xmlns:c="c"><c:f>Data!$B$9:$B$10</c:f></c:chart>"#;
+    let mut parts = table_parts(
+        &format!("{rows}{BELOW}"),
+        SHARES_TABLE,
+        rules,
+        &[
+            ("xl/drawings/drawing9.xml", drawing),
+            ("xl/drawings/vmlDrawing9.vml", boxes),
+            ("xl/comments1.xml", note),
+            ("xl/tables/table2.xml", second),
+            ("xl/charts/chart9.xml", chart),
+        ],
+    );
+    for p in &mut parts {
+        let s = String::from_utf8_lossy(&p.1).into_owned();
+        p.1 = match p.0.as_str() {
+            "xl/worksheets/_rels/sheet2.xml.rels" => s.replace(
+                "</Relationships>",
+                &format!(
+                    r#"<Relationship Id="rId9" Type="{REL}/drawing" Target="../drawings/drawing9.xml"/><Relationship Id="rId8" Type="{REL}/vmlDrawing" Target="../drawings/vmlDrawing9.vml"/><Relationship Id="rId7" Type="{REL}/table" Target="../tables/table2.xml"/></Relationships>"#
+                ),
+            ),
+            "xl/workbook.xml" => s.replace(
+                "</definedNames>",
+                "<definedName name=\"Low\">Data!$B$9</definedName></definedNames>",
+            ),
+            _ => continue,
+        }
+        .into_bytes();
+    }
+    let file = zip_of(&parts);
+    // Two rows for the first table, two for the second, and cells named by
+    // where they stood.
+    let json = r#"{ "heseb": 1,
+        "tables": { "Shares": { "add": [[4, 4], [5, 8]] }, "Second": { "add": [[2, 3], [4, 5], [6, { "formula": "=B9" }]] } },
+        "cells": { "Data": { "D12": { "formula": "=B9+B2" }, "J12:J13": 5 } } }"#;
+    let done = change(&file, json);
+    let parts = unzip(&done.xlsx);
+    let sheet = text(&parts, "xl/worksheets/sheet2.xml");
+    let has = |at: &str, what: &str| {
+        let c = cell(&sheet, at);
+        assert!(c.contains(what), "{at}: {c}");
+    };
+    // Two rows before row 7, two before row 12.
+    has("A9", "Notes");
+    assert!(
+        sheet.contains(r#"<row r="9" ht="30" customHeight="1" s="1" customFormat="1">"#),
+        "{sheet}"
+    );
+    has("B7", "<f>SUM(B2:B6)</f><v>16</v>");
+    has("B11", "<v>7</v>");
+    has("H10", "<f>B11+1</f><v>8</v>");
+    has("H11", "<f>B12+1</f><v>4</v>");
+    has("A16", "<f>SUM(B11:B11)+B7</f><v>23</v>");
+    has("B16", "<f t=\"array\" ref=\"B16:B17\">B11:B14*2</f>");
+    has("C16", "<f>ROW()</f><v>16</v>");
+    has("D16", "<f>B11+B2</f><v>8</v>");
+    has("J17", "<v>5</v>");
+    has("B14", "<f>B11</f><v>7</v>");
+    has("E2", "<f>SUM(B2:B24)</f>");
+    has("E3", "<f>$B$11</f><v>7</v>");
+    for want in [
+        r#"<mergeCell ref="A9:C9"/>"#,
+        r#"sqref="B11:B14 D1""#,
+        "<formula>B11&gt;$B$11</formula>",
+        "<formula1>$A$10:$A$11</formula1>",
+        r#"<hyperlink ref="A16" location="B11"/>"#,
+        r#"<brk id="3" max="16383"/><brk max="16383" id="15"/>"#,
+    ] {
+        assert!(sheet.contains(want), "{want}: {sheet}");
+    }
+    let part = |name: &str| text(&parts, name);
+    let table = part("xl/tables/table2.xml");
+    assert!(
+        table.contains("displayName=\"Second\" ref=\"A10:B14\"><autoFilter ref=\"A10:B14\""),
+        "{table}"
+    );
+    assert!(part("xl/comments1.xml").contains("ref=\"B11\""));
+    let v = part("xl/drawings/vmlDrawing9.vml");
+    assert!(
+        v.contains("<x:Anchor>1, 15, 9, 2, 3, 15, 13, 4</x:Anchor><x:Row>10</x:Row>"),
+        "{v}"
+    );
+    let d = part("xl/drawings/drawing9.xml");
+    let rows: Vec<&str> = d
+        .split("<xdr:row>")
+        .skip(1)
+        .map(|s| &s[..s.find('<').unwrap()])
+        .collect();
+    assert_eq!(rows, ["17", "24", "2", "8", "2", "6"]);
+    assert!(d.contains("textlink=\"Data!$B$11\""), "{d}");
+    assert!(part("xl/charts/chart9.xml").contains("Data!$B$11:$B$14"));
+    assert!(part("xl/workbook.xml").contains("\"Low\">Data!$B$11<"));
+    assert!(warned(&done, "2 row(s) were put in above row 7"));
+    assert!(warned(&done, "row 12 of the sheet \"Data\""));
+    // What the calculator gives for the new file is what is stored.
+    let again = change(&done.xlsx, r#"{ "heseb": 1 }"#);
+    assert_eq!(again.recalculated, 0, "{:?}", again.warnings);
 }

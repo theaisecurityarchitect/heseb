@@ -10,6 +10,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::insert::{Inserts, Lost};
 use super::patch::{self, Change, Write, cell_again};
 use super::styles::{Shows, StyleBook};
 use super::{
@@ -69,7 +70,7 @@ enum One {
 
 /// What is known of the place a reference stands in.
 #[derive(Debug, Clone, Copy)]
-struct Spot {
+pub(super) struct Spot {
     /// Whether rows that are not fixed with `$` follow. Where they do not,
     /// they mean other cells for every cell that uses the formula, such as
     /// a sum up to the own row.
@@ -82,7 +83,7 @@ struct Spot {
 }
 
 impl Spot {
-    const FREE: Self = Self {
+    pub(super) const FREE: Self = Self {
         free: true,
         say: false,
         tail: false,
@@ -138,7 +139,7 @@ impl Growth {
     }
 
     /// The cells after the last row of the table that it takes.
-    const fn taken(&self) -> Range {
+    pub(super) const fn taken(&self) -> Range {
         Range {
             r1: self.old.r2 + 1,
             c1: self.old.c1,
@@ -349,7 +350,7 @@ struct Counts {
 }
 
 /// Follows tables that grow, in everything that names cells by place.
-struct Follow<'g> {
+pub(super) struct Follow<'g> {
     growths: &'g [Growth],
     /// The tables that grow, by sheet.
     by_sheet: HashMap<usize, Vec<usize>>,
@@ -357,14 +358,44 @@ struct Follow<'g> {
     sheets: HashMap<String, usize>,
     counts: Cell<Counts>,
     /// The parts of all the formulas of cells.
-    nodes: Cell<u64>,
+    pub nodes: Cell<u64>,
     /// The bytes of the cells written again.
     bytes: Cell<usize>,
-    work: Cell<u64>,
+    pub work: Cell<u64>,
+    /// Rows that are put in, instead of tables that grow.
+    insert: Option<&'g Inserts>,
+    /// For rows put in: over how many rows the formula read is used.
+    pub height: Cell<u32>,
 }
 
-impl Follow<'_> {
-    fn spend(&self, n: u64) -> bool {
+impl<'g> Follow<'g> {
+    /// Follows rows that are put in.
+    pub(super) fn inserting(ins: &'g Inserts, work: u64) -> Self {
+        Self {
+            growths: &[],
+            by_sheet: HashMap::new(),
+            sheets: ins.sheets.clone(),
+            counts: Cell::new(Counts::default()),
+            nodes: Cell::new(0),
+            bytes: Cell::new(0),
+            work: Cell::new(work),
+            insert: Some(ins),
+            height: Cell::new(1),
+        }
+    }
+
+    pub(super) fn lost(&self, what: Lost) {
+        self.count(|c| match what {
+            Lost::Loose => c.loose += 1,
+            Lost::Wide => c.wide += 1,
+        });
+    }
+
+    pub(super) fn unread(&self) {
+        self.count(|c| c.unread += 1);
+    }
+
+    pub(super) fn spend(&self, n: u64) -> bool {
         self.work.set(self.work.get().saturating_add(n));
         self.work.get() <= MAX_WORK
     }
@@ -398,6 +429,9 @@ impl Follow<'_> {
         print: bool,
         spot: &dyn Fn(&Growth, usize, &Area) -> Spot,
     ) -> Option<Expr> {
+        if let Some(ins) = self.insert {
+            return ins.expr(e, home, self.height.get(), &|l| self.lost(l));
+        }
         let mut out: Option<Expr> = None;
         let mut index = 0usize;
         let mut new: Vec<(usize, Area)> = Vec::new();
@@ -525,7 +559,7 @@ impl Follow<'_> {
     }
 
     /// The same for a formula as text.
-    fn text(
+    pub(super) fn text(
         &self,
         text: &str,
         home: Option<usize>,
@@ -538,7 +572,11 @@ impl Follow<'_> {
             return None;
         }
         // Only a formula on the sheet itself names its cells without it.
-        if !body.contains('!') && home.is_none_or(|s| self.at(s).is_empty()) {
+        let here = |s: usize| match self.insert {
+            Some(ins) => ins.on(s),
+            None => !self.at(s).is_empty(),
+        };
+        if !body.contains('!') && !home.is_some_and(here) {
             return None;
         }
         if body.len() > 4 * crate::formula::parse::MAX_FORMULA_LEN {
@@ -556,7 +594,7 @@ impl Follow<'_> {
 
     /// The same for a place something points at. What it says need not be a
     /// formula.
-    fn target(&self, text: &str, home: Option<usize>) -> Option<String> {
+    pub(super) fn target(&self, text: &str, home: Option<usize>) -> Option<String> {
         let before = self.counts.get();
         let out = self.text(text, home, false, &|_, _, _| Spot::FREE);
         self.counts.set(before);
@@ -637,7 +675,7 @@ fn same_row(list: &str) -> bool {
         && row.is_some()
 }
 
-fn printed(e: &Expr) -> String {
+pub(super) fn printed(e: &Expr) -> String {
     Printer {
         dialect: Dialect::File,
         this_table: None,
@@ -647,7 +685,7 @@ fn printed(e: &Expr) -> String {
 }
 
 /// A range as a file writes it.
-fn range_text(r: Range) -> String {
+pub(super) fn range_text(r: Range) -> String {
     if r.area() == 1 {
         r.first().to_string()
     } else {
@@ -1066,7 +1104,7 @@ impl Work<'_, '_> {
     }
 
     /// What lies above the cells of a sheet.
-    fn above(&mut self, si: usize) -> Result<Above, String> {
+    pub(super) fn above(&mut self, si: usize) -> Result<Above, String> {
         let part = self.book.sheets[si].part.clone();
         let mut out = Above::default();
         // A part may be named again and again.
@@ -1185,6 +1223,8 @@ impl Work<'_, '_> {
             nodes: Cell::new(0),
             bytes: Cell::new(0),
             work: Cell::new(self.work),
+            insert: None,
+            height: Cell::new(1),
         };
         for si in 0..self.sheets.len() {
             let Some(sheet) = self.sheets[si].as_ref() else {
@@ -1214,6 +1254,15 @@ impl Work<'_, '_> {
             return Err("the workbook is too large to add rows to its tables".into());
         }
         self.work = follow.work.get();
+        self.tell(&follow);
+        self.members.clear();
+        self.arrays.clear();
+        self.wide.clear();
+        self.index_arrays()
+    }
+
+    /// Says what could not follow.
+    pub(super) fn tell(&mut self, follow: &Follow<'_>) {
         let Counts {
             beside,
             unread,
@@ -1221,6 +1270,17 @@ impl Work<'_, '_> {
             alone,
             wide,
         } = follow.counts.get();
+        let (wide_text, loose_text) = if follow.insert.is_some() {
+            (
+                "name cells of several sheets, on one of which they have moved; they stay as they are",
+                "name cells that have moved without \"$\" and are used in several rows; not all of those rows mean the same cells as before",
+            )
+        } else {
+            (
+                "name whole rows of a table that grows, or cells of several sheets; they stay as they are",
+                "name the rows of a table that grows without \"$\"; they mean other cells for every cell and stay as they are",
+            )
+        };
         if beside > 0 {
             self.warn(
                 "",
@@ -1229,16 +1289,14 @@ impl Work<'_, '_> {
             );
         }
         if wide > 0 {
-            self.warn(
-                "",
-                format!("{wide} reference(s) name whole rows of a table that grows, or cells of several sheets; they stay as they are"),
-                None,
-            );
+            self.warn("", format!("{wide} reference(s) {wide_text}"), None);
         }
         if loose > 0 {
             self.warn(
                 "",
-                format!("{loose} reference(s) in rules, names and formulas of columns name the rows of a table that grows without \"$\"; they mean other cells for every cell and stay as they are"),
+                format!(
+                    "{loose} reference(s) in rules, names and formulas of columns {loose_text}"
+                ),
                 Some("fix the rows with \"$\", such as B$2:B$9".into()),
             );
         }
@@ -1252,14 +1310,10 @@ impl Work<'_, '_> {
         if unread > 0 {
             self.warn(
                 "",
-                format!("{unread} formula(s) cannot be read; if they name cells of a table that grows, they do not follow it"),
+                format!("{unread} formula(s) cannot be read; if they name cells that move, they do not follow them"),
                 None,
             );
         }
-        self.members.clear();
-        self.arrays.clear();
-        self.wide.clear();
-        self.index_arrays()
     }
 
     /// The new content of the rows a table got.
@@ -1445,6 +1499,9 @@ impl Work<'_, '_> {
                         let Some(mut op) = self.spec(spec, &path) else {
                             continue;
                         };
+                        if let Some(ins) = &self.inserted {
+                            op = ins.adopt(op, g.sheet);
+                        }
                         // In a column of dates a text that is a date is one.
                         if let (Shows::Dates | Shows::Times, Body::Value(Value::Text(t))) =
                             (shows[ci], &op.body)
@@ -1544,7 +1601,7 @@ impl Work<'_, '_> {
         Ok(())
     }
 
-    fn grow_names(&mut self, follow: &Follow<'_>) -> Result<(), String> {
+    pub(super) fn grow_names(&mut self, follow: &Follow<'_>) -> Result<(), String> {
         let new = |name: &str, refers: &str| {
             let print = name.eq_ignore_ascii_case("_xlnm.Print_Area");
             follow.text(refers, None, print, &|_, _, _| Spot {
@@ -1578,7 +1635,7 @@ impl Work<'_, '_> {
         Ok(())
     }
 
-    fn grow_tables(&mut self, follow: &Follow<'_>) -> Result<(), String> {
+    pub(super) fn grow_tables(&mut self, follow: &Follow<'_>) -> Result<(), String> {
         let mut own: HashMap<usize, &Growth> = HashMap::new();
         for g in follow.growths.iter().filter(|g| g.by > 0) {
             own.insert(g.table, g);
@@ -1589,6 +1646,7 @@ impl Work<'_, '_> {
                 self.book.tables[ti].sheet,
             );
             let g = own.get(&ti).copied();
+            let tall = self.book.tables[ti].range.rows();
             let text = self.book.pkg.read_text(&part)?;
             let out =
                 patch::map_elements(&text, &mut |at| {
@@ -1625,6 +1683,8 @@ impl Work<'_, '_> {
                         },
                         _ => return Change::default(),
                     };
+                    // A formula of a column is used in all its rows.
+                    follow.height.set(if spot.free { 1 } else { tall });
                     Change::text(at.text.and_then(|t| {
                         follow.text(&unescape(t), Some(sheet), false, &|_, _, _| spot)
                     }))
@@ -1636,6 +1696,7 @@ impl Work<'_, '_> {
             let t = &mut self.book.tables[ti];
             // Counted once only.
             let counts = follow.counts.get();
+            follow.height.set(tall);
             for f in t.calculated.iter_mut().flatten() {
                 if let Some(new) = follow.text(f, Some(sheet), false, &|_, _, _| Spot::FIXED) {
                     *f = new;
@@ -1653,7 +1714,7 @@ impl Work<'_, '_> {
     }
 
     /// Charts, shapes that show a cell, and the sources of pivot tables.
-    fn grow_parts(&mut self, follow: &Follow<'_>) -> Result<(), String> {
+    pub(super) fn grow_parts(&mut self, follow: &Follow<'_>) -> Result<(), String> {
         let typed = self.typed_parts()?;
         let names: Vec<String> = self
             .book
@@ -1818,11 +1879,11 @@ impl Work<'_, '_> {
 /// What lies above the cells of a sheet, and what else hangs on single
 /// cells of it.
 #[derive(Debug, Default)]
-struct Above {
+pub(super) struct Above {
     /// The cells with notes.
     notes: Vec<CellRef>,
     /// The cells under charts, pictures and shapes.
-    things: Vec<Range>,
+    pub things: Vec<Range>,
     /// The cells data tables put their inputs into.
     inputs: Vec<CellRef>,
 }
@@ -1895,7 +1956,10 @@ fn kept_places(e: &Expr, g: &Growth, sheet: &str, other: Option<&[Area]>, by: i6
 }
 
 /// The formula of a cell as it stands there.
-fn formula_of(c: &CellIx, masters: &HashMap<u32, (CellRef, Option<Expr>)>) -> Option<Expr> {
+pub(super) fn formula_of(
+    c: &CellIx,
+    masters: &HashMap<u32, (CellRef, Option<Expr>)>,
+) -> Option<Expr> {
     let f = c.formula.as_ref()?;
     match &f.kind {
         FormulaKind::DataTable { .. } => None,
@@ -1912,7 +1976,7 @@ fn formula_of(c: &CellIx, masters: &HashMap<u32, (CellRef, Option<Expr>)>) -> Op
 }
 
 /// Whether a cell holds something of its own.
-fn filled(c: &CellIx) -> bool {
+pub(super) fn filled(c: &CellIx) -> bool {
     c.value.is_some_and(|v| v.0 < v.1) || c.inline.as_deref().is_some_and(|t| !t.is_empty())
 }
 
@@ -2282,15 +2346,13 @@ const fn up_to(a: &Area, row: u32) -> bool {
     a.range.r2 == row && (a.range.r1 == row || a.abs[1]) && !a.abs[3]
 }
 
-/// The rules, links and sparklines of a sheet after tables have grown.
-fn sheet_rules(
-    follow: &Follow<'_>,
-    xml: &str,
-    si: usize,
-) -> Result<Option<String>, crate::xml::XmlError> {
-    const CELLS: [&str; 4] = ["sheetData", "sheetViews", "cols", "mergeCells"];
-    const RULES: [&str; 2] = ["conditionalFormatting", "dataValidation"];
-    // Newer rules say at their end which cells they hold for.
+/// The elements of a sheet without rules.
+const CELLS: [&str; 4] = ["sheetData", "sheetViews", "cols", "mergeCells"];
+const RULES: [&str; 2] = ["conditionalFormatting", "dataValidation"];
+
+/// For each rule of a sheet the cells it holds for, if it says so only at
+/// its end, as newer ones do.
+pub(super) fn later_lists(xml: &str) -> Result<Vec<Option<String>>, crate::xml::XmlError> {
     let mut later: Vec<Option<String>> = Vec::new();
     if xml.contains("sqref>") {
         patch::map_elements(xml, &mut |at| {
@@ -2307,7 +2369,16 @@ fn sheet_rules(
             Change::default()
         })?;
     }
-    let mut later = later.into_iter();
+    Ok(later)
+}
+
+/// The rules, links and sparklines of a sheet after tables have grown.
+fn sheet_rules(
+    follow: &Follow<'_>,
+    xml: &str,
+    si: usize,
+) -> Result<Option<String>, crate::xml::XmlError> {
+    let mut later = later_lists(xml)?.into_iter();
     // A rule of several rows means other cells in each of them.
     let mut rule = Spot::FREE;
     patch::map_elements(xml, &mut |at| {

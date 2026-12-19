@@ -148,10 +148,20 @@ These stay as they are, and most of them with a warning:
   cells for every cell;
 - links on pictures and shapes, without a warning.
 
-The cells below the table have to be empty, as many rows as it grows.
-Nothing else moves: Heseb does not push the rest of the sheet down. A
-chart or picture that lies there stays, and a warning says that it covers
-the new rows. A filter that hides rows is not applied to the new ones, and
+If the cells below the table are empty, as many rows as it grows, nothing
+else moves. If something stands there, Heseb puts whole rows into the sheet
+above it, as Excel does when a person inserts rows: everything from there on
+moves down with its heights, looks, merged cells, rules, notes, charts and
+tables, and all references follow. A range around the new rows takes them
+in. Only as many rows are put in as are missing, and a warning says where.
+What stands beside the table at that height moves as well; the warning says
+if that tears a block of cells apart.
+
+The places in the instructions are always those of the file as it was handed
+in: `"A12"` is the cell that was in A12, wherever it stands afterwards. The
+same holds for the cells their formulas name.
+
+A filter that hides rows is not applied to the new ones, and
 rows that are hidden stay hidden; warnings say so.
 
 ### `now`
@@ -211,9 +221,12 @@ sheets and names, and formulas that need their own result are errors.
 - A new formula whose result fills several cells. Where Heseb cannot
   calculate the formula and so cannot tell, it is written to fill one cell,
   with a warning.
-- Rows for a table that has no room below it: cells with content, merged
-  cells, another table, or cells a formula fills. The same holds if a cell of
-  its totals row has a note, or takes the inputs of a data table.
+- Rows for a table that has no room below it where no rows can be put in:
+  they would cut through another table, a pivot table or the cells an array
+  formula fills, push content off the end of the sheet, or the sheet has
+  something Heseb does not know that may name its cells.
+- Rows for a table with a totals row in which a cell has a note, or takes
+  the inputs of a data table.
 - Files with a sheet whose rows or cells are out of order, files in which
   one part is two things, and files that are not well-formed. Heseb does not repair files.
 - Files protected with a password, unless it is handed over: see
@@ -239,8 +252,7 @@ call themselves, before or after Heseb.
 
 - Placeholders such as `{{customer}}` are not filled yet. They will follow
   the words for data and templates that all sister projects share.
-- Rows cannot be removed from tables or put in between, and what stands
-  below a table is not moved. Sheets cannot be added, removed or renamed.
+- Rows cannot be removed from tables or put in between. Sheets cannot be added, removed or renamed.
 - Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the
   file and reads the cells again. The same holds for pivot tables.

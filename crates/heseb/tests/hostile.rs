@@ -1509,3 +1509,62 @@ fn parts_named_again_and_again_are_read_once() {
     edit(&file, add, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
+
+#[test]
+fn putting_rows_in_is_bounded() {
+    let start = std::time::Instant::now();
+    let add = r#"{ "heseb": 1, "tables": { "Orders": { "add": [["a", 1], ["b", 2], ["c", 3], ["d", 4], ["e", 5]] } } }"#;
+    // Very many cells below that share a formula.
+    let mut many = String::new();
+    for r in 10..60_000 {
+        let f = if r == 10 {
+            "<f t=\"shared\" ref=\"H10:H59999\" si=\"7\">SUM($B$3:$B$4)+H9</f>"
+        } else {
+            "<f t=\"shared\" si=\"7\"/>"
+        };
+        many.push_str(&format!("<row r=\"{r}\"><c r=\"H{r}\">{f}</c></row>"));
+    }
+    let file = fixture::with_table(
+        &format!("{}{many}", fixture::ORDERS),
+        fixture::ORDERS_TABLE,
+        "",
+    );
+    let done = edit(&file, add, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let s = fixture::text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    // The empty rows 6 to 8 are not used: whole rows go in above row 9.
+    let rows: Vec<&str> = s.split("<row ").collect();
+    let last = rows.last().unwrap();
+    assert!(last.contains("SUM($B$3:$B$9)+H"), "{last}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+
+    // Parts that are broken, or say impossible places.
+    let drawing = |row: &str| {
+        let xml = format!(
+            "<d><twoCellAnchor><from><row>{row}</row></from><to><row>{row}</row><rowOff>0</rowOff></to><sp/></twoCellAnchor></d>"
+        );
+        let mut parts = fixture::table_parts(
+            fixture::ORDERS,
+            fixture::ORDERS_TABLE,
+            "",
+            &[("xl/drawings/drawing9.xml", &xml)],
+        );
+        for p in &mut parts {
+            if p.0 == "xl/worksheets/_rels/sheet2.xml.rels" {
+                p.1 = String::from_utf8_lossy(&p.1)
+                    .replace("</Relationships>", "<Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing9.xml\"/></Relationships>")
+                    .into_bytes();
+            }
+        }
+        fixture::zip_of(&parts)
+    };
+    for row in [
+        "-1",
+        "4294967295",
+        "99999999999999999999",
+        "x",
+        "",
+        "1048575",
+    ] {
+        let _ = edit(&drawing(row), add, &Limits::default());
+    }
+}
