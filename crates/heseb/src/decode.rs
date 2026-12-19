@@ -78,15 +78,7 @@ impl Cx {
         for seg in &self.path {
             out.push('/');
             match seg {
-                Seg::Key(k) => {
-                    for c in k.chars() {
-                        match c {
-                            '~' => out.push_str("~0"),
-                            '/' => out.push_str("~1"),
-                            c => out.push(c),
-                        }
-                    }
-                }
+                Seg::Key(k) => out.push_str(&segment(k)),
                 Seg::Index(i) => {
                     let _ = write!(out, "{i}");
                 }
@@ -119,6 +111,38 @@ impl Cx {
             message: message.into(),
             hint,
         });
+    }
+
+    /// Takes back the problems recorded since there were `kept` and
+    /// `dropped` of them.
+    pub(crate) fn take_back(&mut self, (kept, dropped): (usize, usize)) -> (Vec<Problem>, usize) {
+        let new = self.problems.split_off(kept.min(self.problems.len()));
+        let more = self.dropped - dropped;
+        self.dropped = dropped;
+        (new, more)
+    }
+
+    /// Where [`Self::take_back`] can go back to.
+    pub(crate) const fn mark(&self) -> (usize, usize) {
+        (self.problems.len(), self.dropped)
+    }
+
+    /// Records problems that were taken back.
+    pub(crate) fn put_back(&mut self, (new, more): (Vec<Problem>, usize)) {
+        self.dropped += more;
+        for p in new {
+            if self.problems.len() < MAX_PROBLEMS {
+                self.problems.push(p);
+            } else {
+                self.dropped += 1;
+            }
+        }
+    }
+
+    /// Whether no more problems are kept, so that a hint is not worth the
+    /// work.
+    pub const fn is_full(&self) -> bool {
+        self.problems.len() >= MAX_PROBLEMS
     }
 
     /// How many problems were recorded so far.
@@ -244,11 +268,35 @@ pub fn suggest(word: &str, options: &[&str]) -> Option<String> {
     if options.is_empty() {
         return None;
     }
-    let list = options.join(", ");
-    Some(match closest(word, options.iter().copied()) {
-        Some(c) => format!("did you mean \"{c}\"? allowed: {list}"),
-        None => format!("allowed: {list}"),
-    })
+    /// More of them are no help, and may be very many.
+    const SHOWN: usize = 100;
+    const COMPARED: usize = 1000;
+    let short: Vec<String> = options.iter().take(SHOWN).map(|o| shortened(o)).collect();
+    let mut list = short.join(", ");
+    if options.len() > SHOWN {
+        let _ = write!(list, " and {} more", options.len() - SHOWN);
+    }
+    Some(
+        match closest(word, options.iter().copied().take(COMPARED)) {
+            Some(c) => format!("did you mean \"{}\"? allowed: {list}", shortened(c)),
+            None => format!("allowed: {list}"),
+        },
+    )
+}
+
+/// A name for a message. One that is very long is cut.
+fn shortened(name: &str) -> String {
+    const MOST: usize = 200;
+    match name.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}…", &name[..end]),
+        None => name.to_owned(),
+    }
+}
+
+/// A key as a part of a JSON Pointer. One that is very long is cut: paths are
+/// kept for many cells.
+pub(crate) fn segment(key: &str) -> String {
+    shortened(key).replace('~', "~0").replace('/', "~1")
 }
 
 /// Collects the named schemas of a schema document.

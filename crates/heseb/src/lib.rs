@@ -25,6 +25,8 @@ pub use decode::Problem;
 pub use files::Files;
 pub use model::Workbook;
 
+use std::collections::BTreeMap;
+
 /// The deepest nesting of JSON values read.
 const MAX_DEPTH: usize = 64;
 
@@ -115,7 +117,7 @@ fn read_description(
     more: Option<&mut dyn std::io::Read>,
     limits: &Limits,
     cx: &mut decode::Cx,
-) -> Result<(serde_json::Value, data::Sets), Error> {
+) -> Result<(serde_json::Value, BTreeMap<String, model::DataSet>), Error> {
     use data::Bad;
     let bad = |message: String| {
         Error::Invalid(vec![Problem {
@@ -145,7 +147,10 @@ fn read_description(
             return Err(stopped(cx));
         }
         let more = read.map_err(|e| match e {
-            Bad::Json(e) if e.is_io() => bad(format!("the data handed over cannot be read: {e}")),
+            Bad::Json(e) if e.is_io() => Error::Input(format!(
+                "the data handed over cannot be read: {}",
+                without_place(&e)
+            )),
             Bad::Json(e) => bad(format!("the data handed over is not valid JSON: {e}")),
             Bad::Shape(v) => bad(format!(
                 "the data handed over is {}, not an object",
@@ -160,7 +165,7 @@ fn read_description(
             }
         }
     }
-    Ok((value, sets))
+    Ok((value, data::settled(sets, cx)))
 }
 
 /// The message of an error without the position, which is reported on its own.

@@ -2470,3 +2470,21 @@ fn many_looks_of_rows_and_columns_are_no_mistake() {
     let plan = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
 }
+
+#[test]
+fn looks_that_fit_meet() {
+    let columns: Vec<String> = (0..45)
+        .map(|i| format!(r##"{{ "color": "#0000{i:02x}" }}"##))
+        .collect();
+    let rows: Vec<String> = (0..50)
+        .map(|i| format!(r##"{{ "fill": "#00{i:02x}00", "cells": [] }}"##))
+        .collect();
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "columns": [{}], "rows": [{}] }}] }}"#,
+        columns.join(","),
+        rows.join(",")
+    );
+    let plan = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    assert_eq!(plan.sheets[0].cells.iter().count(), 45 * 50);
+}

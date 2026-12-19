@@ -973,11 +973,15 @@ impl Work<'_, '_> {
                 let path = format!("{path}/fields/{}", esc(column));
                 if !known.contains(column.as_str()) {
                     let message = format!("the table \"{name}\" has no column \"{column}\"");
-                    problems.push((path, message, suggest(column, &columns)));
+                    let hint = (problems.len() < 100).then(|| suggest(column, &columns));
+                    problems.push((path, message, hint.flatten()));
                 } else if find(field).is_none() {
-                    let names: Vec<&str> = data.columns.iter().map(String::as_str).collect();
+                    let hint = (problems.len() < 100).then(|| {
+                        let names: Vec<&str> = data.columns.iter().map(String::as_str).collect();
+                        suggest(field, &names)
+                    });
                     let message = format!("the data has no column \"{field}\"");
-                    problems.push((path, message, suggest(field, &names)));
+                    problems.push((path, message, hint.flatten()));
                 }
             }
             let mut places: Vec<Option<usize>> = Vec::new();
@@ -2368,22 +2372,27 @@ impl NewRow {
 /// `new` is the row as `old` sees it, `sheet` the name of its sheet.
 fn keep_runs(mut op: SetOp, old: &SetOp, new: NewRow, down: u32, sheet: &str) -> SetOp {
     if let (Body::Formula(now), Body::Formula(old)) = (&mut op.body, &old.body) {
-        let mut ends: Vec<Option<u32>> = Vec::new();
+        let sheet = sheet.to_lowercase();
+        let mut ends: Vec<Option<(Option<u32>, u32)>> = Vec::new();
         old.walk(|e| {
             if let Expr::Ref(r) = e {
                 let here = match &r.sheet {
                     None => true,
-                    Some(SheetRef::One(s)) => s.to_lowercase() == sheet.to_lowercase(),
+                    Some(SheetRef::One(s)) => s.to_lowercase() == sheet,
                     Some(SheetRef::Span(..)) => false,
                 };
-                ends.push((here && new.run(&r.area)).then_some(r.area.range.r2 + down));
+                // One that begins in a new row keeps that as well.
+                let old = &r.area.range;
+                let first = (old.r1 >= new.start).then_some(old.r1 + down);
+                ends.push((here && new.run(&r.area)).then_some((first, old.r2 + down)));
             }
         });
         if ends.iter().any(Option::is_some) {
             let mut ends = ends.into_iter();
             Arc::make_mut(now).walk_mut(&mut |e| {
                 if let Expr::Ref(r) = e {
-                    if let Some(end) = ends.next().flatten() {
+                    if let Some((first, end)) = ends.next().flatten() {
+                        r.area.range.r1 = first.unwrap_or(r.area.range.r1);
                         r.area.range.r2 = end;
                     }
                 }

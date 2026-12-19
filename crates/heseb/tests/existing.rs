@@ -2171,3 +2171,25 @@ fn running_totals_in_a_table_that_moved_down() {
     // The formula of the last row is gone, and no new row has one.
     assert!(!s.contains("*2</f>"), "{s}");
 }
+
+#[test]
+fn a_run_that_begins_in_a_new_row_keeps_its_start() {
+    for below in ["", r#", "A6": "x""#] {
+        let json = format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{ "name": "T", "at": "A1", "columns": ["k", "n", "r"], "rows": [["a", 1], ["b", 2]] }}], "cells": {{ "H1": 1 {below} }} }}] }}"#
+        );
+        let book = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+        let add = r#"{ "heseb": 1, "tables": { "T": { "add": [["c", 10], ["d", 20], ["e", 30], ["f", 40, { "formula": "=SUM(B$5:B7)" }], ["g", 50, { "formula": "=SUM(B$6:B8)" }]] } } }"#;
+        let s = text(
+            &unzip(&change(&book.xlsx, add).xlsx),
+            "xl/worksheets/sheet1.xml",
+        );
+        for (at, want) in [
+            ("C7", "<f>SUM(B$5:B7)</f><v>90</v>"),
+            ("C8", "<f>SUM(B$6:B8)</f><v>120</v>"),
+        ] {
+            let c = cell(&s, at);
+            assert!(c.contains(want), "{below} {at}: {c}");
+        }
+    }
+}

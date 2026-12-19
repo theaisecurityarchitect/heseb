@@ -37,12 +37,14 @@ fn input_size_and_depth() {
         &small,
     );
     assert!(p.contains("the limit is 100"), "{p}");
-    // Deep nesting is refused by the JSON reader before anything is built.
+    // What cannot be a workbook is passed over without being built.
     let deep = format!("{}1{}", "[".repeat(100_000), "]".repeat(100_000));
-    assert!(matches!(
-        heseb::render(&deep, &Limits::default()),
-        Err(Error::Syntax { .. })
-    ));
+    let p = problems(&deep, &Limits::default());
+    assert!(
+        p.contains("expected a workbook object, found an array"),
+        "{p}"
+    );
+    // Elsewhere deep nesting is refused by the JSON reader.
     let deep = format!(
         r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": {}1{} }}] }}"#,
         "[".repeat(100),
@@ -1770,10 +1772,7 @@ fn data_is_read_as_it_comes_in() {
     };
     let e = read(r#"{ "d": [{ "a": 1 }, { "a": 2 }] }"#, &small);
     let e = e.map(|_| ()).expect_err("too many").to_string();
-    assert!(
-        e.contains("/data/d/1: the data has more than 2 values"),
-        "{e}"
-    );
+    assert!(e.contains("the data has more than 2 values"), "{e}");
     // Data in the description that is none.
     for (data, want) in [
         ("5", "/data: expected an object"),
@@ -1797,4 +1796,65 @@ fn data_is_read_as_it_comes_in() {
     let e = read(&format!("{{ {} }}", sets.join(",")), &all);
     let e = e.map(|_| ()).expect_err("too many gaps").to_string();
     assert!(e.contains("leave out too many columns"), "{e}");
+}
+
+#[test]
+fn odd_data_takes_little() {
+    let book = |data: &str| {
+        format!(r#"{{ "heseb": 1, "data": {{ "d": {data} }}, "sheets": [{{ "name": "S" }}] }}"#)
+    };
+    let few = Limits {
+        cells: 1000,
+        ..Limits::default()
+    };
+    for data in [
+        format!("[{}]", vec!["{}"; 5000].join(",")),
+        format!("{{ \"rows\": [{}] }}", vec!["[]"; 5000].join(",")),
+        format!("{{ \"columns\": [{}] }}", vec!["\"a\""; 5000].join(",")),
+    ] {
+        let e = heseb::plan(&book(&data), &few)
+            .map(|_| ())
+            .expect_err("too much")
+            .to_string();
+        assert!(e.contains("more than 2000 values and rows"), "{e}");
+    }
+    // What replaces a mistake takes it away; what stays is told once.
+    let table =
+        r#""sheets": [{ "name": "S", "tables": [{ "from": "d", "columns": [{ "name": "a" }] }] }]"#;
+    let json = format!(r#"{{ "heseb": 1, "data": {{ "d": 5 }}, {table} }}"#);
+    let wb = heseb::parse_with_data(
+        &json,
+        Some(r#"{ "d": [{ "a": [1], "a": 2 }] }"#),
+        &Limits::default(),
+    );
+    assert_eq!(wb.unwrap_or_else(|e| panic!("{e}")).data["d"].rows.len(), 1);
+    let json = format!(
+        r#"{{ "heseb": 1, "data": {{ "d": {{ "rows": 7, "rows": [[1]], "columns": ["a"] }} }}, {table} }}"#
+    );
+    assert!(heseb::parse(&json, &Limits::default()).is_ok());
+    let bad = vec!["5"; 300].join(",");
+    let json = format!(r#"{{ "heseb": 1, "data": {{ "d": [{bad}], "e": [{bad}] }}, {table} }}"#);
+    let e = heseb::parse(&json, &Limits::default())
+        .map(|_| ())
+        .expect_err("bad rows")
+        .to_string();
+    assert!(e.contains("500 more problems are not shown"), "{e}");
+    // Many columns and as many that are missing, with very long names.
+    let start = std::time::Instant::now();
+    let keys: Vec<String> = (0..50_000).map(|i| format!(r#""key{i}": 1"#)).collect();
+    let cols: Vec<String> = (0..2000)
+        .map(|i| format!(r#"{{ "name": "c{i}" }}"#))
+        .collect();
+    let long = "n".repeat(100_000);
+    let json = format!(
+        r#"{{ "heseb": 1, "data": {{ "{long}": [{{ {} }}] }}, "sheets": [{{ "name": "S", "tables": [{{ "from": "{long}", "columns": [{}] }}] }}] }}"#,
+        keys.join(","),
+        cols.join(",")
+    );
+    let e = heseb::plan(&json, &Limits::default())
+        .map(|_| ())
+        .expect_err("no such columns")
+        .to_string();
+    assert!(e.len() < 1_000_000, "{}", e.len());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }

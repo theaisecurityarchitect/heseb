@@ -2,22 +2,40 @@
 //! all its values beside it.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 
-use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
-use serde::de::{Deserialize, DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::decode::{Cx, suggest};
+use crate::decode::{Cx, Decode, MAX_PROBLEMS, Problem, suggest};
 use crate::model::DataSet;
 
 /// The most gaps in rows that are objects with different keys, in all data
 /// together.
 const MAX_GAPS: u64 = 4_000_000;
 
-/// All the data of a workbook, by name.
-pub(crate) type Sets = BTreeMap<String, DataSet>;
+/// The data as it was read, by name. A later set of the same name takes the
+/// place of one with its problems.
+pub(crate) type Sets = BTreeMap<String, ReadSet>;
+
+/// A set of data, and what is wrong with it.
+pub(crate) struct ReadSet {
+    set: Option<DataSet>,
+    problems: (Vec<Problem>, usize),
+}
+
+/// The data that counts in the end; its problems are recorded.
+pub(crate) fn settled(sets: Sets, cx: &mut Cx) -> BTreeMap<String, DataSet> {
+    let mut out = BTreeMap::new();
+    for (name, read) in sets {
+        cx.put_back(read.problems);
+        if let Some(set) = read.set {
+            out.insert(name, set);
+        }
+    }
+    out
+}
 
 /// What the data may still hold.
 pub(crate) struct Room {
@@ -25,6 +43,8 @@ pub(crate) struct Room {
     values: Cell<u64>,
     most: u64,
     gaps: Cell<u64>,
+    /// The problems of sets that were kept.
+    problems: Cell<usize>,
     /// Whether reading stopped because there was no more room. The problem
     /// is recorded then.
     full: Cell<bool>,
@@ -37,6 +57,7 @@ impl Room {
             values: Cell::new(values),
             most: values,
             gaps: Cell::new(MAX_GAPS),
+            problems: Cell::new(0),
             full: Cell::new(false),
         }
     }
@@ -45,22 +66,33 @@ impl Room {
         self.full.get()
     }
 
-    /// Takes a value. An error ends the reading.
-    fn value<E: Error>(&self, cx: &mut Cx) -> Result<(), E> {
-        match self.values.get().checked_sub(1) {
+    /// Takes room for something that needs as much as so many values. An
+    /// error ends the reading.
+    fn take<E: Error>(&self, n: u64, cx: &mut Cx) -> Result<(), E> {
+        match self.values.get().checked_sub(n) {
             Some(n) => {
                 self.values.set(n);
                 Ok(())
             }
             None => {
                 cx.error(
-                    format!("the data has more than {} values", self.most),
+                    format!("the data has more than {} values and rows", self.most),
                     Some("leave out rows and columns that no table shows".into()),
                 );
                 self.full.set(true);
                 Err(E::custom("too many values"))
             }
         }
+    }
+
+    /// Keeps no more problems of all sets than can be shown.
+    fn keep(&self, (new, more): &mut (Vec<Problem>, usize)) {
+        let room = MAX_PROBLEMS - self.problems.get();
+        if new.len() > room {
+            *more += new.len() - room;
+            new.truncate(room);
+        }
+        self.problems.set(self.problems.get() + new.len());
     }
 
     fn gaps<E: Error>(&self, n: usize, cx: &mut Cx) -> Result<(), E> {
@@ -85,21 +117,33 @@ impl Room {
 trait Shape<'de>: Sized {
     type Out;
 
-    /// A value of a kind that is not read piece by piece.
+    /// A value of a kind that is not read piece by piece. An array or an
+    /// object comes without what it holds.
     fn other(self, v: Value) -> Self::Out;
 
-    fn map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Out, A::Error> {
-        let v = Value::deserialize(MapAccessDeserializer::new(map))?;
-        Ok(self.other(v))
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Out, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(self.other(Value::Object(Map::new())))
     }
 
-    fn seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Out, A::Error> {
-        let v = Value::deserialize(SeqAccessDeserializer::new(seq))?;
-        Ok(self.other(v))
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Out, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(self.other(Value::Array(Vec::new())))
     }
 }
 
 struct Any<S>(S);
+
+/// A value as it is, but for what an array or an object holds.
+struct Flat;
+
+impl Shape<'_> for Flat {
+    type Out = Value;
+
+    fn other(self, v: Value) -> Value {
+        v
+    }
+}
 
 impl<'de, S: Shape<'de>> DeserializeSeed<'de> for Any<S> {
     type Value = S::Out;
@@ -211,13 +255,15 @@ impl<'de> Shape<'de> for Data<'_> {
         let mut out = Sets::new();
         let room = self.room;
         while let Some(key) = map.next_key::<String>()? {
+            let mark = self.cx.mark();
+            // A set and its name take more room than a value.
+            self.room.take(8, self.cx)?;
             let set = self
                 .cx
                 .key(&key, |cx| map.next_value_seed(Any(Set { cx, room })))?;
-            match set {
-                Some(set) => out.insert(key, set),
-                None => out.remove(&key),
-            };
+            let mut problems = self.cx.take_back(mark);
+            self.room.keep(&mut problems);
+            out.insert(key, ReadSet { set, problems });
         }
         Ok(Ok(out))
     }
@@ -256,6 +302,7 @@ impl<'de> Shape<'de> for Set<'_> {
             let Some(row) = row else {
                 break;
             };
+            room.take(1, self.cx)?;
             rows.extend(row);
             i += 1;
         }
@@ -269,27 +316,63 @@ impl<'de> Shape<'de> for Set<'_> {
     fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Out, A::Error> {
         let mut out = DataSet::default();
         let room = self.room;
+        // Of a key that is there twice the last one counts.
+        let mut problems = [(Vec::new(), 0), (Vec::new(), 0)];
         while let Some(key) = map.next_key::<String>()? {
-            self.cx.key(&key, |cx| {
-                match key.as_str() {
+            let mark = self.cx.mark();
+            let which = self.cx.key(&key, |cx| {
+                Ok(match key.as_str() {
                     "columns" => {
-                        let v: Value = map.next_value()?;
-                        out.columns = <Vec<String> as crate::decode::Decode>::decode(&v, cx)
-                            .unwrap_or_default();
+                        out.columns = map.next_value_seed(Any(Names { cx, room }))?;
+                        Some(0)
                     }
-                    "rows" => out.rows = map.next_value_seed(Any(Rows { cx, room }))?,
+                    "rows" => {
+                        out.rows = map.next_value_seed(Any(Rows { cx, room }))?;
+                        Some(1)
+                    }
                     _ => {
-                        map.next_value::<serde::de::IgnoredAny>()?;
+                        map.next_value::<IgnoredAny>()?;
                         cx.error(
                             format!("unknown property \"{key}\" in data"),
                             suggest(&key, &["columns", "rows"]),
                         );
+                        None
                     }
-                }
-                Ok(())
+                })
             })?;
+            if let Some(which) = which {
+                problems[which] = self.cx.take_back(mark);
+            }
+        }
+        for p in problems {
+            self.cx.put_back(p);
         }
         Ok(Some(out))
+    }
+}
+
+/// The names of the columns, in a list.
+struct Names<'a> {
+    cx: &'a mut Cx,
+    room: &'a Room,
+}
+
+impl<'de> Shape<'de> for Names<'_> {
+    type Out = Vec<String>;
+
+    fn other(self, v: Value) -> Self::Out {
+        <Vec<String> as Decode>::decode(&v, self.cx).unwrap_or_default()
+    }
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Out, A::Error> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while let Some(v) = seq.next_element_seed(Any(Flat))? {
+            self.room.take(1, self.cx)?;
+            out.extend(self.cx.index(i, |cx| <String as Decode>::decode(&v, cx)));
+            i += 1;
+        }
+        Ok(out)
     }
 }
 
@@ -355,12 +438,15 @@ impl<'de> Shape<'de> for Record<'_> {
         // A row ends with the last value it has.
         let mut row: Vec<Value> = Vec::new();
         let mut guess = 0;
+        // The values that are none. Of a key that is there twice the last
+        // one counts.
+        let mut bad: BTreeSet<usize> = BTreeSet::new();
         while let Some(at) = map.next_key_seed(Place {
             columns: self.columns,
             guess,
         })? {
             guess = at + 1;
-            self.room.value(self.cx)?;
+            self.room.take(1, self.cx)?;
             if at >= row.len() {
                 self.room.gaps(at - row.len(), self.cx)?;
                 if row.is_empty() {
@@ -368,15 +454,19 @@ impl<'de> Shape<'de> for Record<'_> {
                 }
                 row.resize(at + 1, Value::Null);
             }
-            let v: Value = map.next_value()?;
-            row[at] = match plain(v) {
-                Some(v) => v,
+            row[at] = match plain(map.next_value_seed(Any(Flat))?) {
+                Some(v) => {
+                    bad.remove(&at);
+                    v
+                }
                 None => {
-                    let name = &self.columns.names[at];
-                    self.cx.key(name, not_plain);
+                    bad.insert(at);
                     Value::Null
                 }
             };
+        }
+        for at in bad {
+            self.cx.key(&self.columns.names[at], not_plain);
         }
         row.shrink_to_fit();
         Ok(Some(row))
@@ -409,6 +499,7 @@ impl<'de> Shape<'de> for Rows<'_> {
             let Some(row) = row else {
                 break;
             };
+            room.take(1, self.cx)?;
             rows.extend(row);
             i += 1;
         }
@@ -434,8 +525,8 @@ impl<'de> Shape<'de> for List<'_> {
 
     fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Out, A::Error> {
         let mut row: Vec<Value> = Vec::new();
-        while let Some(v) = seq.next_element::<Value>()? {
-            self.room.value(self.cx)?;
+        while let Some(v) = seq.next_element_seed(Any(Flat))? {
+            self.room.take(1, self.cx)?;
             if row.is_empty() {
                 row.reserve_exact(self.size.clamp(1, 64));
             }

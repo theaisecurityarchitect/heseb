@@ -16,7 +16,7 @@ use crate::addr::{
 };
 use crate::color::Color;
 use crate::date;
-use crate::decode::{Cx, MAX_PROBLEMS, Problem, suggest};
+use crate::decode::{Cx, MAX_PROBLEMS, Problem, segment as esc, suggest};
 use crate::formula::ast::{
     AreaKind, Dialect, ErrKind, Expr, Printer, SheetRef, TableItem, TableRef,
 };
@@ -510,9 +510,9 @@ pub struct Plan {
     pub warnings: Vec<Problem>,
 }
 
-/// One step of a JSON Pointer for an object key.
-fn esc(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
+/// The entries of a map.
+fn pairs_of(m: &HashMap<u32, u32>) -> Vec<(u32, u32)> {
+    m.iter().map(|(k, v)| (*k, *v)).collect()
 }
 
 /// The length of a text as Excel counts it.
@@ -808,15 +808,20 @@ impl Builder<'_> {
         id
     }
 
+    /// The look `under` with `over` on top, if there is one already.
+    fn merged(&self, under: u32, over: u32) -> Option<u32> {
+        if over == 0 || under == over {
+            Some(under)
+        } else if under == 0 {
+            Some(over)
+        } else {
+            self.merges.get(&(under, over)).copied()
+        }
+    }
+
     /// The look `under` with `over` on top.
     fn merge(&mut self, under: u32, over: u32) -> u32 {
-        if over == 0 || under == over {
-            return under;
-        }
-        if under == 0 {
-            return over;
-        }
-        if let Some(&id) = self.merges.get(&(under, over)) {
+        if let Some(id) = self.merged(under, over) {
             return id;
         }
         let props = self.styles[under as usize].merged(&self.styles[over as usize]);
@@ -868,18 +873,35 @@ impl Builder<'_> {
         const MOST: usize = 200_000;
         let cross = |s: usize| self.row_style[s].len() * self.col_style[s].len();
         let all: usize = (0..self.sheets.len()).map(cross).sum();
-        // Every pair of looks may make a new one.
-        let mut pairs: HashSet<(u32, u32, u32)> = HashSet::new();
+        let mut empty: Vec<(usize, u32, u32)> = Vec::new();
+        // The looks this makes.
+        let mut new: HashSet<(u32, u32, u32)> = HashSet::new();
         if all <= MOST {
             for si in 0..self.sheets.len() {
-                for r in self.row_style[si].values() {
-                    let cols = self.col_style[si].values();
-                    pairs.extend(cols.map(|c| (self.sheet_style[si], *c, *r)));
+                let mut rows: Vec<(u32, u32)> = pairs_of(&self.row_style[si]);
+                let mut cols: Vec<(u32, u32)> = pairs_of(&self.col_style[si]);
+                // In a fixed order, so that the file is always the same.
+                rows.sort_unstable();
+                cols.sort_unstable();
+                let sheet = self.sheet_style[si];
+                for &(r, row) in &rows {
+                    for &(c, col) in &cols {
+                        if self.sheets[si].cells.get(&(r, c)).is_some() {
+                            continue;
+                        }
+                        empty.push((si, r, c));
+                        let under = self.merged(sheet, col);
+                        if under.is_none() {
+                            new.insert((sheet, col, 0));
+                        }
+                        if under.and_then(|u| self.merged(u, row)).is_none() {
+                            new.insert((sheet, col, row));
+                        }
+                    }
                 }
             }
         }
-        // Each is made in up to two steps.
-        if all > MOST || self.styles.len() + 2 * pairs.len() > self.limits.styles {
+        if all > MOST || self.styles.len() + new.len() > self.limits.styles {
             self.warn(
                 "",
                 format!("rows and columns with a look cross in more than {MOST} cells, or have too many looks; where these are empty they show the look of the row alone"),
@@ -887,28 +909,18 @@ impl Builder<'_> {
             );
             return;
         }
-        for si in 0..self.sheets.len() {
-            let mut rows: Vec<u32> = self.row_style[si].keys().copied().collect();
-            let mut cols: Vec<u32> = self.col_style[si].keys().copied().collect();
-            // In a fixed order, so that the file is always the same.
-            rows.sort_unstable();
-            cols.sort_unstable();
-            for &r in &rows {
-                let of_row = self.sheets[si].rows.get(&r).map_or(0, |r| r.style);
-                for &c in &cols {
-                    let style = self.context(si, r, c);
-                    let cells = &mut self.sheets[si].cells;
-                    if style != of_row && cells.get(&(r, c)).is_none() {
-                        cells.insert(
-                            (r, c),
-                            PlanCell {
-                                content: Content::Blank,
-                                style,
-                                extra: None,
-                            },
-                        );
-                    }
-                }
+        for (si, r, c) in empty {
+            let style = self.context(si, r, c);
+            let of_row = self.sheets[si].rows.get(&r).map_or(0, |r| r.style);
+            if style != of_row {
+                self.sheets[si].cells.insert(
+                    (r, c),
+                    PlanCell {
+                        content: Content::Blank,
+                        style,
+                        extra: None,
+                    },
+                );
             }
         }
     }
@@ -2681,8 +2693,12 @@ impl Builder<'_> {
                     .or_else(|| small.get(&c.field.to_lowercase()))
                     .copied();
                 if found.is_none() && c.formula.is_none() {
-                    let names: Vec<&str> = d.columns.iter().map(String::as_str).collect();
-                    let hint = suggest(&c.field, &names)
+                    let hint = (!self.cx.is_full())
+                        .then(|| {
+                            let names: Vec<&str> = d.columns.iter().map(String::as_str).collect();
+                            suggest(&c.field, &names)
+                        })
+                        .flatten()
                         .or_else(|| Some("name the column of the data with \"field\"".into()));
                     self.err(
                         &format!("{path}/columns/{ci}"),

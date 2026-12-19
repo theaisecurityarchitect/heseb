@@ -23,7 +23,7 @@ use serde_json::{Value as Json, json};
 use crate::addr::{CellRef, Range};
 use crate::book::{Book, BookKind, CellIx, CellKind, FormulaKind, ReadLimits, SheetIndex};
 use crate::build::shift;
-use crate::decode::{Cx, Decode, Defs, decode_object, suggest};
+use crate::decode::{Cx, Decode, Defs, decode_object, segment as esc, suggest};
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
 use crate::formula::check::{check, sound};
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
@@ -260,10 +260,6 @@ struct Source {
 }
 
 type Key = (usize, u32, u32);
-
-fn esc(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
-}
 
 fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
