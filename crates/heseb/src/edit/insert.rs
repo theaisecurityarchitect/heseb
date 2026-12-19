@@ -13,7 +13,7 @@ use super::{Body, Key, MAX_NEW_BYTES, MAX_NODES, MAX_WORK, SetOp, Work, shared_f
 use crate::addr::{CellRef, MAX_ROWS, Range};
 use crate::book::{CellIx, FormulaKind, SheetData, SheetIndex, relationships};
 use crate::formula::ast::{Area, AreaKind, Expr, SheetRef};
-use crate::formula::parse;
+use crate::formula::parse::parse_stored;
 use crate::xml::{attr, local, unescape};
 
 /// The rows put in, for each sheet.
@@ -929,7 +929,7 @@ impl Work<'_, '_> {
         let follow = Follow::inserting(ins, self.work);
         let names = self.book.names.iter().any(|n| {
             let text = n.refers.trim();
-            parse(text.strip_prefix('=').unwrap_or(text))
+            parse_stored(text.strip_prefix('=').unwrap_or(text))
                 .map_or(true, |e| ins.stirs(&e, n.scope, false))
         });
         let mut stirred: HashSet<Key> = HashSet::new();

@@ -10,8 +10,12 @@ use super::functions::{self, Kind};
 use super::value::{AreaRef, Array, Lambda, Value, compare, general, parse_number};
 use crate::addr::{CellRef, Range};
 
-/// How deep names and `LAMBDA` calls may nest.
-const MAX_CALL_DEPTH: u32 = 48;
+/// How many expressions may be under way inside each other, through functions,
+/// names and calls of `LAMBDA`. Each takes stack.
+const MAX_FRAMES: u32 = 256;
+/// What a call of a `LAMBDA` counts on top, because more of Heseb's own
+/// functions lie between its expressions.
+const CALL_FRAMES: u32 = 2;
 /// Stands behind a parameter that was left out. No name is written so.
 const LEFT_OUT: &str = "?";
 
@@ -26,7 +30,7 @@ pub struct Cx<'e> {
     /// The table the formula stands in.
     pub table: Option<u32>,
     scope: Vec<(String, Value)>,
-    depth: u32,
+    frames: u32,
 }
 
 impl<'e> Cx<'e> {
@@ -38,7 +42,7 @@ impl<'e> Cx<'e> {
             cell,
             table,
             scope: Vec::new(),
-            depth: 0,
+            frames: 0,
         }
     }
 
@@ -56,6 +60,18 @@ impl<'e> Cx<'e> {
     /// Calculates an expression. References stay references.
     pub fn eval(&mut self, e: &Expr) -> R<Value> {
         self.eng.tick(1)?;
+        if self.frames >= MAX_FRAMES {
+            return Err(Stop::Unknown(
+                "the formula goes deeper into itself than Heseb follows".into(),
+            ));
+        }
+        self.frames += 1;
+        let out = self.eval_inside(e);
+        self.frames -= 1;
+        out
+    }
+
+    fn eval_inside(&mut self, e: &Expr) -> R<Value> {
         match e {
             Expr::Num(n) => Ok(Value::Num(*n)),
             Expr::Str(s) => Ok(Value::text(s)),
@@ -69,56 +85,9 @@ impl<'e> Cx<'e> {
                 Err(e) => Value::Err(e),
             }),
             Expr::Name(n) => self.eval_name(n),
-            Expr::Array(rows) => {
-                let cols = rows.first().map_or(0, Vec::len);
-                let mut data = Vec::with_capacity(rows.len() * cols);
-                for row in rows {
-                    for v in row {
-                        data.push(match v {
-                            Expr::Num(n) => Value::Num(*n),
-                            Expr::Str(s) => Value::text(s),
-                            Expr::Bool(b) => Value::Bool(*b),
-                            Expr::Error(k) => Value::Err(*k),
-                            _ => Value::Err(ErrKind::Value),
-                        });
-                    }
-                }
-                Ok(Value::Array(Arc::new(Array {
-                    rows: rows.len().max(1),
-                    cols: cols.max(1),
-                    data,
-                })))
-            }
-            Expr::Unary(..) => {
-                // So do chains such as 5%%%.
-                let mut ops = Vec::new();
-                let mut cur = e;
-                while let Expr::Unary(op, a) = cur {
-                    ops.push(*op);
-                    cur = a;
-                }
-                let mut v = self.eval(cur)?;
-                for op in ops.into_iter().rev() {
-                    self.eng.tick(1)?;
-                    v = self.unary(op, v)?;
-                }
-                Ok(v)
-            }
-            Expr::Binary(..) => {
-                // Chains lean to the left; walk that side in a loop.
-                let mut spine = Vec::new();
-                let mut cur = e;
-                while let Expr::Binary(op, a, b) = cur {
-                    spine.push((*op, &**b));
-                    cur = a;
-                }
-                let mut acc = self.eval(cur)?;
-                for (op, b) in spine.into_iter().rev() {
-                    let rhs = self.eval(b)?;
-                    acc = self.binary(op, acc, rhs)?;
-                }
-                Ok(acc)
-            }
+            Expr::Array(rows) => constants(rows),
+            Expr::Unary(..) => self.unaries(e),
+            Expr::Binary(..) => self.binaries(e),
             Expr::Call(name, args) => self.call(name, args),
             Expr::Apply(f, args) => {
                 let f = self.eval(f)?;
@@ -131,6 +100,40 @@ impl<'e> Cx<'e> {
             }))),
             Expr::Optional(_) => Ok(Value::Err(ErrKind::Name)),
         }
+    }
+
+    /// Operators with one operand, as many as stand together.
+    fn unaries(&mut self, e: &Expr) -> R<Value> {
+        // So do chains such as 5%%%.
+        let mut ops = Vec::new();
+        let mut cur = e;
+        while let Expr::Unary(op, a) = cur {
+            ops.push(*op);
+            cur = a;
+        }
+        let mut v = self.eval(cur)?;
+        for op in ops.into_iter().rev() {
+            self.eng.tick(1)?;
+            v = self.unary(op, v)?;
+        }
+        Ok(v)
+    }
+
+    /// A chain of operators with two operands.
+    fn binaries(&mut self, e: &Expr) -> R<Value> {
+        // Chains lean to the left; walk that side in a loop.
+        let mut spine = Vec::new();
+        let mut cur = e;
+        while let Expr::Binary(op, a, b) = cur {
+            spine.push((*op, &**b));
+            cur = a;
+        }
+        let mut acc = self.eval(cur)?;
+        for (op, b) in spine.into_iter().rev() {
+            let rhs = self.eval(b)?;
+            acc = self.binary(op, acc, rhs)?;
+        }
+        Ok(acc)
     }
 
     fn eval_name(&mut self, n: &str) -> R<Value> {
@@ -150,17 +153,12 @@ impl<'e> Cx<'e> {
                 "Heseb cannot tell what the name {n} stands for"
             )));
         }
-        if self.depth >= MAX_CALL_DEPTH {
-            return Ok(Value::Err(ErrKind::Name));
-        }
         let expr = Arc::clone(&def.expr);
         // A name of another sheet reads its own sheet where it names none.
         let home = def.scope.unwrap_or(self.sheet);
         let saved_scope = std::mem::take(&mut self.scope);
         let saved_sheet = std::mem::replace(&mut self.sheet, home);
-        self.depth += 1;
         let out = self.eval(&expr);
-        self.depth -= 1;
         self.sheet = saved_sheet;
         self.scope = saved_scope;
         out
@@ -524,16 +522,6 @@ impl<'e> Cx<'e> {
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> R<Value> {
-        // A name bound to a LAMBDA, called like a function.
-        if let Some((_, v)) = self
-            .scope
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        {
-            let v = v.clone();
-            return self.call_value(&v, args);
-        }
         let Some(def) = functions::lookup(name) else {
             if self.eng.name(name, self.sheet).is_some() {
                 let v = self.eval_name(name)?;
@@ -584,32 +572,7 @@ impl<'e> Cx<'e> {
                 if !lifted {
                     self.apply(f, lift, pass_errors, &vals)
                 } else {
-                    let refs: Vec<&Value> = vals
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| lift >> (*i).min(31) & 1 == 1)
-                        .map(|(_, v)| v)
-                        .collect();
-                    let (rows, cols) = shape(&refs);
-                    self.eng.tick((rows * cols) as u64)?;
-                    let mut data = Vec::with_capacity(rows * cols);
-                    let mut one = vals.clone();
-                    for r in 0..rows {
-                        for c in 0..cols {
-                            for (i, v) in vals.iter().enumerate() {
-                                if lift >> i.min(31) & 1 == 1 {
-                                    one[i] = at(v, r, c);
-                                }
-                            }
-                            let v = self.apply(f, lift, pass_errors, &one)?;
-                            data.push(match v {
-                                Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
-                                Value::Ref(_) | Value::Refs(_) => self.scalar(&v)?,
-                                other => other,
-                            });
-                        }
-                    }
-                    Ok(Value::Array(Arc::new(Array { rows, cols, data })))
+                    self.lifted(f, lift, pass_errors, &vals)
                 }
             }
         };
@@ -617,6 +580,42 @@ impl<'e> Cx<'e> {
             Err(Stop::Err(e)) => Ok(Value::Err(e)),
             other => other,
         }
+    }
+
+    /// Calls a function for each value of the arguments that take one.
+    fn lifted(
+        &mut self,
+        f: functions::Func,
+        lift: u32,
+        pass_errors: bool,
+        vals: &[Value],
+    ) -> R<Value> {
+        let refs: Vec<&Value> = vals
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| lift >> (*i).min(31) & 1 == 1)
+            .map(|(_, v)| v)
+            .collect();
+        let (rows, cols) = shape(&refs);
+        self.eng.tick((rows * cols) as u64)?;
+        let mut data = Vec::with_capacity(rows * cols);
+        let mut one = vals.to_vec();
+        for r in 0..rows {
+            for c in 0..cols {
+                for (i, v) in vals.iter().enumerate() {
+                    if lift >> i.min(31) & 1 == 1 {
+                        one[i] = at(v, r, c);
+                    }
+                }
+                let v = self.apply(f, lift, pass_errors, &one)?;
+                data.push(match v {
+                    Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
+                    Value::Ref(_) | Value::Refs(_) => self.scalar(&v)?,
+                    other => other,
+                });
+            }
+        }
+        Ok(Value::Array(Arc::new(Array { rows, cols, data })))
     }
 
     fn apply(
@@ -681,9 +680,7 @@ impl<'e> Cx<'e> {
         if args.len() > l.params.len() || l.params[args.len()..].iter().any(|p| !p.1) {
             return Ok(Value::Err(ErrKind::Value));
         }
-        if self.depth >= MAX_CALL_DEPTH {
-            return Ok(Value::Err(ErrKind::Num));
-        }
+        self.eng.tick(8 * l.scope.len() as u64 + 1)?;
         let mut scope = l.scope.clone();
         let mut args = args.into_iter();
         for (p, _) in &l.params {
@@ -697,9 +694,9 @@ impl<'e> Cx<'e> {
             }
         }
         let saved = std::mem::replace(&mut self.scope, scope);
-        self.depth += 1;
+        self.frames += CALL_FRAMES;
         let out = self.eval(&l.body);
-        self.depth -= 1;
+        self.frames -= CALL_FRAMES;
         self.scope = saved;
         match out {
             Err(Stop::Err(e)) => Ok(Value::Err(e)),
@@ -708,167 +705,16 @@ impl<'e> Cx<'e> {
     }
 
     /// Functions that do not calculate all their arguments, or that bind names.
+    /// Each has its own code: what they need all together would lie on the
+    /// stack once for every function around another.
     fn special(&mut self, name: &str, args: &[Expr]) -> R<Value> {
         match name {
-            "IF" => {
-                let cond = self.eval(&args[0])?;
-                let cond = self.deref(cond)?;
-                if let Value::Array(c) = &cond {
-                    let yes = match args.get(1) {
-                        Some(a) => {
-                            let v = self.eval(a)?;
-                            self.deref(v)?
-                        }
-                        None => Value::Bool(true),
-                    };
-                    let no = match args.get(2) {
-                        Some(a) => {
-                            let v = self.eval(a)?;
-                            self.deref(v)?
-                        }
-                        None => Value::Bool(false),
-                    };
-                    let (rows, cols) = shape(&[&cond, &yes, &no]);
-                    self.eng.tick((rows * cols) as u64)?;
-                    let mut data = Vec::with_capacity(rows * cols);
-                    for r in 0..rows {
-                        for col in 0..cols {
-                            data.push(match to_bool(&c.get_broadcast(r, col)) {
-                                Ok(true) => zero_if_empty(at(&yes, r, col)),
-                                Ok(false) => zero_if_empty(at(&no, r, col)),
-                                Err(e) => Value::Err(e),
-                            });
-                        }
-                    }
-                    return Ok(Value::Array(Arc::new(Array { rows, cols, data })));
-                }
-                match to_bool(&cond) {
-                    Err(e) => Ok(Value::Err(e)),
-                    Ok(true) => match args.get(1) {
-                        Some(a) => self.eval(a),
-                        None => Ok(Value::Bool(true)),
-                    },
-                    Ok(false) => match args.get(2) {
-                        Some(a) => self.eval(a),
-                        None => Ok(Value::Bool(false)),
-                    },
-                }
-            }
-            "IFS" => {
-                if args.len() % 2 != 0 {
-                    return Ok(Value::Err(ErrKind::Value));
-                }
-                for pair in args.chunks(2) {
-                    let c = self.eval(&pair[0])?;
-                    match to_bool(&self.scalar(&c)?) {
-                        Err(e) => return Ok(Value::Err(e)),
-                        Ok(true) => return self.eval(&pair[1]),
-                        Ok(false) => {}
-                    }
-                }
-                Ok(Value::Err(ErrKind::NA))
-            }
-            "IFERROR" | "IFNA" => {
-                let v = match self.eval(&args[0]) {
-                    Err(Stop::Err(e)) => Value::Err(e),
-                    other => other?,
-                };
-                let v = self.deref(v)?;
-                let caught = |v: &Value| match v {
-                    Value::Err(e) => name == "IFERROR" || *e == ErrKind::NA,
-                    _ => false,
-                };
-                match &v {
-                    Value::Array(a) => {
-                        if !a.data.iter().any(caught) {
-                            return Ok(v);
-                        }
-                        let alt = self.eval(&args[1])?;
-                        let alt = self.deref(alt)?;
-                        let data = a
-                            .data
-                            .iter()
-                            .enumerate()
-                            .map(|(i, x)| {
-                                if caught(x) {
-                                    at(&alt, i / a.cols, i % a.cols)
-                                } else {
-                                    x.clone()
-                                }
-                            })
-                            .collect();
-                        Ok(Value::Array(Arc::new(Array {
-                            rows: a.rows,
-                            cols: a.cols,
-                            data,
-                        })))
-                    }
-                    x if caught(x) => self.eval(&args[1]),
-                    _ => Ok(v),
-                }
-            }
-            "CHOOSE" => {
-                let i = self.eval(&args[0])?;
-                let i = match to_num(&self.scalar(&i)?) {
-                    Ok(n) => n.trunc(),
-                    Err(e) => return Ok(Value::Err(e)),
-                };
-                if i < 1.0 || i as usize >= args.len() {
-                    return Ok(Value::Err(ErrKind::Value));
-                }
-                self.eval(&args[i as usize])
-            }
-            "SWITCH" => {
-                let v = self.eval(&args[0])?;
-                let v = self.scalar(&v)?;
-                if v.is_err() {
-                    return Ok(v);
-                }
-                let rest = &args[1..];
-                let mut i = 0;
-                while i + 1 < rest.len() {
-                    let k = self.eval(&rest[i])?;
-                    let k = self.scalar(&k)?;
-                    if k.is_err() {
-                        return Ok(k);
-                    }
-                    if compare(&v, &k) == Ordering::Equal && same_kind(&v, &k) {
-                        return self.eval(&rest[i + 1]);
-                    }
-                    i += 2;
-                }
-                if rest.len() % 2 == 1 {
-                    self.eval(&rest[rest.len() - 1])
-                } else {
-                    Ok(Value::Err(ErrKind::NA))
-                }
-            }
-            "LET" => {
-                if args.len() % 2 == 0 {
-                    return Ok(Value::Err(ErrKind::Value));
-                }
-                let before = self.scope.len();
-                let mut i = 0;
-                while i + 1 < args.len() {
-                    let Expr::Name(n) = &args[i] else {
-                        self.scope.truncate(before);
-                        return Ok(Value::Err(ErrKind::Value));
-                    };
-                    let v = match self.eval(&args[i + 1]) {
-                        Ok(v) => v,
-                        Err(Stop::Err(e)) => Value::Err(e),
-                        Err(stop) => {
-                            self.scope.truncate(before);
-                            return Err(stop);
-                        }
-                    };
-                    self.scope.push((n.clone(), v));
-                    i += 2;
-                }
-                let out = self.eval(&args[args.len() - 1]);
-                self.scope.truncate(before);
-                out
-            }
+            "IF" => self.call_if(args),
+            "IFS" => self.call_ifs(args),
+            "IFERROR" | "IFNA" => self.call_iferror(name, args),
+            "CHOOSE" => self.call_choose(args),
+            "SWITCH" => self.call_switch(args),
+            "LET" => self.call_let(args),
             "ISOMITTED" => Ok(Value::Bool(match &args[0] {
                 Expr::Name(n) => self
                     .scope
@@ -878,23 +724,200 @@ impl<'e> Cx<'e> {
                     .is_some_and(|(k, _)| k == LEFT_OUT),
                 _ => false,
             })),
-            "LAMBDA" => {
-                let mut params = Vec::new();
-                for p in &args[..args.len() - 1] {
-                    params.push(match p {
-                        Expr::Name(n) => (n.clone(), false),
-                        Expr::Optional(n) => (n.clone(), true),
-                        _ => return Ok(Value::Err(ErrKind::Value)),
-                    });
-                }
-                Ok(Value::Lambda(Arc::new(Lambda {
-                    params,
-                    body: Arc::new(args[args.len() - 1].clone()),
-                    scope: self.scope.clone(),
-                })))
-            }
+            "LAMBDA" => self.call_lambda(args),
             _ => Ok(Value::Err(ErrKind::Name)),
         }
+    }
+
+    /// `IF`, for one condition or for many.
+    fn call_if(&mut self, args: &[Expr]) -> R<Value> {
+        let cond = self.eval(&args[0])?;
+        let cond = self.deref(cond)?;
+        if let Value::Array(c) = &cond {
+            let yes = match args.get(1) {
+                Some(a) => {
+                    let v = self.eval(a)?;
+                    self.deref(v)?
+                }
+                None => Value::Bool(true),
+            };
+            let no = match args.get(2) {
+                Some(a) => {
+                    let v = self.eval(a)?;
+                    self.deref(v)?
+                }
+                None => Value::Bool(false),
+            };
+            let (rows, cols) = shape(&[&cond, &yes, &no]);
+            self.eng.tick((rows * cols) as u64)?;
+            let mut data = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                for col in 0..cols {
+                    data.push(match to_bool(&c.get_broadcast(r, col)) {
+                        Ok(true) => zero_if_empty(at(&yes, r, col)),
+                        Ok(false) => zero_if_empty(at(&no, r, col)),
+                        Err(e) => Value::Err(e),
+                    });
+                }
+            }
+            return Ok(Value::Array(Arc::new(Array { rows, cols, data })));
+        }
+        match to_bool(&cond) {
+            Err(e) => Ok(Value::Err(e)),
+            Ok(true) => match args.get(1) {
+                Some(a) => self.eval(a),
+                None => Ok(Value::Bool(true)),
+            },
+            Ok(false) => match args.get(2) {
+                Some(a) => self.eval(a),
+                None => Ok(Value::Bool(false)),
+            },
+        }
+    }
+
+    /// `IFS`: the value behind the first condition that holds.
+    fn call_ifs(&mut self, args: &[Expr]) -> R<Value> {
+        if args.len() % 2 != 0 {
+            return Ok(Value::Err(ErrKind::Value));
+        }
+        for pair in args.chunks(2) {
+            let c = self.eval(&pair[0])?;
+            match to_bool(&self.scalar(&c)?) {
+                Err(e) => return Ok(Value::Err(e)),
+                Ok(true) => return self.eval(&pair[1]),
+                Ok(false) => {}
+            }
+        }
+        Ok(Value::Err(ErrKind::NA))
+    }
+
+    /// `IFERROR` and `IFNA`.
+    fn call_iferror(&mut self, name: &str, args: &[Expr]) -> R<Value> {
+        let v = match self.eval(&args[0]) {
+            Err(Stop::Err(e)) => Value::Err(e),
+            other => other?,
+        };
+        let v = self.deref(v)?;
+        let caught = |v: &Value| match v {
+            Value::Err(e) => name == "IFERROR" || *e == ErrKind::NA,
+            _ => false,
+        };
+        match &v {
+            Value::Array(a) => {
+                if !a.data.iter().any(caught) {
+                    return Ok(v);
+                }
+                let alt = self.eval(&args[1])?;
+                let alt = self.deref(alt)?;
+                let data = a
+                    .data
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        if caught(x) {
+                            at(&alt, i / a.cols, i % a.cols)
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect();
+                Ok(Value::Array(Arc::new(Array {
+                    rows: a.rows,
+                    cols: a.cols,
+                    data,
+                })))
+            }
+            x if caught(x) => self.eval(&args[1]),
+            _ => Ok(v),
+        }
+    }
+
+    /// `CHOOSE`: the value at a place.
+    fn call_choose(&mut self, args: &[Expr]) -> R<Value> {
+        let i = self.eval(&args[0])?;
+        let i = match to_num(&self.scalar(&i)?) {
+            Ok(n) => n.trunc(),
+            Err(e) => return Ok(Value::Err(e)),
+        };
+        if i < 1.0 || i as usize >= args.len() {
+            return Ok(Value::Err(ErrKind::Value));
+        }
+        self.eval(&args[i as usize])
+    }
+
+    /// `SWITCH`: the value behind the one that equals the first.
+    fn call_switch(&mut self, args: &[Expr]) -> R<Value> {
+        let v = self.eval(&args[0])?;
+        let v = self.scalar(&v)?;
+        if v.is_err() {
+            return Ok(v);
+        }
+        let rest = &args[1..];
+        let mut i = 0;
+        while i + 1 < rest.len() {
+            let k = self.eval(&rest[i])?;
+            let k = self.scalar(&k)?;
+            if k.is_err() {
+                return Ok(k);
+            }
+            if compare(&v, &k) == Ordering::Equal && same_kind(&v, &k) {
+                return self.eval(&rest[i + 1]);
+            }
+            i += 2;
+        }
+        if rest.len() % 2 == 1 {
+            self.eval(&rest[rest.len() - 1])
+        } else {
+            Ok(Value::Err(ErrKind::NA))
+        }
+    }
+
+    /// `LET`: names for values, and what is calculated with them.
+    fn call_let(&mut self, args: &[Expr]) -> R<Value> {
+        if args.len() % 2 == 0 {
+            return Ok(Value::Err(ErrKind::Value));
+        }
+        let before = self.scope.len();
+        let mut i = 0;
+        while i + 1 < args.len() {
+            let Expr::Name(n) = &args[i] else {
+                self.scope.truncate(before);
+                return Ok(Value::Err(ErrKind::Value));
+            };
+            let v = match self.eval(&args[i + 1]) {
+                Ok(v) => v,
+                Err(Stop::Err(e)) => Value::Err(e),
+                Err(stop) => {
+                    self.scope.truncate(before);
+                    return Err(stop);
+                }
+            };
+            self.scope.push((n.clone(), v));
+            i += 2;
+        }
+        let out = self.eval(&args[args.len() - 1]);
+        self.scope.truncate(before);
+        out
+    }
+
+    /// `LAMBDA`: a function, with the names around it as they are now.
+    fn call_lambda(&mut self, args: &[Expr]) -> R<Value> {
+        let mut params = Vec::new();
+        for p in &args[..args.len() - 1] {
+            params.push(match p {
+                Expr::Name(n) => (n.clone(), false),
+                Expr::Optional(n) => (n.clone(), true),
+                _ => return Ok(Value::Err(ErrKind::Value)),
+            });
+        }
+        let mut parts = 0;
+        args[args.len() - 1].walk(|_| parts += 1);
+        self.eng.tick(parts + 8 * self.scope.len() as u64)?;
+        Ok(Value::Lambda(Arc::new(Lambda {
+            params,
+            body: Arc::new(args[args.len() - 1].clone()),
+            scope: self.scope.clone(),
+        })))
     }
 
     /// Whether a formula may read cells it does not name outright, through
@@ -1281,6 +1304,9 @@ impl Engine {
                         }
                     }
                 },
+                Expr::Apply(f, args) if matches!(**f, Expr::Name(_)) => {
+                    stack.extend(args.iter().map(|a| (a, false)));
+                }
                 // Nobody looks into what is called.
                 Expr::Apply(..) => return true,
                 Expr::Num(_)
@@ -1319,6 +1345,28 @@ pub fn at(v: &Value, r: usize, c: usize) -> Value {
         Value::Array(a) => a.get_broadcast(r, c),
         other => other.clone(),
     }
+}
+
+/// A constant array.
+fn constants(rows: &[Vec<Expr>]) -> R<Value> {
+    let cols = rows.first().map_or(0, Vec::len);
+    let mut data = Vec::with_capacity(rows.len() * cols);
+    for row in rows {
+        for v in row {
+            data.push(match v {
+                Expr::Num(n) => Value::Num(*n),
+                Expr::Str(s) => Value::text(s),
+                Expr::Bool(b) => Value::Bool(*b),
+                Expr::Error(k) => Value::Err(*k),
+                _ => Value::Err(ErrKind::Value),
+            });
+        }
+    }
+    Ok(Value::Array(Arc::new(Array {
+        rows: rows.len().max(1),
+        cols: cols.max(1),
+        data,
+    })))
 }
 
 fn zero_if_empty(v: Value) -> Value {

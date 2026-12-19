@@ -21,9 +21,10 @@ use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
 use crate::book::{CellIx, FormulaKind, SheetIndex, relationships};
 use crate::date;
 use crate::decode::suggest;
+use crate::formula::Value;
 use crate::formula::ast::{Area, AreaKind, Dialect, Expr, Printer, Ref, SheetRef};
 use crate::formula::functions::file_prefix;
-use crate::formula::{Value, parse};
+use crate::formula::parse::parse_stored;
 use crate::steps::Steps;
 use crate::xml::{Reader, Token, attr, local, unescape};
 
@@ -793,7 +794,7 @@ impl<'g> Follow<'g> {
             self.count(|c| c.unread += 1);
             return None;
         }
-        match parse(body) {
+        match parse_stored(body) {
             Ok(e) => self.expr(&e, home, print, spot).map(|e| printed(&e)),
             Err(_) => {
                 self.count(|c| c.unread += 1);
@@ -1785,7 +1786,7 @@ impl Work<'_, '_> {
                     })
                 });
                 formulas.push(of_cell.or_else(|| {
-                    let e = parse(calculated.as_deref()?.trim_start_matches('=')).ok()?;
+                    let e = parse_stored(calculated.as_deref()?.trim_start_matches('=')).ok()?;
                     // One that names cells by their place says nothing
                     // about which row it was written for.
                     fixed(&e).then(|| Carried {
@@ -2472,7 +2473,7 @@ pub(super) fn formula_of(
                 i64::from(c.col) - i64::from(at.col),
             )
         }
-        _ => parse(&f.text).ok(),
+        _ => parse_stored(&f.text).ok(),
     }
 }
 

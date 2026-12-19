@@ -2193,3 +2193,22 @@ fn a_run_that_begins_in_a_new_row_keeps_its_start() {
         }
     }
 }
+
+#[test]
+fn calls_of_named_functions_keep_their_mark() {
+    let rows = concat!(
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.f(A3))</f><v>6</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row>"#
+    );
+    let done = change(
+        &with_data(rows, ""),
+        r#"{ "heseb": 1, "data": { "l": [1, 2] }, "rows": { "Data": [{ "at": 2, "in": "l", "as": "i" }] } }"#,
+    );
+    let s = text(&unzip(&done.xlsx), "xl/worksheets/sheet2.xml");
+    assert!(
+        cell(&s, "B1").contains(
+            "<f>_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2),_xlpm.f(A4))</f><v>6</v>"
+        ),
+        "{s}"
+    );
+}

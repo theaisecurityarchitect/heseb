@@ -2488,3 +2488,29 @@ fn looks_that_fit_meet() {
     assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
     assert_eq!(plan.sheets[0].cells.iter().count(), 45 * 50);
 }
+
+#[test]
+fn names_may_use_each_other_in_any_order() {
+    let p = render(
+        r#"{ "heseb": 1,
+            "names": { "Alpha": "=Zeta*2", "Zeta": "=21", "Fact": "=LAMBDA(n,IF(n<2,1,n*Fact(n-1)))" },
+            "sheets": [{ "name": "S", "rows": [[{ "formula": "=Alpha" }, { "formula": "=Fact(5)" }]] }] }"#,
+    );
+    let s = &p["xl/worksheets/sheet1.xml"];
+    assert!(cell(s, "A1").contains("<v>42</v>"), "{s}");
+    assert!(cell(s, "B1").contains("<v>120</v>"), "{s}");
+    for names in [
+        r#""One": "=Two+1", "Two": "=One+1""#,
+        r#""One": "=One+1""#,
+        r#""One": "=LAMBDA(x,x)(One)""#,
+    ] {
+        let json = format!(
+            r#"{{ "heseb": 1, "names": {{ {names} }}, "sheets": [{{ "name": "S", "rows": [[1]] }}] }}"#
+        );
+        let Err(e) = heseb::render(&json, &Limits::default()) else {
+            panic!("{names}");
+        };
+        let got = e.to_string();
+        assert_eq!(got.matches("refers to itself").count(), 1, "{got}");
+    }
+}

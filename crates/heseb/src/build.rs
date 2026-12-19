@@ -23,6 +23,7 @@ use crate::formula::ast::{
 use crate::formula::check::check;
 use crate::formula::engine::{DEFAULT_MAX_STEPS, Engine, Outcome, TableInfo};
 use crate::formula::functions::file_prefix;
+use crate::formula::parse::parse_with;
 use crate::formula::{Value, parse};
 use crate::model::{
     Axis, AxisSide, Cell, CellSpec, Chart, ChartKind, ColumnSpec, Columns, DataSet, Freeze, Hidden,
@@ -986,7 +987,9 @@ impl Builder<'_> {
             self.err(path, "the formula is empty", None);
             return None;
         }
-        match parse(body) {
+        // `N` alone is the function only where no name is called so.
+        let is_name = |n: &str| self.wb.names.keys().any(|k| k.eq_ignore_ascii_case(n));
+        match parse_with(body, &is_name) {
             Ok(e) => Some(e),
             Err(e) => {
                 let shown: String = body.chars().take(80).collect();
@@ -3083,6 +3086,15 @@ impl Builder<'_> {
             );
             return;
         }
+        // A name may use any other, so all are known before one is checked.
+        struct Read<'n> {
+            name: &'n String,
+            path: String,
+            scope: Option<u32>,
+            comment: Option<String>,
+            expr: Arc<Expr>,
+        }
+        let mut read: Vec<Read> = Vec::new();
         for (name, def) in &wb.names {
             let path = format!("/names/{}", esc(name));
             if let Err(msg) = check_name(name) {
@@ -3160,16 +3172,69 @@ impl Builder<'_> {
                 None => None,
             };
             let expr = Arc::new(expr);
-            let findings = check(
-                &expr,
-                &self.eng,
-                scope.unwrap_or(0),
-                CellRef::new(0, 0),
-                None,
-            );
-            for f in findings {
-                self.err(&path, f.message, f.hint);
+            self.eng.define_name(name, scope, Arc::clone(&expr));
+            read.push(Read {
+                name,
+                path,
+                scope,
+                comment,
+                expr,
+            });
+        }
+        let home = |scope: Option<u32>| scope.unwrap_or(0);
+        for n in &read {
+            let at = CellRef::new(0, 0);
+            for f in check(&n.expr, &self.eng, home(n.scope), at, None) {
+                self.err(&n.path, f.message, f.hint);
             }
+        }
+        // Which names each one needs to have a value at all. A LAMBDA needs
+        // none until it is called, so it may call itself.
+        let places: HashMap<*const Expr, usize> = read
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (Arc::as_ptr(&n.expr), i))
+            .collect();
+        let needs: Vec<Vec<usize>> = read
+            .iter()
+            .map(|n| {
+                let mut out = Vec::new();
+                let mut stack: Vec<&Expr> = vec![&n.expr];
+                while let Some(e) = stack.pop() {
+                    match e {
+                        Expr::Name(w) => out.extend(
+                            self.eng
+                                .name(w, home(n.scope))
+                                .and_then(|d| places.get(&Arc::as_ptr(&d.expr)).copied()),
+                        ),
+                        Expr::Unary(_, a) | Expr::Paren(a) => stack.push(a),
+                        Expr::Binary(_, a, b) => stack.extend([&**a, &**b]),
+                        Expr::Call(f, args) if f != "LAMBDA" => stack.extend(args),
+                        Expr::Apply(f, args) => {
+                            stack.push(f);
+                            stack.extend(args);
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            })
+            .collect();
+        for i in circles(&needs) {
+            self.err(
+                &read[i].path,
+                format!("the name \"{}\" refers to itself", read[i].name),
+                Some("only a LAMBDA may call itself".into()),
+            );
+        }
+        for Read {
+            name,
+            scope,
+            comment,
+            expr,
+            ..
+        } in read
+        {
             let printer = Printer {
                 dialect: Dialect::File,
                 this_table: None,
@@ -3181,7 +3246,6 @@ impl Builder<'_> {
                 formula: printer.print(&expr),
                 comment,
             });
-            self.eng.define_name(name, scope, expr);
         }
     }
 
@@ -4325,6 +4389,41 @@ pub fn text_width(s: &str) -> f64 {
             _ => 1.1,
         })
         .sum()
+}
+
+/// The places at which a chain of needs comes back to itself, each circle
+/// once.
+fn circles(needs: &[Vec<usize>]) -> Vec<usize> {
+    let mut out = Vec::new();
+    // 0: not seen, 1: on the way, 2: done, 3: on the way and told.
+    let mut state = vec![0u8; needs.len()];
+    for start in 0..needs.len() {
+        if state[start] != 0 {
+            continue;
+        }
+        state[start] = 1;
+        let mut way = vec![(start, 0)];
+        while let Some((at, next)) = way.last_mut() {
+            let (here, step) = (*at, *next);
+            *next += 1;
+            match needs[here].get(step) {
+                Some(&to) if state[to] == 0 => {
+                    state[to] = 1;
+                    way.push((to, 0));
+                }
+                Some(&to) if state[to] == 1 => {
+                    state[to] = 3;
+                    out.push(to);
+                }
+                Some(_) => {}
+                None => {
+                    state[here] = 2;
+                    way.pop();
+                }
+            }
+        }
+    }
+    out
 }
 
 fn ellipsis(s: &str, max: usize) -> String {

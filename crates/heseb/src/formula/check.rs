@@ -199,9 +199,6 @@ fn look(
             None,
         )),
         Expr::Call(name, args) => {
-            if is_bound(name) {
-                return;
-            }
             let Some(def) = functions::lookup(name) else {
                 if let Some(def) = eng.name(name, sheet) {
                     if !def.known && !hints {
@@ -211,6 +208,13 @@ fn look(
                 }
                 if !hints {
                     out.push(finding(String::new(), None));
+                    return;
+                }
+                if is_bound(name) {
+                    out.push(finding(
+                        format!("{} has no value yet where it is called", name.to_lowercase()),
+                        Some("a name in LET does not see itself; for a function that calls itself put the LAMBDA under \"names\"".into()),
+                    ));
                     return;
                 }
                 let names = functions::names();
@@ -253,8 +257,15 @@ fn look(
                         if !matches!(p, Expr::Name(_) | Expr::Optional(_)) {
                             out.push(finding(
                                 "in LAMBDA, each argument but the last is a name that is not a cell reference".into(),
-                                Some("write LAMBDA(x,x+1), and [x] for one that may be left out".into()),
+                                Some("write LAMBDA(x,x+1), and [x] for one that may be left out; a parameter has no point in its name".into()),
                             ));
+                        } else if let (true, Expr::Name(p)) = (hints, p) {
+                            if p.contains('.') {
+                                out.push(finding(
+                                    format!("\"{p}\" cannot be a parameter of LAMBDA: Excel takes no point in its name"),
+                                    Some(format!("write {}", p.replace('.', "_"))),
+                                ));
+                            }
                         }
                     }
                 }

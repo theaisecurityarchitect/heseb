@@ -651,7 +651,7 @@ fn lambdas_in_the_form_of_a_file() {
         ),
         (
             "LET(sum,LAMBDA(v,v*10),MAP(A1:A2,sum))",
-            "_xlfn.LET(_xlpm.sum,_xlfn.LAMBDA(_xlpm.v,_xlpm.v*10),_xlfn.MAP(A1:A2,_xlpm.SUM))",
+            "_xlfn.LET(_xlpm.sum,_xlfn.LAMBDA(_xlpm.v,_xlpm.v*10),_xlfn.MAP(A1:A2,_xlpm.sum))",
         ),
     ] {
         let e = parse(shown).unwrap();
@@ -668,4 +668,108 @@ fn lambdas_in_the_form_of_a_file() {
     // Calls in a row have an end, and what is no function is not called.
     assert!(parse(&format!("LAMBDA(x,x){}", "(1)".repeat(65))).is_err());
     assert!(parse("SUM(A1)(5)").is_err());
+}
+
+#[test]
+fn functions_with_names() {
+    let file = |src: &str| {
+        Printer {
+            dialect: Dialect::File,
+            this_table: None,
+            prefix: &file_prefix,
+        }
+        .print(&parse(src).unwrap())
+    };
+    // A call of what LET or LAMBDA named carries their mark in a file.
+    for (shown, stored) in [
+        (
+            "LET(f,LAMBDA(x,x+1),F(A1)+f(2))",
+            "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1),_xlpm.f(A1)+_xlpm.f(2))",
+        ),
+        // Only where the name counts, and not in its own value.
+        (
+            "LET(f,G(1),g,LAMBDA(x,x),g(f))+g(1)",
+            "_xlfn.LET(_xlpm.f,G(1),_xlpm.g,_xlfn.LAMBDA(_xlpm.x,_xlpm.x),_xlpm.g(_xlpm.f))+G(1)",
+        ),
+        // A function keeps its meaning beside a value of that name.
+        (
+            "LET(max,3,MAX(max,1))",
+            "_xlfn.LET(_xlpm.max,3,MAX(_xlpm.max,1))",
+        ),
+        (
+            "LET(f,SUM,g,f,f(A1:A3)+n)",
+            "_xlfn.LET(_xlpm.f,_xleta.SUM,_xlpm.g,_xlpm.f,_xlpm.f(A1:A3)+n)",
+        ),
+        (
+            "MAP(A1:A3,IF(B1,ABS,(SQRT)))",
+            "_xlfn.MAP(A1:A3,IF(B1,_xleta.ABS,(_xleta.SQRT)))",
+        ),
+        (
+            "LET(f,LAMBDA(g,g(4)),f(SQRT))",
+            "_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.g,_xlpm.g(4)),_xlpm.f(_xleta.SQRT))",
+        ),
+    ] {
+        let got = file(shown);
+        assert_eq!(got, stored);
+        let back = heseb::formula::parse::parse_stored(&got).unwrap();
+        assert_eq!(
+            Printer {
+                dialect: Dialect::File,
+                this_table: None,
+                prefix: &file_prefix
+            }
+            .print(&back),
+            stored
+        );
+    }
+    // Nothing is guessed in a file, nor where the workbook has the name.
+    let stored = heseb::formula::parse::parse_stored("MAP(A1:A3,N)").unwrap();
+    let named = heseb::formula::parse::parse_with("MAP(A1:A3,N)", &|n| n == "N").unwrap();
+    assert_eq!(stored, named);
+    assert_ne!(stored, parse("MAP(A1:A3,N)").unwrap());
+    for (f, want) in [
+        ("LET(max,3,min,2,MAX(max,min))", 3.0),
+        ("LAMBDA(n,SUM(n,1)+N(n))(2)", 5.0),
+        ("LET(f,LAMBDA(g,g(4)),f(SQRT))", 2.0),
+        ("LET(f,SUM,f(1,2,3))", 6.0),
+        (
+            "LET(f,LAMBDA(m,n,IF(n<2,1,n*m(m,n-1))),f(f,10))",
+            3_628_800.0,
+        ),
+        ("1+2*3^2-4/2&\"\"", 0.0),
+    ] {
+        match one(f) {
+            Value::Num(got) => assert_eq!(got, want, "{f}"),
+            Value::Text(t) => assert_eq!(&*t, "17", "{f}"),
+            other => panic!("{f}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn formulas_that_go_deep_into_themselves() {
+    let around = |open: &str, n: usize, shut: &str, inner: &str| {
+        format!("{}{inner}{}", open.repeat(n), shut.repeat(n))
+    };
+    for body in [
+        around("(", 60, ")", "m(m)"),
+        around("ABS(", 55, ")", "m(m)"),
+        around("IF(1,", 55, ")", "m(m)"),
+        around("1+1*2^(", 55, ")", "m(m)"),
+        "m(m)".into(),
+        "SUM(MAP(1,LAMBDA(x,m(m))))".into(),
+        "REDUCE(0,1,LAMBDA(a,b,m(m)))".into(),
+        "IFERROR(BYROW({1},LAMBDA(a,m(m))),1)".into(),
+    ] {
+        let (_, known) = run(&[], &format!("LET(f,LAMBDA(m,{body}),f(f))"));
+        assert!(!known, "{body}");
+    }
+    // As deep as a formula may be written, it is calculated.
+    for f in [
+        around("(", 64, ")", "1"),
+        around("IF(1,", 64, ")", "1"),
+        around("1-1*2^(", 40, ")", "1"),
+    ] {
+        assert!(run(&[], &f).1, "{f}");
+    }
 }

@@ -24,13 +24,13 @@ use crate::addr::{CellRef, Range};
 use crate::book::{Book, BookKind, CellIx, CellKind, FormulaKind, ReadLimits, SheetIndex};
 use crate::build::shift;
 use crate::decode::{Cx, Decode, Defs, decode_object, segment as esc, suggest};
+use crate::formula::Value;
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
 use crate::formula::check::{check, sound};
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
-use crate::formula::parse::bound_names;
-use crate::formula::{Value, parse};
+use crate::formula::parse::{bound_names, parse_stored, parse_with};
 use crate::model::DataSet;
 use crate::object;
 use crate::{Error, Limits, Problem, date};
@@ -370,7 +370,7 @@ fn shared_formulas(sheet: &SheetIndex) -> HashMap<u32, (CellRef, Option<Expr>)> 
         let text = c.formula.as_ref().map_or("", |f| f.text.as_str());
         out.entry(*group)
             .and_modify(|m| m.1 = None)
-            .or_insert_with(|| (CellRef::new(c.row, c.col), parse(text).ok()));
+            .or_insert_with(|| (CellRef::new(c.row, c.col), parse_stored(text).ok()));
     }
     out
 }
@@ -582,7 +582,13 @@ impl Work<'_, '_> {
                         );
                         return None;
                     }
-                    match parse(body) {
+                    let is_name = |n: &str| {
+                        self.book
+                            .names
+                            .iter()
+                            .any(|d| d.name.eq_ignore_ascii_case(n))
+                    };
+                    match parse_with(body, &is_name) {
                         Ok(e) => (Body::Formula(Arc::new(e)), None),
                         Err(e) => {
                             let shown: String = body.chars().take(80).collect();
@@ -967,7 +973,7 @@ impl Work<'_, '_> {
             let body = n.refers.trim();
             let body = body.strip_prefix('=').unwrap_or(body);
             let body = (body.len() <= crate::formula::parse::MAX_FORMULA_LEN)
-                .then(|| parse(body).ok())
+                .then(|| parse_stored(body).ok())
                 .flatten()
                 .filter(fixed);
             match body {
@@ -1027,7 +1033,9 @@ impl Work<'_, '_> {
                     None
                 } else {
                     match &f.kind {
-                        FormulaKind::Normal | FormulaKind::Array { .. } => parse(&f.text).ok(),
+                        FormulaKind::Normal | FormulaKind::Array { .. } => {
+                            parse_stored(&f.text).ok()
+                        }
                         FormulaKind::SharedMaster { group, .. } => {
                             masters.get(group).and_then(|m| m.1.clone())
                         }
@@ -1746,7 +1754,7 @@ pub fn edit_with_data_from(
         let def = w.book.names[pick].clone();
         let body = def.refers.trim();
         let body = body.strip_prefix('=').unwrap_or(body);
-        let refers = parse(body).ok();
+        let refers = parse_stored(body).ok();
         if refers.as_ref().is_some_and(|e| !fixed(e)) {
             w.err(
                 &path,

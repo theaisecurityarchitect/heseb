@@ -303,8 +303,22 @@ fn double(i: &mut usize, t: Tok) -> Tok {
     t
 }
 
-/// Reads a formula. A leading `=` is allowed and not needed.
+/// Reads a formula that an author wrote. A leading `=` is allowed and not
+/// needed.
 pub fn parse(src: &str) -> Result<Expr, ParseError> {
+    parse_with(src, &|_| false)
+}
+
+/// Reads a formula as a file stores it. A function handed over by its name
+/// carries a mark there, so that nothing has to be guessed.
+pub fn parse_stored(src: &str) -> Result<Expr, ParseError> {
+    parse_with(src, &|_| true)
+}
+
+/// Reads a formula that an author wrote. `is_name` says whether the workbook
+/// gives a meaning to a name: `N` alone is the function only where it does
+/// not.
+pub fn parse_with(src: &str, is_name: &dyn Fn(&str) -> bool) -> Result<Expr, ParseError> {
     let trimmed = src.trim_start();
     let offset = src.chars().count() - trimmed.chars().count();
     let (body, offset) = match trimmed.strip_prefix('=') {
@@ -343,22 +357,13 @@ pub fn parse(src: &str) -> Result<Expr, ParseError> {
         i: 0,
         depth: 0,
         applied: 0,
-        handed_over: false,
     };
-    let mut e = p.expr(0).map_err(shift)?;
-    if p.handed_over {
-        // `SUM` handed over is the function, unless LET or LAMBDA gave that
-        // name to something else.
-        let mut bound: Vec<String> = Vec::new();
-        e.walk(|e| bound.extend(bound_names(e).map(str::to_ascii_uppercase)));
-        e.walk_mut(&mut |e| {
-            if let Expr::Func(n) = e {
-                if bound.contains(n) {
-                    *e = Expr::Name(std::mem::take(n));
-                }
-            }
-        });
+    let mut e = p.expr().map_err(shift)?;
+    Settle {
+        scope: Vec::new(),
+        is_name,
     }
+    .expr(&mut e, false);
     p.skip_space();
     match &p.toks[p.i].tok {
         Tok::End => Ok(e),
@@ -412,8 +417,6 @@ struct Parser {
     depth: usize,
     /// How many results were called like functions.
     applied: usize,
-    /// Whether a function was handed over by its name.
-    handed_over: bool,
 }
 
 /// The names `LET` and `LAMBDA` give to values, for a call of one of them.
@@ -432,29 +435,122 @@ pub fn bound_names(e: &Expr) -> impl Iterator<Item = &str> {
         })
 }
 
-/// Turns the names of functions into those functions, where a function is
-/// expected.
-fn hand_over(e: &mut Expr) -> bool {
-    match e {
-        Expr::Name(n) => {
-            let upper = n.to_ascii_uppercase();
-            let known = super::functions::lookup(&upper).is_some();
-            if known {
-                *e = Expr::Func(upper);
+/// Settles what the names in a formula stand for, once all of it is read:
+/// `f(2)` calls what `LET` or `LAMBDA` named `f`, and `SUM` alone is the
+/// function `SUM` where one is expected.
+struct Settle<'a> {
+    /// The names that count here, from the outermost on.
+    scope: Vec<String>,
+    /// Whether the workbook gives a meaning to a name.
+    is_name: &'a dyn Fn(&str) -> bool,
+}
+
+impl Settle<'_> {
+    fn bound(&self, n: &str) -> Option<&String> {
+        self.scope.iter().rev().find(|s| s.eq_ignore_ascii_case(n))
+    }
+
+    /// `want` says that a function may be meant by its name alone.
+    fn expr(&mut self, e: &mut Expr, want: bool) {
+        // Chains lean to the left; that side is walked in a loop.
+        let mut cur = e;
+        let mut want = want;
+        loop {
+            match cur {
+                Expr::Binary(_, a, b) => {
+                    self.expr(b, false);
+                    want = false;
+                    cur = a;
+                }
+                Expr::Unary(_, a) => {
+                    want = false;
+                    cur = a;
+                }
+                Expr::Paren(a) => cur = a,
+                other => return self.leaf(other, want),
             }
-            known
         }
-        // Several at once, as GROUPBY takes them.
-        Expr::Call(name, args) if matches!(name.as_str(), "HSTACK" | "VSTACK") => {
-            let mut any = false;
-            for a in args {
-                if matches!(a, Expr::Name(_)) {
-                    any |= hand_over(a);
+    }
+
+    fn leaf(&mut self, e: &mut Expr, want: bool) {
+        match e {
+            Expr::Name(n) if want => {
+                let upper = n.to_ascii_uppercase();
+                if super::functions::lookup(&upper).is_some()
+                    && self.bound(n).is_none()
+                    && !(self.is_name)(n)
+                {
+                    *e = Expr::Func(upper);
                 }
             }
-            any
+            Expr::Apply(f, args) => {
+                if !matches!(**f, Expr::Name(_)) {
+                    self.expr(f, true);
+                }
+                for a in args {
+                    self.expr(a, true);
+                }
+            }
+            Expr::Call(name, args) => {
+                self.call(name, args, want);
+                if super::functions::lookup(name).is_none() {
+                    if let Some(n) = self.bound(name) {
+                        *e = Expr::Apply(Box::new(Expr::Name(n.clone())), std::mem::take(args));
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => false,
+    }
+
+    fn call(&mut self, name: &str, args: &mut [Expr], want: bool) {
+        let before = self.scope.len();
+        let last = args.len().saturating_sub(1);
+        let known = super::functions::lookup(name).is_some();
+        // The name in LET that counts once its value is read.
+        let mut pending: Option<String> = None;
+        for (i, a) in args.iter_mut().enumerate() {
+            let binds = match name {
+                "LET" => i % 2 == 0 && i < last,
+                "LAMBDA" => i < last,
+                _ => false,
+            };
+            if binds {
+                if let Expr::Name(n) | Expr::Optional(n) = a {
+                    if name == "LAMBDA" {
+                        self.scope.push(n.clone());
+                    } else {
+                        pending = Some(n.clone());
+                    }
+                }
+                continue;
+            }
+            let want = match name {
+                "LET" => i < last || want,
+                "LAMBDA" => true,
+                "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" => i == last,
+                "GROUPBY" => i == 2,
+                "PIVOTBY" => i == 3,
+                "IF" | "CHOOSE" | "SWITCH" => i > 0 && want,
+                "IFS" => i % 2 == 1 && want,
+                _ => !known,
+            };
+            match a {
+                // Several at once, as GROUPBY and PIVOTBY take them.
+                Expr::Call(stack, fs)
+                    if want
+                        && matches!(name, "GROUPBY" | "PIVOTBY")
+                        && matches!(stack.as_str(), "HSTACK" | "VSTACK") =>
+                {
+                    for f in fs {
+                        self.expr(f, true);
+                    }
+                }
+                a => self.expr(a, want),
+            }
+            self.scope.extend(pending.take());
+        }
+        self.scope.truncate(before);
     }
 }
 
@@ -513,31 +609,27 @@ impl Parser {
         Ok(())
     }
 
-    fn expr(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
-        let mut lhs = self.unary()?;
+    /// An expression with all its operators. What waits for its right side
+    /// stands in a list, so that the five levels of precedence take no stack.
+    fn expr(&mut self) -> Result<Expr, ParseError> {
+        let mut waiting: Vec<(Expr, BinOp)> = Vec::new();
+        let mut e = self.unary()?;
         loop {
             let op = match self.peek() {
-                Tok::Op(op) => *op,
-                _ => break,
+                Tok::Op(op) => Some(*op),
+                _ => None,
             };
-            let prec = op.precedence();
-            if prec < min_prec {
-                break;
+            let binds = op.map_or(0, BinOp::precedence);
+            while let Some((lhs, before)) = waiting.pop_if(|(_, o)| o.precedence() >= binds) {
+                e = Expr::Binary(before, Box::new(lhs), Box::new(e));
             }
+            let Some(op) = op else {
+                return Ok(e);
+            };
             self.next();
-            let rhs = self.expr_tighter(prec + 1)?;
-            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+            waiting.push((e, op));
+            e = self.unary()?;
         }
-        Ok(lhs)
-    }
-
-    /// The right side of an operator. Kept apart from `expr` so that the
-    /// nesting count sees each level of precedence once.
-    fn expr_tighter(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
-        if min_prec > BinOp::Pow.precedence() {
-            return self.unary();
-        }
-        self.expr(min_prec)
     }
 
     fn unary(&mut self) -> Result<Expr, ParseError> {
@@ -714,10 +806,10 @@ impl Parser {
             Tok::Err(e) => Ok(Expr::Error(e)),
             Tok::LParen => {
                 self.enter()?;
-                let mut e = self.expr(0)?;
+                let mut e = self.expr()?;
                 while *self.peek() == Tok::Comma {
                     self.next();
-                    let rhs = self.expr(0)?;
+                    let rhs = self.expr()?;
                     e = Expr::Binary(BinOp::Union, Box::new(e), Box::new(rhs));
                 }
                 self.depth -= 1;
@@ -993,32 +1085,28 @@ impl Parser {
             ));
         }
         self.enter()?;
+        // `_xlpm.f(2)` calls what LET or LAMBDA named f, even if a function
+        // has that name.
+        if name
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("_xlpm."))
+        {
+            let name = strip_prefixes(name).to_owned();
+            let args = self.args(&name, pos)?;
+            return Ok(Expr::Apply(Box::new(Expr::Name(name)), args));
+        }
         // A prefix says that the function is newer than the file format. It
         // is put back when the formula is written; for a function that is
         // not known here nobody could tell which, so the name keeps it.
         let bare = strip_prefixes(name).to_ascii_uppercase();
         let name = if super::functions::lookup(&bare).is_some()
             || matches!(bare.as_str(), "SINGLE" | "ANCHORARRAY")
-            || name
-                .get(..6)
-                .is_some_and(|p| p.eq_ignore_ascii_case("_xlpm."))
         {
             bare
         } else {
             name.to_ascii_uppercase()
         };
         let mut args = self.args(&name, pos)?;
-        let takes_function = match name.as_str() {
-            "MAP" | "REDUCE" | "SCAN" | "BYROW" | "BYCOL" | "MAKEARRAY" => {
-                args.len().checked_sub(1)
-            }
-            "GROUPBY" => Some(2),
-            "PIVOTBY" => Some(3),
-            _ => None,
-        };
-        if let Some(a) = takes_function.and_then(|i| args.get_mut(i)) {
-            self.handed_over |= hand_over(a);
-        }
         if name == "LAMBDA" {
             let last = args.len().saturating_sub(1);
             for a in &mut args[..last] {
@@ -1058,7 +1146,7 @@ impl Parser {
             if matches!(self.peek(), Tok::Comma | Tok::RParen) {
                 args.push(Expr::Missing);
             } else {
-                args.push(self.expr(0)?);
+                args.push(self.expr()?);
             }
             if args.len() > MAX_ARGS {
                 return Err(ParseError::new(
