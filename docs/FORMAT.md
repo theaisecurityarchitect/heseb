@@ -474,8 +474,10 @@ its name.
 | `alt` | A description for people who cannot see the picture; `""` marks a picture that is only decoration. |
 | `link` | Where a click leads, as for a cell. |
 
-The file is stored as it is, byte for byte, and once, however often it is
-used.
+The pixels are stored as they are, and once, however often the file is used.
+What else the file tells is left out: the place and time of a photo, the
+camera, comments, previews, and what follows behind its end. Colours, density
+and how a photo is to be turned stay.
 
 ## Text boxes
 

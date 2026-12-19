@@ -615,6 +615,8 @@ struct Builder<'a> {
     pivot_readers: HashSet<u32>,
     pivots: usize,
     files: &'a crate::files::Files,
+    /// Pictures without what does not belong to their pixels, by name.
+    bare: HashMap<String, crate::files::FileBytes>,
     stripped: bool,
     link_style: u32,
 }
@@ -681,6 +683,7 @@ pub fn build(
         pivot_readers: HashSet::new(),
         pivots: 0,
         files,
+        bare: HashMap::new(),
         stripped: false,
         link_style: 0,
     };

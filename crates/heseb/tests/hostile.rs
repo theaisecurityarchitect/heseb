@@ -537,7 +537,10 @@ fn sample_pictures() -> Vec<Vec<u8>> {
     .expect("base64");
     let mut gif = b"GIF89a".to_vec();
     gif.extend([0x20, 0x03, 0x58, 0x02]);
-    gif.resize(40, 0);
+    gif.extend([0, 0, 0]);
+    gif.extend([
+        0x2c, 0, 0, 0, 0, 0x20, 0x03, 0x58, 0x02, 0, 2, 2, 0x44, 0x0a, 0, 0x3b,
+    ]);
     let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
     jpeg.extend(b"JFIF\0");
     jpeg.extend([1, 1, 1, 0x01, 0x2c, 0x01, 0x2c, 0, 0]);

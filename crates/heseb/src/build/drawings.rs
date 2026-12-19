@@ -1,6 +1,7 @@
 //! Pictures and text boxes: what floats above the cells.
 
 use super::*;
+use crate::bare::bare;
 use crate::color::ThemeColor;
 use crate::files::{self, FileBytes, ImageFormat};
 use crate::model::{Image, LineEnd, Paint, Shape, TextBox};
@@ -258,6 +259,22 @@ impl Builder<'_> {
                     Some("a sheet takes PNG, JPEG, GIF and BMP pictures".into()),
                 );
                 return None;
+            }
+        };
+        // What a photo tells besides its pixels stays here. A file that is
+        // used again is looked through once.
+        let data = match self.bare.get(&im.src) {
+            Some(d) => Arc::clone(d),
+            None => {
+                let d = Arc::new(bare(&data, probe.format));
+                if files::probe(&d) != Ok(probe) {
+                    self.err(&sp, "the picture file is cut short or damaged", None);
+                    return None;
+                }
+                if self.files.get(&im.src).is_some() {
+                    self.bare.insert(im.src.clone(), Arc::clone(&d));
+                }
+                d
             }
         };
         self.picture_bytes = self.picture_bytes.saturating_add(data.len());
