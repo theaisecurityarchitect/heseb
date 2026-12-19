@@ -6,6 +6,7 @@ pub mod engine;
 pub mod eval;
 pub mod functions;
 pub mod parse;
+mod regex;
 pub mod value;
 
 pub use ast::{ErrKind, Expr};

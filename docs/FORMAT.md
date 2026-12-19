@@ -255,11 +255,21 @@ left to Excel, which calculates everything again when it opens the file:
 - functions that ask a server or read something outside the cells: the
   `CUBE…` functions, `WEBSERVICE`, `IMAGE`, `STOCKHISTORY`, `RTD`,
   `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, `CELL`, `GETPIVOTDATA`
-- `GROUPBY`, `PIVOTBY`, the `REGEX…` and `FORECAST.ETS…` functions,
-  `ODDFPRICE`, `ODDFYIELD`, `FILTERXML`, `EUROCONVERT`, and the functions for
+- `GROUPBY`, `PIVOTBY`, the `FORECAST.ETS…` functions,
+  `FILTERXML`, `EUROCONVERT`, and the functions for
   Japanese and Thai text
 - `VDB` from the middle of a period, `CONVERT` with the units `u` and `eV`,
   and `LINEST` and its relatives when the variables depend on each other
+
+`REGEXTEST`, `REGEXEXTRACT` and `REGEXREPLACE` are calculated with a search
+of Heseb's own that reads patterns as PCRE2 does, which Excel uses: groups,
+also with names, looks ahead and behind, references back, lazy and possessive
+repeats, flags such as `(?i)`. Where the answer depends on how Excel set up
+PCRE2 (`\w` on a letter such as "é", upper and lower case beyond A to Z,
+characters such as emoji), or a pattern uses something rarer (`\p{L}`,
+recursion), is not valid or searches for too long, the result is left to
+Excel, with the reason. So is the search for regular expressions with
+`XLOOKUP` and `XMATCH`.
 
 A `LAMBDA` can be called at once, `LAMBDA(x,x+1)(5)`, can have parameters
 that may be left out, `LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))`, and functions

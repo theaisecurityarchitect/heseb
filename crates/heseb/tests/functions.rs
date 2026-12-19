@@ -266,6 +266,14 @@ const DOCUMENTED: &[(&str, f64)] = &[
         0.060954,
     ),
     (
+        r#"ODDFPRICE(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,10,15),DATE(2009,3,1),0.0785,0.0625,100,2,1)"#,
+        113.597717,
+    ),
+    (
+        r#"ODDFYIELD(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,10,15),DATE(2009,3,1),0.0575,84.5,100,2,0)"#,
+        0.077245542,
+    ),
+    (
         r#"ODDLPRICE(DATE(2008,2,7),DATE(2008,6,15),DATE(2007,10,15),0.0375,0.0405,100,2,0)"#,
         99.87828601,
     ),
@@ -487,7 +495,14 @@ fn what_is_not_certain_is_said() {
         "CONVERT(1,\"keV\",\"J\")",
         "VDB(2400,300,10,0.5,1.5)",
         "LINEST({1;2;3;4},{1,2;2,4;3,6;4,8})",
-        "REGEXTEST(\"a\",\"a\")",
+        "REGEXTEST(\"é\",\"\\w\")",
+        "REGEXTEST(\"a\",\"(\")",
+        "REGEXEXTRACT(\"a\",\"a\",2)",
+        "REGEXREPLACE(\"a\",\"a\",\"b\",2)",
+        "REGEXREPLACE(\"aab\",\"a*\",\"-\")",
+        "REGEXREPLACE(\"a\",\"a\",\"$1\")",
+        "XMATCH(\"a\",{\"a\"},3)",
+        "ODDFPRICE(39763,44256,39736,39880,0.0785,0.0625,100,2,1)",
         "GROUPBY(A1:A3,B1:B3,SUM)",
         "BESSELJ(1E+300,2)",
         "CHISQ.INV(0.5,10000000000)",
@@ -858,4 +873,65 @@ fn formulas_that_go_deep_into_themselves() {
     ] {
         assert!(run(&[], &f).1, "{f}");
     }
+}
+
+/// The examples of the help pages, and what follows from PCRE2.
+#[test]
+fn regular_expressions() {
+    for (f, want) in [
+        (r#"REGEXEXTRACT("10 apples","[0-9]+")"#, "10"),
+        (r#"REGEXEXTRACT("DylanWilliams","[A-Z][a-z]+")"#, "Dylan"),
+        (
+            r#"TEXTJOIN("|",0,REGEXEXTRACT("DylanWilliams","[A-Z][a-z]+",1))"#,
+            "Dylan|Williams",
+        ),
+        (
+            r#"TEXTJOIN("|",0,REGEXEXTRACT("x 2024-May-Fri","(\d{4})-(\w+)-(\w+)",2))"#,
+            "2024|May|Fri",
+        ),
+        (r#"REGEXREPLACE("tuttle","t","b")"#, "bubble"),
+        (r#"REGEXREPLACE("Tuttle","t","b")"#, "Tubble"),
+        (r#"REGEXREPLACE("Tuttle","t","b",,1)"#, "bubble"),
+        (r#"REGEXREPLACE("aaa","a","b",2)"#, "aba"),
+        (r#"REGEXREPLACE("aaa","a","b",-1)"#, "aab"),
+        (r#"REGEXREPLACE("abc","x","b",5)"#, "abc"),
+        (
+            r#"REGEXREPLACE("SoniaBrown","([A-Z][a-z]+)([A-Z][a-z]+)","$2, $1")"#,
+            "Brown, Sonia",
+        ),
+        (
+            r#"REGEXREPLACE("0234568765","(\d{3})(\d{3})(\d{4})","($1)-$2-$3")"#,
+            "(023)-456-8765",
+        ),
+        (
+            r#"REGEXREPLACE("alex25@example.com","(?<=.).(?=[^@]*@)","*")"#,
+            "a*****@example.com",
+        ),
+        (r#"REGEXREPLACE("Wow!!!","([!?])\1+","$1")"#, "Wow!"),
+        (r#"REGEXREPLACE("big cat","\b(cat)\b","\U$1")"#, "big CAT"),
+        (r#"REGEXREPLACE("one two","\b(\w)","\u$1")"#, "One Two"),
+        (
+            r#"REGEXREPLACE("1234567","(?<=\d)(?=(\d{3})+$)",".")"#,
+            "1.234.567",
+        ),
+        (r#"REGEXREPLACE("5","\d","$$0 ${0}")"#, "$0 5"),
+    ] {
+        assert_eq!(one(f), Value::text(want), "{f}");
+    }
+    assert_eq!(one(r#"REGEXTEST("a1","^\d")"#), Value::Bool(false));
+    assert_eq!(
+        one(r#"SUM(--REGEXTEST({"a1","b","c2"},"\d"))"#),
+        Value::Num(2.0)
+    );
+    assert_eq!(one(r#"REGEXEXTRACT("a","b")"#), Value::Err(ErrKind::NA));
+    assert_eq!(one(r#"REGEXTEST("a","b",2)"#), Value::Err(ErrKind::Value));
+    // A search that would never end stops.
+    let start = std::time::Instant::now();
+    assert!(!run(&[], r#"REGEXTEST(REPT("a",30000)&"b","(a|a)*c")"#).1);
+    assert!(!run(&[], r#"REGEXTEST(REPT("a",30000),"a*a*a*b")"#).1);
+    run(
+        &[],
+        r#"REGEXTEST(REPT("a",30000),"["&REPT("bc",8000)&"]*d")"#,
+    );
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }

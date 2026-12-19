@@ -181,29 +181,34 @@ impl Terms {
             let full = price + self.coupon * self.over;
             return Ok(((self.coupon + self.redemption) / full - 1.0) / self.ahead * self.freq);
         }
-        let (mut lo, mut hi) = (-0.999_999 * self.freq, 1.0);
-        while self.price(hi) > price {
-            hi *= 2.0;
-            if hi > 1e12 {
-                return num_err();
-            }
-        }
-        if self.price(lo) < price {
+        solve(self.freq, price, |y| self.price(y))
+    }
+}
+
+/// The yield at which a price is reached; prices fall as the yield grows.
+fn solve(freq: f64, price: f64, at: impl Fn(f64) -> f64) -> R<f64> {
+    let (mut lo, mut hi) = (-0.999_999 * freq, 1.0);
+    while at(hi) > price {
+        hi *= 2.0;
+        if hi > 1e12 {
             return num_err();
         }
-        for _ in 0..200 {
-            let mid = f64::midpoint(lo, hi);
-            if mid == lo || mid == hi {
-                break;
-            }
-            if self.price(mid) > price {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(f64::midpoint(lo, hi))
     }
+    if at(lo) < price {
+        return num_err();
+    }
+    for _ in 0..200 {
+        let mid = f64::midpoint(lo, hi);
+        if mid == lo || mid == hi {
+            break;
+        }
+        if at(mid) > price {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(f64::midpoint(lo, hi))
 }
 
 /// Settlement and maturity, in that order.
@@ -303,6 +308,68 @@ fn accrued(cx: &mut Cx, a: &[Value]) -> R<Value> {
         first
     };
     ok(par * rate / freq * periods(cx, first, from, settle, freq, b)?)
+}
+
+// ---- an odd first period
+
+struct OddFirst {
+    /// Periods from issue to the first coupon and to settlement, and from
+    /// settlement to the first coupon.
+    whole: f64,
+    over: f64,
+    ahead: f64,
+    /// The coupons after the first one.
+    left: f64,
+    coupon: f64,
+    freq: f64,
+}
+
+impl OddFirst {
+    /// `a`: settlement, maturity, issue, first coupon, rate, then frequency
+    /// and basis as the eighth and the ninth.
+    fn new(cx: &Cx, a: &[Value]) -> R<Self> {
+        let (settle, maturity) = dates(cx, a)?;
+        let (issue, first) = (day(cx, &a[2])?, day(cx, &a[3])?);
+        let rate = cx.num(&a[4])?;
+        let freq = frequency(cx, &a[7])?;
+        let b = basis(cx, a.get(8))?;
+        if rate < 0.0 || issue >= settle || settle >= first || first >= maturity {
+            return num_err();
+        }
+        // The period that ends with the first coupon, and the coupons after it.
+        let p = period(first - 1.0, maturity, freq)?;
+        if p.after != first {
+            return Err(super::open_question(
+                "when the first coupon is not in line with the others",
+            ));
+        }
+        let o = Self {
+            whole: periods(cx, maturity, issue, first, freq, b)?,
+            over: periods(cx, maturity, issue, settle, freq, b)?,
+            ahead: periods(cx, maturity, settle, first, freq, b)?,
+            left: p.left - 1.0,
+            coupon: 100.0 * rate / freq,
+            freq,
+        };
+        // Months of 30 days can count one day twice or not at all, and then
+        // it depends on the side from which the days are counted.
+        if (b == 0 || b == 4) && (o.whole - o.over - o.ahead).abs() > 1e-9 {
+            return Err(super::open_question("for days at the end of these months"));
+        }
+        Ok(o)
+    }
+
+    fn price(&self, yld: f64, redemption: f64) -> f64 {
+        let y = yld / self.freq;
+        let v = 1.0 / (1.0 + y);
+        let row = if y == 0.0 {
+            self.left
+        } else {
+            (1.0 - v.powf(self.left)) / y
+        };
+        v.powf(self.ahead) * (self.coupon * (self.whole + row) + redemption * v.powf(self.left))
+            - self.coupon * self.over
+    }
 }
 
 // ---- an odd last period
@@ -557,6 +624,22 @@ pub const FUNCS: &[FuncDef] = &[
         let full = 1.0 + years(issue, m, b)? * rate;
         let paid = price / 100.0 + years(issue, s, b)? * rate;
         ok((full / paid - 1.0) / years(s, m, b)?)
+    }),
+    func("ODDFPRICE", 8, 9, ALL, |cx, a| {
+        let o = OddFirst::new(cx, a)?;
+        let (yld, red) = (cx.num(&a[5])?, cx.num(&a[6])?);
+        if yld < 0.0 || red <= 0.0 {
+            return num_err();
+        }
+        ok(o.price(yld, red))
+    }),
+    func("ODDFYIELD", 8, 9, ALL, |cx, a| {
+        let o = OddFirst::new(cx, a)?;
+        let (price, red) = (cx.num(&a[5])?, cx.num(&a[6])?);
+        if price <= 0.0 || red <= 0.0 {
+            return num_err();
+        }
+        ok(solve(o.freq, price, |y| o.price(y, red))?)
     }),
     func("ODDLPRICE", 7, 8, ALL, |cx, a| {
         let o = odd_last(cx, a)?;

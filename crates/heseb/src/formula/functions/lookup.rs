@@ -202,7 +202,15 @@ fn xsearch(
 ) -> R<Option<usize>> {
     let mode = match mode {
         Some(Value::Empty) | None => Mode::Exact,
-        Some(v) => match_mode(cx.int(v)?)?,
+        Some(v) => match cx.int(v)? {
+            // With regular expressions; how they treat case is not written down.
+            3 => {
+                return Err(Stop::Unknown(
+                    "Heseb does not look for regular expressions here".into(),
+                ));
+            }
+            n => match_mode(n)?,
+        },
     };
     let order = match order {
         None => 1,

@@ -17,6 +17,7 @@ mod finance;
 mod info;
 mod lookup;
 mod math;
+mod regexp;
 mod regression;
 mod shape;
 mod special;
@@ -70,6 +71,11 @@ fn unclear() -> super::engine::Stop {
     super::engine::Stop::Unknown(
         "Heseb cannot tell what Excel takes for an empty argument here".into(),
     )
+}
+
+/// A case Excel's documentation leaves open.
+fn open_question(what: &str) -> super::engine::Stop {
+    super::engine::Stop::Unknown(format!("Heseb cannot tell what Excel gives {what}"))
 }
 
 /// Every argument takes one value.
@@ -172,13 +178,8 @@ const UNSUPPORTED: &[&str] = &[
     "IMAGE",
     "INFO",
     "JIS",
-    "ODDFPRICE",
-    "ODDFYIELD",
     "PHONETIC",
     "PIVOTBY",
-    "REGEXEXTRACT",
-    "REGEXREPLACE",
-    "REGEXTEST",
     "RTD",
     "STOCKHISTORY",
     "TRANSLATE",
@@ -218,6 +219,7 @@ fn table() -> &'static HashMap<&'static str, FuncDef> {
             dist::FUNCS,
             engineering::FUNCS,
             regression::FUNCS,
+            regexp::FUNCS,
         ] {
             for def in group {
                 m.insert(def.name, *def);
