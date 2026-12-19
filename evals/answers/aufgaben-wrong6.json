@@ -1,0 +1,47 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Aufgaben",
+   "rows": [
+    [
+     "Aufgabe",
+     "Status",
+     "Fällig"
+    ],
+    [
+     "Angebot schreiben",
+     "offen",
+     {
+      "date": "2027-01-15"
+     }
+    ],
+    [
+     "Daten sichern",
+     "fertig",
+     {
+      "date": "2026-12-18"
+     }
+    ]
+   ],
+   "validations": [
+    {
+     "range": "B2:B100",
+     "allow": "list",
+     "values": [
+      "offen",
+      "läuft",
+      "fertig"
+     ]
+    }
+   ],
+   "conditional": [
+    {
+     "range": "B2:B100",
+     "formula": "=$B2=\"fertig\"",
+     "fill": "#c6efce"
+    }
+   ]
+  }
+ ]
+}

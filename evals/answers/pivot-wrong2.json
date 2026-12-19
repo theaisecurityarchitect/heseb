@@ -1,0 +1,58 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Orders",
+   "rows": [
+    [
+     "Region",
+     "Product",
+     "Amount"
+    ],
+    [
+     "North",
+     "Desk",
+     640
+    ],
+    [
+     "North",
+     "Chair",
+     720
+    ],
+    [
+     "South",
+     "Desk",
+     320
+    ],
+    [
+     "South",
+     "Lamp",
+     180
+    ],
+    [
+     "North",
+     "Lamp",
+     90
+    ]
+   ]
+  },
+  {
+   "name": "By region",
+   "pivots": [
+    {
+     "source": "Orders!A1:C6",
+     "at": "A3",
+     "rows": [
+      "Region"
+     ],
+     "values": [
+      {
+       "field": "Amount",
+       "function": "count"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

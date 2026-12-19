@@ -1,0 +1,60 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Orders",
+   "rows": [
+    [
+     "Region",
+     "Product",
+     "Amount"
+    ],
+    [
+     "North",
+     "Desk",
+     640
+    ],
+    [
+     "North",
+     "Chair",
+     720
+    ],
+    [
+     "South",
+     "Desk",
+     320
+    ],
+    [
+     "South",
+     "Lamp",
+     180
+    ],
+    [
+     "North",
+     "Lamp",
+     90
+    ]
+   ]
+  },
+  {
+   "name": "By region",
+   "pivots": [
+    {
+     "source": "Orders!A1:C6",
+     "at": "B2",
+     "columns": [
+      "Region"
+     ],
+     "values": [
+      {
+       "field": "Amount",
+       "function": "sum",
+       "name": "Total amount",
+       "format": "#,##0"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

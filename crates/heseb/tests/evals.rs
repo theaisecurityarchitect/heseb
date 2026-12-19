@@ -108,35 +108,55 @@ fn wrong_parts_say_which_there_are() {
     assert!(parts::schema_of(&"table,".repeat(10_000)).is_err());
 }
 
-/// Every task can be done, and what does nothing does not pass.
+/// Every task can be done in more than one way, and wrong answers do not
+/// pass.
 #[test]
-fn the_tasks_for_models_can_be_done() {
+fn right_answers_pass_and_wrong_ones_do_not() {
     let limits = Limits::default();
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/solutions/");
-    let empty = r#"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [[1]] }] }"#;
-    let empty = heseb::render(empty, &limits).expect("written").xlsx;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/answers");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("the answers")
+        .map(|f| {
+            f.expect("a file")
+                .file_name()
+                .into_string()
+                .expect("a name")
+        })
+        .collect();
+    names.sort();
+    let mut tried = 0;
+    let mut faults: Vec<String> = Vec::new();
     for task in score::tasks() {
         let id = task["id"].as_str().expect("a name");
-        let answer = std::fs::read_to_string(format!("{dir}{id}.json")).expect(id);
-        let file = match task["make"]["given.xlsx"].as_str() {
-            Some(name) => {
-                let book = parts::example(name).expect(id);
-                let book = heseb::render(book, &limits).expect(id).xlsx;
-                heseb::edit::edit(&book, &answer, &limits).expect(id).xlsx
+        let mine: Vec<&String> = names
+            .iter()
+            .filter(|n| n.split('-').next() == Some(id))
+            .collect();
+        let right = |n: &str| n[id.len()..].starts_with("-good");
+        let good = mine.iter().filter(|n| right(n)).count();
+        assert!(good >= 2 && mine.len() > good, "{id}: {mine:?}");
+        for name in mine {
+            tried += 1;
+            let answer = std::fs::read_to_string(format!("{dir}/{name}")).expect(name);
+            let value: Value = serde_json::from_str(&answer).expect(name);
+            let file = if value["sheets"].is_null() {
+                let given = task["make"]["given.xlsx"].as_str().expect(name);
+                let book = parts::example(given).expect(name);
+                let book = heseb::render(book, &limits).expect(name).xlsx;
+                heseb::edit::edit(&book, &answer, &limits).expect(name).xlsx
+            } else {
+                heseb::render(&answer, &limits).expect(name).xlsx
+            };
+            let found = score::score(&task, &file).expect(name);
+            if found.is_empty() != right(name) {
+                faults.push(format!("{name}: {found:?}"));
             }
-            None => heseb::render(&answer, &limits).expect(id).xlsx,
-        };
-        assert_eq!(score::score(&task, &file), Ok(vec![]), "{id}");
-        assert_ne!(score::score(&task, &empty), Ok(vec![]), "{id}");
+        }
         if let Some(text) = task["give"]["given.json"].as_str() {
             let said = heseb::render(text, &limits).expect_err(id).to_string();
             assert!(said.contains("did you mean \"bold\"?"), "{said}");
         }
     }
-    // Numbers typed in are no calculation.
-    let typed = r#"{ "heseb": 1, "sheets": [{ "name": "S", "rows": [["Rent", 1200],
-        ["Food", 450.5], ["Transport", 89], ["Total", { "formula": "=1739.5" }]] }] }"#;
-    let typed = heseb::render(typed, &limits).expect("written").xlsx;
-    let lacks = score::score(&score::tasks()[0], &typed).expect("read");
-    assert_eq!(lacks.len(), 1, "{lacks:?}");
+    assert!(faults.is_empty(), "{faults:#?}");
+    assert_eq!(tried, names.len(), "an answer to no task");
 }

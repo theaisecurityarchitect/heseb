@@ -1,0 +1,68 @@
+{
+ "heseb": 1,
+ "lang": "de",
+ "sheets": [
+  {
+   "name": "Liste",
+   "tables": [
+    {
+     "name": "Aufgaben",
+     "at": "A3",
+     "columns": [
+      "Status",
+      "Aufgabe",
+      "Fällig"
+     ],
+     "rows": [
+      [
+       "läuft",
+       "Bericht",
+       {
+        "date": "2027-02-01"
+       }
+      ],
+      [
+       "offen",
+       "Rechnung prüfen",
+       {
+        "date": "2027-02-03"
+       }
+      ]
+     ]
+    }
+   ],
+   "cells": {
+    "A1": "Meine Aufgaben"
+   },
+   "validations": [
+    {
+     "range": "A4:A50",
+     "allow": "list",
+     "source": "Werte!A1:A3"
+    }
+   ],
+   "conditional": [
+    {
+     "range": "A4:C50",
+     "formula": "=EXACT($A4,\"fertig\")",
+     "fill": "#70AD47",
+     "color": "#ffffff"
+    }
+   ]
+  },
+  {
+   "name": "Werte",
+   "rows": [
+    [
+     "fertig"
+    ],
+    [
+     "offen"
+    ],
+    [
+     "läuft"
+    ]
+   ]
+  }
+ ]
+}

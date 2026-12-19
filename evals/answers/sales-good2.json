@@ -1,0 +1,55 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Q1",
+   "cells": {
+    "B2": "Sales in the first quarter"
+   },
+   "tables": [
+    {
+     "name": "Quarter",
+     "at": "B4",
+     "columns": [
+      {
+       "name": "Month",
+       "total_label": "Sum"
+      },
+      {
+       "name": "Units sold",
+       "total": "sum",
+       "format": "#,##0"
+      }
+     ],
+     "rows": [
+      [
+       "January",
+       412
+      ],
+      [
+       "February",
+       388
+      ],
+      [
+       "March",
+       455
+      ]
+     ]
+    }
+   ],
+   "charts": [
+    {
+     "type": "column",
+     "at": "F4",
+     "title": "Units sold",
+     "series": [
+      {
+       "values": "C5:C7",
+       "categories": "B5:B7"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,73 @@
+{
+ "heseb": 1,
+ "lang": "de",
+ "currency": "EUR",
+ "sheets": [
+  {
+   "name": "Rechnung",
+   "cells": {
+    "A1": {
+     "value": "Rechnung Nr. 1",
+     "bold": true
+    },
+    "A10": "Nettobetrag",
+    "E10": {
+     "formula": "=Posten[[#Totals],[Gesamt]]"
+    },
+    "A11": "zzgl. MwSt",
+    "D11": {
+     "value": 0.19,
+     "format": "percent"
+    },
+    "E11": {
+     "formula": "=E10*D11"
+    },
+    "A12": "Bruttobetrag",
+    "E12": {
+     "formula": "=SUM(E10:E11)"
+    }
+   },
+   "tables": [
+    {
+     "name": "Posten",
+     "at": "A3",
+     "columns": [
+      {
+       "name": "Pos"
+      },
+      {
+       "name": "Bezeichnung"
+      },
+      {
+       "name": "Einzelpreis",
+       "format": "currency"
+      },
+      {
+       "name": "Anzahl"
+      },
+      {
+       "name": "Gesamt",
+       "formula": "=[@Anzahl]*[@Einzelpreis]",
+       "format": "currency",
+       "total": "sum"
+      }
+     ],
+     "rows": [
+      [
+       1,
+       "Stühle",
+       89.9,
+       3
+      ],
+      [
+       2,
+       "Tisch",
+       240,
+       1
+      ]
+     ]
+    }
+   ]
+  }
+ ]
+}

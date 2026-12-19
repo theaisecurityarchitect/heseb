@@ -1,0 +1,56 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Rechnung",
+   "rows": [
+    [
+     "Artikel",
+     "Menge",
+     "Preis",
+     "Betrag"
+    ],
+    [
+     "Tisch",
+     3,
+     89.9,
+     {
+      "formula": "=B2*C2"
+     }
+    ],
+    [
+     "Stuhl",
+     1,
+     240,
+     {
+      "formula": "=B3*C3"
+     }
+    ],
+    [
+     "Netto",
+     null,
+     null,
+     {
+      "formula": "=SUM(D2:D3)"
+     }
+    ],
+    [
+     "MwSt 19 %",
+     null,
+     null,
+     {
+      "formula": "=D4*0.19"
+     }
+    ],
+    [
+     "Brutto",
+     null,
+     null,
+     {
+      "formula": "=D4+D5"
+     }
+    ]
+   ]
+  }
+ ]
+}

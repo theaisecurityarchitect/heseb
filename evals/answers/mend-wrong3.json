@@ -1,0 +1,31 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Costs",
+   "rows": [
+    [
+     "Paper",
+     48
+    ],
+    [
+     "Ink",
+     12.5
+    ],
+    [
+     "Post",
+     9.5
+    ],
+    [
+     {
+      "value": "Total",
+      "bold": true
+     },
+     {
+      "formula": "=SUM(B1:B3)"
+     }
+    ]
+   ]
+  }
+ ]
+}

@@ -1,0 +1,28 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Budget",
+   "rows": [
+    [
+     "Total",
+     {
+      "formula": "=SUM(B2:B4)"
+     }
+    ],
+    [
+     "Rent",
+     1200
+    ],
+    [
+     "Food",
+     450.5
+    ],
+    [
+     "Transport",
+     89
+    ]
+   ]
+  }
+ ]
+}

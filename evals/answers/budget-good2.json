@@ -1,0 +1,28 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Monat",
+   "rows": [
+    [
+     "Monthly budget"
+    ],
+    [],
+    [
+     "Rent",
+     "Food",
+     "Transport",
+     "Total"
+    ],
+    [
+     1200,
+     450.5,
+     89,
+     {
+      "formula": "=A4+B4+C4"
+     }
+    ]
+   ]
+  }
+ ]
+}

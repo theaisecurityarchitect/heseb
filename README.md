@@ -44,7 +44,8 @@ A model that cannot read the whole schema at once, which is long, asks for an
 example and the schema of a part. [evals](evals/tasks.json) holds tasks in plain
 words to try models with. `python3 -I evals/check.py prepare FOLDER` makes a
 folder for each, and `check FOLDER` looks whether the `result.xlsx` a model left
-there does what was asked.
+there does what was asked. `selftest` sends right and wrong answers through the
+same check.
 
 ## Existing workbooks
 

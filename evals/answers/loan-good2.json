@@ -1,0 +1,40 @@
+{
+ "heseb": 1,
+ "names": {
+  "Loan": "=Calc!$C$3",
+  "Rate": "=Calc!$C$4",
+  "Months": "=Calc!$C$5"
+ },
+ "sheets": [
+  {
+   "name": "Calc",
+   "cells": {
+    "B1": "Loan calculator",
+    "B3": "Loan amount",
+    "C3": {
+     "value": 200000,
+     "format": "currency"
+    },
+    "B4": "Yearly interest rate",
+    "C4": {
+     "value": 0.036,
+     "format": "0.00%"
+    },
+    "B5": "Term in months",
+    "C5": {
+     "formula": "=10*12"
+    },
+    "B7": "Payment per month",
+    "C7": {
+     "formula": "=ROUND(PMT(Rate/12,Months,-Loan),2)",
+     "format": "currency"
+    },
+    "B8": "Total interest",
+    "C8": {
+     "formula": "=-CUMIPMT(Rate/12,Months,Loan,1,Months,0)",
+     "format": "currency"
+    }
+   }
+  }
+ ]
+}

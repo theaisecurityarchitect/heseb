@@ -1,0 +1,46 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Sales",
+   "tables": [
+    {
+     "name": "SalesByMonth",
+     "at": "A1",
+     "columns": [
+      {
+       "name": "Month",
+       "total_label": "Total"
+      },
+      {
+       "name": "Amount",
+       "total": "sum"
+      }
+     ],
+     "rows": [
+      [
+       "January",
+       412
+      ],
+      [
+       "February",
+       388
+      ],
+      [
+       "March",
+       455
+      ]
+     ]
+    }
+   ],
+   "charts": [
+    {
+     "type": "column",
+     "at": "D2",
+     "title": "Sales",
+     "data": "A1:B5"
+    }
+   ]
+  }
+ ]
+}

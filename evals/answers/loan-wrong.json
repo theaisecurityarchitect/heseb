@@ -1,0 +1,34 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Loan",
+   "rows": [
+    [
+     "Amount",
+     200000
+    ],
+    [
+     "Interest per year",
+     0.036
+    ],
+    [
+     "Years",
+     10
+    ],
+    [
+     "All interest",
+     {
+      "formula": "=-PMT(B2/12,B3*12,B1)"
+     }
+    ],
+    [
+     "Monthly payment",
+     {
+      "formula": "=B4*B3*12-B1"
+     }
+    ]
+   ]
+  }
+ ]
+}

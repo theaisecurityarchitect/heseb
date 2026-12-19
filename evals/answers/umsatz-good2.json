@@ -1,0 +1,47 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Daten",
+   "rows": [
+    [
+     "Gebiet",
+     "Anteil"
+    ],
+    [
+     "West",
+     {
+      "value": 0.2,
+      "format": "0%"
+     }
+    ],
+    [
+     "Nord",
+     {
+      "value": 0.35,
+      "format": "0%"
+     }
+    ],
+    [
+     "Süd",
+     {
+      "value": 0.45,
+      "format": "0%"
+     }
+    ]
+   ],
+   "charts": [
+    {
+     "type": "pie",
+     "at": "E3",
+     "title": "Umsatz nach Gebiet",
+     "data": "A1:B4",
+     "labels": {
+      "percent": true,
+      "category": true
+     }
+    }
+   ]
+  }
+ ]
+}

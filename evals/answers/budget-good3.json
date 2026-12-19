@@ -1,0 +1,39 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Budget",
+   "tables": [
+    {
+     "name": "Costs",
+     "at": "B3",
+     "columns": [
+      {
+       "name": "Category",
+       "total_label": "Total"
+      },
+      {
+       "name": "Amount",
+       "total": "sum",
+       "format": "currency"
+      }
+     ],
+     "rows": [
+      [
+       "Rent",
+       1200
+      ],
+      [
+       "Food",
+       450.5
+      ],
+      [
+       "Transport",
+       89
+      ]
+     ]
+    }
+   ]
+  }
+ ]
+}

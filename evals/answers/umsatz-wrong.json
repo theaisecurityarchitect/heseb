@@ -1,0 +1,37 @@
+{
+ "heseb": 1,
+ "sheets": [
+  {
+   "name": "Umsatz",
+   "rows": [
+    [
+     "Region",
+     "Umsatz"
+    ],
+    [
+     "Süd",
+     35
+    ],
+    [
+     "Nord",
+     45
+    ],
+    [
+     "West",
+     20
+    ]
+   ],
+   "charts": [
+    {
+     "type": "pie",
+     "at": "D2",
+     "title": "Umsatz",
+     "data": "A1:B4",
+     "labels": {
+      "percent": true
+     }
+    }
+   ]
+  }
+ ]
+}
