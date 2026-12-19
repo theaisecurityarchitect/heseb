@@ -245,8 +245,15 @@ pub(crate) fn expand(
         }
     }
     let marked = Cell::new(false);
-    let mut filled = template::expand_with(doc, more, &bounds(limits), &|at| guard(at, &marked))
-        .map_err(problems)?;
+    // An object stands for a cell with a link, or for a whole sheet. Those
+    // are written in the description; the data gives what they hold.
+    let rules = template::Rules {
+        guard: Some(&|at| guard(at, &marked)),
+        objects: Some(&|_| false),
+        ..template::Rules::default()
+    };
+    let (mut filled, _) =
+        template::expand_by(doc, more, &bounds(limits), rules).map_err(problems)?;
     if names {
         if let Some(Value::Object(map)) = filled.get_mut("names") {
             for v in map.values_mut() {

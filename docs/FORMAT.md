@@ -78,6 +78,9 @@ calculation, the formats `number`, `currency`, `percent`, `date` and others,
   between single quotes, and quotes in them are doubled; anywhere else they are
   an error. Numbers may stand anywhere in a formula. In a cell a text such as
   `=1+1` from the data stays a text.
+- The data gives texts, numbers and lists of them, no objects: a cell with a
+  link, a style or a whole sheet is written in the description, with
+  placeholders for what it holds.
 - A template and its data are needed in memory as a whole and may have 32 MB
   together. Larger data fills tables by `from`, in a description without
   placeholders.

@@ -165,8 +165,13 @@ fn texts_from_data_stay_texts() {
         json!({ "formula": "=LEN(\"a\"&{{s}})" }),
         json!("{{o}}"),
     ] {
+        let want = if cell.is_string() {
+            "holds an object"
+        } else {
+            "quotation marks"
+        };
         let p = refused(&doc(json!([[cell]])));
-        assert!(p[0].message.contains("quotation marks"), "{p:?}");
+        assert!(p[0].message.contains(want), "{p:?}");
         assert!(p[0].path.starts_with("/sheets/0/rows/0/0"), "{p:?}");
     }
     // Outside of cells a text may be read as a formula.
@@ -1114,4 +1119,34 @@ fn columns_of_the_same_name_are_an_error() {
         table(json!({ "t": { "columns": ["Qty", "Amount", "Amount"], "rows": [[1, 100, 250]] } }));
     let e = wrong(heseb::render(&doc.to_string(), &Limits::default()).expect_err("from JSON"));
     assert_eq!(e[0].path, "/data/t/columns/2");
+}
+
+/// Data fills in texts and numbers; cells with links and whole sheets are
+/// written in the description.
+#[test]
+fn data_brings_no_parts_of_the_document() {
+    let data = json!({ "x": { "value": "Click", "link": "https://a.example/" },
+        "s": { "name": "More", "hidden": true }, "l": [{ "value": 1 }], "n": [1, "a"] });
+    let doc = |sheets: serde_json::Value| json!({ "heseb": 1, "data": data, "sheets": sheets });
+    for sheets in [
+        json!([{ "name": "S", "cells": { "A1": "{{x}}" } }]),
+        json!([{ "name": "S", "rows": [["{{x}}"]] }]),
+        json!([{ "name": "S", "rows": ["{{l}}"] }]),
+        json!([{ "name": "S", "rows": "{{l}}" }]),
+        json!([{ "name": "S" }, "{{s}}"]),
+        json!([{ "name": "S", "rows": [{ "type": "each", "in": "l", "as": "it", "content": [["{{it}}"]] }] }]),
+    ] {
+        let doc = doc(sheets).to_string();
+        wrong(heseb::render(&doc, &Limits::default()).expect_err(&doc));
+    }
+    let file = render(&doc(
+        json!([{ "name": "S", "rows": ["{{n}}", ["{{x.value}}"]] }]),
+    ));
+    assert_eq!(cells(&file, 0)["B1"], "a");
+    assert_eq!(cells(&file, 0)["A2"], "Click");
+    // The same for changes.
+    let changes = json!({ "heseb": 1, "data": data, "cells": { "S": { "A1": "{{x}}" } } });
+    wrong(
+        heseb::edit::edit(&file, &changes.to_string(), &Limits::default()).expect_err("an object"),
+    );
 }

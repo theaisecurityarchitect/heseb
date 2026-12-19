@@ -68,6 +68,7 @@ opens no files at all.
 | ID | Threat | Control | Test | Status |
 |---|---|---|---|---|
 | H19 | Text from the data becomes a formula | A text in a cell is stored as a text. In a formula data may only stand between quotation marks, which it cannot leave | `places_in_a_formula`, `texts_with_teeth` | ✅ |
+| H19a | The data brings more than texts: a cell with a link, a hidden sheet, a style | An object from the data is refused wherever it would become part of the document | `data_brings_no_parts_of_the_document` | ✅ |
 | H20 | Such a text becomes a formula later, when somebody saves the sheet as CSV and opens that | Not in Heseb's hands: the text has to stay what it is | | ☐ |
 | H21 | A new formula sends data out when Excel calculates it: `WEBSERVICE`, `IMAGE`, `RTD`, cubes and others. Found while this was written: it was not said | A warning names them, before all others; `--closed`, or `Limits::closed`, refuses them | `what_reaches_out_is_named`, `formulas_that_reach_out_can_be_refused` | ✅ refusing is the caller's choice |
 | H22 | Formulas that start programs: DDE, `CALL`, `EXEC`, other workbooks | Not accepted as formulas | `what_reaches_out_is_named` | ✅ |
