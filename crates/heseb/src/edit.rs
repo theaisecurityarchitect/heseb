@@ -26,7 +26,9 @@ use crate::build::shift;
 use crate::decode::{Cx, Decode, Defs, decode_object, segment as esc, suggest};
 use crate::formula::Value;
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
-use crate::formula::check::{check, outside_warning, sound};
+use crate::formula::check::{
+    bare, check, names_that_reach_out, note_outside, outside_warning, sound,
+};
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
@@ -986,6 +988,21 @@ impl Work<'_, '_> {
                 None => eng.forget_name(&n.name, scope),
             }
         }
+        if changed {
+            let names: Vec<(String, Arc<Expr>)> = readable
+                .iter()
+                .map(|(name, _, e)| (bare(name), Arc::clone(e)))
+                .collect();
+            eng.reaching = names_that_reach_out(&names);
+            for n in &self.book.names {
+                let known = eng.reaching.contains_key(&bare(&n.name));
+                // Also where Heseb cannot read the formula of the name.
+                let first = || crate::book::calls_out(&n.refers);
+                if let (false, Some(what)) = (known, first()) {
+                    eng.reaching.insert(bare(&n.name), what);
+                }
+            }
+        }
         // The same for a name that holds what Heseb does not know.
         let unsound: Vec<(&str, Option<u32>)> = readable
             .iter()
@@ -1135,6 +1152,10 @@ impl Work<'_, '_> {
                     Body::Formula(e) => {
                         let table = eng.table_at(key.0 as u32, cell);
                         if let Some(from) = from {
+                            // A copy is one more formula that asks outside.
+                            for f in note_outside(&e, &eng, key.0 as u32) {
+                                self.err(&path, f.message, f.hint);
+                            }
                             // It stands in the file already, and is treated
                             // as it is there.
                             let si = key.0 as u32;

@@ -42,11 +42,13 @@ impl fmt::Display for Problem {
     }
 }
 
-/// Whether a character steers a terminal or turns the direction of a text,
-/// so that a line shows something else than it says.
+/// Whether a character steers a terminal, turns the direction of a text or
+/// is there without being seen, so that a line shows something else than it says.
 pub fn steers(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// A text for a line on a screen, with the characters that steer it written
@@ -83,7 +85,13 @@ pub struct Cx {
     /// The deepest nesting of elements allowed.
     pub max_depth: usize,
     depth: usize,
+    /// The bytes that what was decoded takes in memory, as a lower bound.
+    taken: u64,
 }
+
+/// The most of it. Small input can ask for much: an object without any
+/// content takes hundreds of bytes.
+const MAX_TAKEN: u64 = 3 << 29;
 
 impl Cx {
     /// A fresh context.
@@ -94,7 +102,21 @@ impl Cx {
             dropped: 0,
             max_depth,
             depth: 0,
+            taken: 0,
         }
+    }
+
+    /// Counts the memory for `n` values. Says no, once, when it is too much.
+    fn takes<T>(&mut self, n: usize) -> bool {
+        let before = self.taken;
+        self.taken = before.saturating_add(n as u64 * size_of::<T>() as u64);
+        if before <= MAX_TAKEN && self.taken > MAX_TAKEN {
+            self.error(
+                "from here on the input takes more memory than Heseb allows",
+                Some("split it into several files".into()),
+            );
+        }
+        self.taken <= MAX_TAKEN
     }
 
     /// The path to the current value as a JSON Pointer.
@@ -379,6 +401,9 @@ pub fn decode_object<T: Object>(v: &Value, cx: &mut Cx) -> Option<T> {
         cx.expected(&format!("an object ({})", T::NAME), v);
         return None;
     };
+    if !cx.takes::<T>(1) {
+        return None;
+    }
     Some(decode_map(map, cx))
 }
 
@@ -762,6 +787,9 @@ impl<T: Decode> Decode for Vec<T> {
             cx.expected("an array", v);
             return None;
         };
+        if !cx.takes::<T>(items.len()) {
+            return None;
+        }
         let mut out = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
             if let Some(x) = cx.index(i, |cx| T::decode(item, cx)) {

@@ -2,6 +2,7 @@
 
 use super::drawings::MAX_SIDE;
 use super::*;
+use crate::edit::patch::coded;
 use crate::model::{Paint, Slicer, SlicerTitle, TextBox};
 
 /// A checked slicer.
@@ -172,8 +173,6 @@ impl Builder<'_> {
             path,
         )?;
         // The name of a column may hold what a name of the workbook may not.
-        // Nor should one hold what reads like a code for a character.
-        let label = label.replace("_x", "x");
         let plain: String = label
             .chars()
             .map(|c| if plain_sign(c) { c } else { '_' })
@@ -186,6 +185,12 @@ impl Builder<'_> {
             } else {
                 (format!("{label} {n}"), format!("Slicer_{plain}{n}"))
             };
+            // Nor should one read like a code for a character.
+            let clear = |s: String| match coded(&s) == s {
+                true => s,
+                false => s.replace("_x", "_X"),
+            };
+            let (name, cache) = (clear(name), clear(cache));
             n += 1;
             if !self.taken_slicers.contains(&name.to_lowercase())
                 && !self.taken_names.contains(&cache.to_lowercase())

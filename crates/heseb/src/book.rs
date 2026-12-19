@@ -373,30 +373,107 @@ pub fn relationships(
 /// name, and how often.
 pub type Outside = BTreeMap<String, usize>;
 
-/// Counts the functions in a stored formula that reach out of the workbook.
-pub fn outside_calls(formula: &str, out: &mut Outside) {
-    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_');
+/// Functions that run programs or read files where a workbook with macros or
+/// its names may hold them. In new formulas Heseb knows none of them.
+const RUNS: &[&str] = &[
+    "CALL",
+    "EXEC",
+    "EXECUTE",
+    "FOPEN",
+    "IMPORTCSV",
+    "IMPORTTEXT",
+    "INITIATE",
+    "PY",
+    "REGISTER",
+    "REGISTER.ID",
+    "RUN",
+    "SQL.REQUEST",
+];
+
+/// Goes over what in a stored formula reaches out of the workbook or runs
+/// something: functions, other workbooks, other programs.
+fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\');
     let mut rest = formula;
-    while let Some(start) = rest.find(in_word) {
-        let word = &rest[start..];
-        let end = word.find(|c| !in_word(c)).unwrap_or(word.len());
-        rest = &word[end..];
-        // The longest name has 19 characters, with its prefix 25.
-        if end > 40 || rest.starts_with('!') {
+    // Whether a [ would belong to the table named before it.
+    let mut after_word = false;
+    while let Some(c) = rest.chars().next() {
+        if in_word(c) {
+            let end = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
+            let word = &rest[..end];
+            rest = &rest[end..];
+            after_word = true;
+            // The longest name has 19 characters, with its prefixes 31.
+            if end > 40 || rest.starts_with('!') {
+                continue;
+            }
+            let name = word.to_ascii_uppercase();
+            let mut name = name.as_str();
+            for prefix in ["_XLFN.", "_XLWS.", "_XLETA."] {
+                name = name.strip_prefix(prefix).unwrap_or(name);
+            }
+            let called = || rest.trim_start().starts_with('(');
+            if let Some(what) = crate::formula::functions::reaches_out(name) {
+                found(what);
+            } else if name == "HYPERLINK" {
+                found("HYPERLINK");
+            } else if let (Some(what), true) = (RUNS.iter().find(|r| **r == name), called()) {
+                found(what);
+            }
             continue;
         }
-        let name = word[..end].to_ascii_uppercase();
-        let mut name = name.as_str();
-        for prefix in ["_XLFN.", "_XLWS.", "_XLETA."] {
-            name = name.strip_prefix(prefix).unwrap_or(name);
+        rest = &rest[c.len_utf8()..];
+        match c {
+            // A text, or the name of a sheet. A doubled quote in it only
+            // looks like the end of one and the start of the next.
+            '"' | '\'' => {
+                let end = rest.find(c).unwrap_or(rest.len());
+                if c == '\'' && rest[..end].contains('[') {
+                    found("references to other workbooks");
+                }
+                rest = rest.get(end + 1..).unwrap_or("");
+            }
+            '[' => {
+                let mut depth = 1usize;
+                let mut escaped = false;
+                let end = rest.find(|c| {
+                    match c {
+                        _ if escaped => escaped = false,
+                        '\'' => escaped = true,
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                rest = end.map_or("", |e| &rest[e + 1..]);
+                // [1]Sheet!A1 and [1]!Name, but not the [Column] of a table.
+                let other = rest.starts_with(|c| in_word(c) || matches!(c, '!' | '\''));
+                if !after_word && other {
+                    found("references to other workbooks");
+                }
+            }
+            '|' => found("links to programs (DDE)"),
+            _ => {}
         }
-        let what = match crate::formula::functions::reaches_out(name) {
-            Some(what) => what,
-            None if name == "HYPERLINK" => "HYPERLINK",
-            None => continue,
-        };
-        *out.entry(what.to_owned()).or_default() += 1;
+        after_word = false;
     }
+}
+
+/// Counts what in a stored formula reaches out of the workbook.
+pub fn outside_calls(formula: &str, out: &mut Outside) {
+    each_outside(formula, &mut |what| {
+        *out.entry(what.to_owned()).or_default() += 1;
+    });
+}
+
+/// The first of it.
+pub fn calls_out(formula: &str) -> Option<&'static str> {
+    let mut first = None;
+    each_outside(formula, &mut |what| {
+        first.get_or_insert(what);
+    });
+    first
 }
 
 /// What a relationship of a part stands for, if that reaches out of the
@@ -407,15 +484,20 @@ fn outside_kind(kind: &str, external: bool, target: &str) -> Option<String> {
     let what = match lower.as_str() {
         "hyperlink" => {
             let to = target.trim_start().to_ascii_lowercase();
-            let web = ["https://", "http://", "mailto:", "#"];
-            if !external || web.iter().any(|w| to.starts_with(w)) {
+            let web = ["https://", "http://", "mailto:"];
+            let here = to.starts_with('#') && !to.contains(['[', '\\', ':']);
+            if !external || here || web.iter().any(|w| to.starts_with(w)) {
                 return None;
             }
             "links to files or programs"
         }
-        "vbaproject" | "xlmacrosheet" | "xlintlmacrosheet" => "macros",
-        "externallink" => "links to other workbooks or programs",
-        "connections" => "data connections",
+        "vbaproject" | "xlmacrosheet" | "xlintlmacrosheet" | "dialogsheet" | "attachedtoolbars" => {
+            "macros"
+        }
+        "externallink" | "externallinkpath" | "xlexternallinkpath" => {
+            "links to other workbooks or programs"
+        }
+        "connections" | "querytable" => "data connections",
         "oleobject" | "package" => "embedded files",
         "control" | "activexcontrol" | "activexcontrolbinary" | "ctrlprop" => "controls",
         "webextension" | "webextensiontaskpanes" => "add-ins",
@@ -459,6 +541,37 @@ impl<'a> Book<'a> {
         }
         for n in &self.names {
             outside_calls(&n.refers, &mut out);
+        }
+        // The formulas of rules and of the columns of tables.
+        let sheets = self.sheets.iter().filter(|s| s.cells).map(|s| &s.part);
+        let mut parts: Vec<String> = sheets.cloned().collect();
+        parts.extend(self.pkg.names().map(str::to_owned).filter(|n| {
+            let n = n.to_ascii_lowercase();
+            n.contains("tables/") && n.ends_with(".xml")
+        }));
+        for part in parts {
+            let text = self.pkg.read_text(&part)?;
+            let mut r = Reader::new(&text);
+            while let Some((t, _)) = r.next_token().map_err(|e| bad(&part, e))? {
+                let Token::Start { name, empty, .. } = t else {
+                    continue;
+                };
+                // <f> is the formula of a cell, which is counted there, but
+                // <xm:f> one of a rule.
+                let rule = match local(name) {
+                    "formula"
+                    | "formula1"
+                    | "formula2"
+                    | "calculatedColumnFormula"
+                    | "totalsRowFormula" => true,
+                    "f" => name.starts_with("xm:"),
+                    _ => false,
+                };
+                if rule && !empty {
+                    let formula = r.text().map_err(|e| bad(&part, e))?;
+                    outside_calls(&formula, &mut out);
+                }
+            }
         }
         Ok(out)
     }

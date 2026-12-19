@@ -174,7 +174,8 @@ Under `cells`, a range puts the same cell into each of its cells. A formula is
 moved along as when it is filled down or across in Excel: `"D2:D20":
 { "formula": "=B2*C2" }` puts `=B3*C3` into D3. Parts fixed with `$` stay.
 A cell described twice gets both looks; two contents for one cell are an
-error.
+error. But a key written twice in one JSON object is JSON's own affair: the
+last one counts.
 
 A cell with `colspan` or `rowspan` is merged with the cells beside or below
 it. Those cells stay `null`.
@@ -282,7 +283,9 @@ Excel, with the reason. So is the search for regular expressions with
 the workbook once Excel calculates them, and `HYPERLINK` may lead to a file or
 a program. A warning names them. With `--closed`, or `closed` in the limits of
 the library, they are errors; `HYPERLINK` is then allowed where its address
-begins with a text such as `"https://"`, `"mailto:"` or `"#"`.
+begins with a text such as `"https://"` or `"mailto:"`, or names a place in
+the workbook as `"#Sheet!A1"`. After a `"#"` the text must hold the sheet
+already if more is joined on: `"#Sheet!A"&B1`.
 
 `GROUPBY` and `PIVOTBY` are calculated with one function, such as `SUM` or a
 `LAMBDA` of one parameter: over one column of groups with totals above, below
@@ -362,7 +365,8 @@ library, `parse_with_data_from` takes any reader.
 
 A table in CSV comes with `--csv orders=orders.csv`, as often as there are
 tables, and becomes the list `orders`; it replaces a list of that name in
-`data`. For a table with `from`, the fields carry the names written in the
+`data`. Two columns of the same name are an error, also where nothing uses
+them. For a table with `from`, the fields carry the names written in the
 first line. Placeholders name them as `--csv` does in Medu, with `_` for what
 cannot stand in a path: `Unit price` is `{{it.Unit_price}}`. Comma,
 semicolon, tab or bar counts if it gives every line as many cells as the

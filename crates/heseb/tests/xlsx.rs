@@ -2584,7 +2584,7 @@ fn slicers_of_tables() {
     let odd = parts(&odd.xlsx);
     let list = &odd["xl/slicers/slicer1.xml"];
     assert!(
-        list.contains("name=\"ax000a_½\" cache=\"Slicer_ax000a__\" caption=\"_x005F_x0041_\""),
+        list.contains("name=\"a_X000a_½\" cache=\"Slicer_a_X000a__\" caption=\"_x005F_x0041_\""),
         "{list}"
     );
     let cache = &odd["xl/slicerCaches/slicerCache1.xml"];

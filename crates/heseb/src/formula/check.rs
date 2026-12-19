@@ -1,7 +1,8 @@
 //! Checks a formula without calculating it: known functions, the right
 //! number of arguments, and references that exist.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::ast::{BinOp, ErrKind, Expr, SheetRef, TableItem};
 use super::engine::Engine;
@@ -48,24 +49,116 @@ pub fn sound(expr: &Expr, eng: &Engine, sheet: u32, cell: CellRef, table: Option
 /// place in the workbook. Anything else may be a file or a program.
 fn leads_to_the_web(target: &Expr) -> bool {
     let mut first = target.unparen();
+    let mut joined = false;
     while let Expr::Binary(BinOp::Concat, a, _) = first {
         first = a.unparen();
+        joined = true;
     }
     let Expr::Str(s) = first else { return false };
+    // A place in the workbook: "#[file]S!A1" is one in another, so the sheet
+    // must stand there already where more is joined on.
+    if let Some(place) = s.strip_prefix('#') {
+        return !place.contains(['[', '\\', ':']) && (!joined || place.contains('!'));
+    }
     let s = s.to_ascii_lowercase();
-    ["https://", "http://", "mailto:", "#"]
+    ["https://", "http://", "mailto:"]
         .iter()
         .any(|w| s.starts_with(w))
 }
 
+/// What a part of a formula does that reaches out of the workbook.
+fn way_out(e: &Expr) -> Option<&'static str> {
+    match e {
+        Expr::Func(name) if name == "HYPERLINK" => Some("HYPERLINK"),
+        Expr::Func(name) => functions::reaches_out(name),
+        Expr::Call(name, args) if name == "HYPERLINK" => args
+            .first()
+            .is_some_and(|a| !leads_to_the_web(a))
+            .then_some("HYPERLINK"),
+        Expr::Call(name, _) => functions::reaches_out(name),
+        _ => None,
+    }
+}
+
+/// The names of a workbook that reach out of it, by themselves or through
+/// others, in lower case and without their sheet.
+pub fn names_that_reach_out(names: &[(String, Arc<Expr>)]) -> HashMap<String, &'static str> {
+    let mut out: HashMap<String, &'static str> = HashMap::new();
+    let mut used_by: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut open: Vec<String> = Vec::new();
+    for (name, expr) in names {
+        expr.walk(|e| {
+            if let Some(what) = way_out(e) {
+                if out.insert(name.clone(), what).is_none() {
+                    open.push(name.clone());
+                }
+            }
+            if let Expr::Name(n) | Expr::Call(n, _) = e {
+                used_by.entry(bare(n)).or_default().push(name);
+            }
+        });
+    }
+    while let Some(name) = open.pop() {
+        let what = out[&name];
+        for user in used_by.remove(&name).unwrap_or_default() {
+            if !out.contains_key(user) {
+                out.insert(user.to_owned(), what);
+                open.push(user.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// A name in lower case, without the sheet it belongs to.
+pub fn bare(name: &str) -> String {
+    let name = name.rsplit_once('!').map_or(name, |(_, n)| n);
+    name.to_lowercase()
+}
+
+/// Notes what in a new formula reaches out of the workbook, also through the
+/// names of the workbook. Where that is not wanted, it is a finding.
+pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
+    let mut out = Vec::new();
+    expr.walk(|e| {
+        if let Some(what) = way_out(e) {
+            outside(what, None, eng, &mut out);
+            return;
+        }
+        // Whether LET or LAMBDA gives the name another meaning here is not
+        // looked at: it may do so in one place and not in another.
+        let (Expr::Name(n) | Expr::Call(n, _)) = e else {
+            return;
+        };
+        if matches!(e, Expr::Call(..)) && functions::lookup(n).is_some() {
+            return;
+        }
+        if let Some(what) = eng.reaching.get(&bare(n)) {
+            outside(what, Some(n), eng, &mut out);
+        } else if eng.closed && eng.name(n, sheet).is_some_and(|d| !d.known) {
+            out.push(finding(
+                format!(
+                    "Heseb cannot tell whether the name \"{n}\" reaches out of the workbook, which is switched off here"
+                ),
+                None,
+            ));
+        }
+    });
+    out
+}
+
 /// Notes that a new formula reaches out of the workbook, and refuses it
 /// where that is not wanted.
-fn outside(what: &'static str, eng: &Engine, out: &mut Vec<Finding>) {
+fn outside(what: &'static str, name: Option<&str>, eng: &Engine, out: &mut Vec<Finding>) {
     *eng.outside.borrow_mut().entry(what).or_default() += 1;
     if eng.closed {
+        let who = match name {
+            Some(n) => format!("the name \"{n}\" uses {what} and"),
+            None => what.to_owned(),
+        };
         out.push(finding(
-            format!("{what} reaches out of the workbook, which is switched off here"),
-            (what == "HYPERLINK").then(|| {
+            format!("{who} reaches out of the workbook, which is switched off here"),
+            (what == "HYPERLINK" && name.is_none()).then(|| {
                 "let its address begin with a text such as \"https://\", \"mailto:\" or \"#\""
                     .into()
             }),
@@ -97,7 +190,11 @@ fn look(
     table: Option<u32>,
     hints: bool,
 ) -> Vec<Finding> {
-    let mut out = Vec::new();
+    let mut out = if hints {
+        note_outside(expr, eng, sheet)
+    } else {
+        Vec::new()
+    };
     // Names bound by LET and LAMBDA anywhere in the formula.
     let mut bound: HashSet<String> = HashSet::new();
     expr.walk(|e| {
@@ -239,12 +336,6 @@ fn look(
                 }
             }
         }
-        Expr::Func(name) if hints && functions::reaches_out(name).is_some() => {
-            if let Some(what) = functions::reaches_out(name) {
-                outside(what, eng, &mut out);
-            }
-        }
-        Expr::Func(name) if hints && name == "HYPERLINK" => outside("HYPERLINK", eng, &mut out),
         Expr::Func(name) if functions::lookup(name).is_none() => out.push(finding(
             format!("{name} is not a function Excel knows"),
             None,
@@ -276,13 +367,6 @@ fn look(
                 ));
                 return;
             };
-            if hints {
-                if let Some(what) = functions::reaches_out(name) {
-                    outside(what, eng, &mut out);
-                } else if name == "HYPERLINK" && args.first().is_some_and(|a| !leads_to_the_web(a)) {
-                    outside("HYPERLINK", eng, &mut out);
-                }
-            }
             let n = args.len();
             // `F()` is written with no argument, not with an empty one.
             if n < def.min as usize || n > def.max as usize {

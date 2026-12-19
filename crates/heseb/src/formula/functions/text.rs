@@ -5,7 +5,7 @@ use super::criteria::wildcard_match;
 use super::math::round_half;
 use super::{ALL, FuncDef, MANY, NONE, func, func_a, func_e};
 use crate::formula::ast::ErrKind;
-use crate::formula::engine::R;
+use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_text};
 use crate::formula::value::{Array, Value, general, parse_number};
 
@@ -47,7 +47,14 @@ fn find_units(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    (start..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
+    // Both as bytes of a text, where the search is quick whatever they hold.
+    let code = |u: &[u16]| -> String {
+        let one = |u: &u16| char::from_u32(0x1_0000 + u32::from(*u)).unwrap_or(' ');
+        u.iter().map(one).collect()
+    };
+    code(&hay[start.min(hay.len())..])
+        .find(&code(needle))
+        .map(|i| start + i / 4)
 }
 
 fn lower(s: &str) -> String {
@@ -321,7 +328,10 @@ pub const FUNCS: &[FuncDef] = &[
         for (i, c) in hay_c.iter().enumerate() {
             if unit_pos >= start {
                 cx.eng.tick((hay_c.len() - i) as u64 + 1)?;
-                if wildcard_match(&pattern, &hay_c[i..]) {
+                let mut work = 0;
+                let fits = wildcard_match(&pattern, &hay_c[i..], &mut work);
+                cx.eng.tick(work)?;
+                if fits {
                     return Ok(Value::Num(unit_pos as f64 + 1.0));
                 }
             }
@@ -599,17 +609,26 @@ pub const FUNCS: &[FuncDef] = &[
             Some(v) => cx.scalar(v)?,
             None => Value::Err(ErrKind::NA),
         };
-        let split = |s: &str, ds: &[String]| -> Vec<String> {
+        let split = |s: &str, ds: &[String]| -> R<Vec<String>> {
             if ds.is_empty() {
-                return vec![s.to_owned()];
+                return Ok(vec![s.to_owned()]);
             }
             let mut parts = Vec::new();
             let mut rest = s;
+            // Where each delimiter was found last, so that it is not looked
+            // for again before that is passed.
+            let mut next: Vec<Option<usize>> = vec![Some(0); ds.len()];
+            let mut known = vec![false; ds.len()];
             loop {
                 // The delimiter that comes first; of several at one place, the longest.
                 let mut best: Option<(usize, usize)> = None;
-                for d in ds {
-                    let found = if insensitive {
+                let at = s.len() - rest.len();
+                cx.eng.tick(ds.len() as u64)?;
+                for (k, d) in ds.iter().enumerate() {
+                    let found = if known[k] && next[k].is_none_or(|p| p >= at) {
+                        next[k].map(|p| p - at)
+                    } else if insensitive {
+                        cx.eng.tick(rest.len() as u64)?;
                         let (lr, ld) = (rest.to_lowercase(), d.to_lowercase());
                         if lr.len() == rest.len() {
                             lr.find(&ld)
@@ -619,6 +638,10 @@ pub const FUNCS: &[FuncDef] = &[
                     } else {
                         rest.find(d.as_str())
                     };
+                    if !known[k] || next[k].is_some_and(|p| p < at) {
+                        cx.eng.tick(found.unwrap_or(rest.len()) as u64 / 8)?;
+                    }
+                    (known[k], next[k]) = (true, found.map(|i| i + at));
                     if let Some(i) = found {
                         if best.is_none_or(|(bi, bl)| i < bi || (i == bi && d.len() > bl)) {
                             best = Some((i, d.len()));
@@ -642,16 +665,21 @@ pub const FUNCS: &[FuncDef] = &[
             if ignore_empty {
                 parts.retain(|p| !p.is_empty());
             }
-            parts
+            Ok(parts)
         };
         cx.eng
-            .tick(text.len() as u64 * (col_delims.len() + row_delims.len() + 1) as u64)?;
-        let rows: Vec<Vec<String>> = split(&text, &row_delims)
+            .tick(text.len() as u64 + (col_delims.len() + row_delims.len()) as u64)?;
+        let rows = split(&text, &row_delims)?
             .iter()
             .map(|r| split(r, &col_delims))
-            .collect();
+            .collect::<R<Vec<Vec<String>>>>()?;
         let width = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
         let height = rows.len().max(1);
+        if width.saturating_mul(height) > MAX_ARRAY_CELLS {
+            return Err(Stop::Unknown(
+                "the array is larger than Heseb calculates with".into(),
+            ));
+        }
         let mut data = Vec::with_capacity(width * height);
         for r in 0..height {
             for c in 0..width {

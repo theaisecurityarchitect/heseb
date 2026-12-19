@@ -10,7 +10,7 @@ use crate::addr::{MAX_COLS, MAX_ROWS, Range, col_name, quote_sheet};
 use crate::formula::ast::{ErrKind, Expr, display};
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::Cx;
-use crate::formula::value::{AreaRef, Array, Value, compare, compare_cost, length};
+use crate::formula::value::{AreaRef, Array, Value, compare_counted, length};
 
 /// How a value is looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +36,13 @@ fn kind(v: &Value) -> u8 {
 }
 
 /// Finds `needle` in `hay`, which need not be sorted.
-pub fn search(needle: &Value, hay: &[Value], mode: Mode, reverse: bool) -> Option<usize> {
+pub fn search(
+    cx: &Cx,
+    needle: &Value,
+    hay: &[Value],
+    mode: Mode,
+    reverse: bool,
+) -> R<Option<usize>> {
     let needle = match needle {
         Value::Empty => &Value::Num(0.0),
         other => other,
@@ -53,41 +59,59 @@ pub fn search(needle: &Value, hay: &[Value], mode: Mode, reverse: bool) -> Optio
             for i in order {
                 if let Value::Text(t) = &hay[i] {
                     let text: Vec<char> = t.chars().flat_map(char::to_lowercase).collect();
-                    if wildcard_match(&pattern, &text) {
-                        return Some(i);
+                    let mut work = length(&hay[i]) / 8;
+                    let fits = wildcard_match(&pattern, &text, &mut work);
+                    cx.eng.tick(work)?;
+                    if fits {
+                        return Ok(Some(i));
                     }
                 }
             }
-            return None;
+            return Ok(None);
         }
     }
+    let order_of = |a: &Value, b: &Value| -> R<Ordering> {
+        let (o, work) = compare_counted(a, b);
+        if work > 0 {
+            cx.eng.tick(work)?;
+        }
+        Ok(o)
+    };
     let mut best: Option<usize> = None;
     for i in order {
         let v = &hay[i];
         if kind(v) != k {
             continue;
         }
-        match compare(v, needle) {
-            Ordering::Equal => return Some(i),
+        match order_of(v, needle)? {
+            Ordering::Equal => return Ok(Some(i)),
             Ordering::Less if mode == Mode::OrSmaller => {
-                if best.is_none_or(|b| compare(v, &hay[b]) == Ordering::Greater) {
+                let beyond = match best {
+                    Some(b) => order_of(v, &hay[b])? == Ordering::Greater,
+                    None => true,
+                };
+                if beyond {
                     best = Some(i);
                 }
             }
             Ordering::Greater if mode == Mode::OrLarger => {
-                if best.is_none_or(|b| compare(v, &hay[b]) == Ordering::Less) {
+                let beyond = match best {
+                    Some(b) => order_of(v, &hay[b])? == Ordering::Less,
+                    None => true,
+                };
+                if beyond {
                     best = Some(i);
                 }
             }
             _ => {}
         }
     }
-    best
+    Ok(best)
 }
 
 /// Finds the place of `needle` in sorted values the way `VLOOKUP` and
 /// `MATCH` do without an exact match: the last value that is not beyond it.
-pub fn search_sorted(needle: &Value, hay: &[Value], ascending: bool) -> Option<usize> {
+pub fn search_sorted(cx: &Cx, needle: &Value, hay: &[Value], ascending: bool) -> R<Option<usize>> {
     let needle = match needle {
         Value::Empty => &Value::Num(0.0),
         other => other,
@@ -96,25 +120,18 @@ pub fn search_sorted(needle: &Value, hay: &[Value], ascending: bool) -> Option<u
     // A binary search over the values of the same kind, as Excel does it;
     // on values that are not sorted the answer is as arbitrary as Excel's.
     let idx: Vec<usize> = (0..hay.len()).filter(|&i| kind(&hay[i]) == k).collect();
+    let mut work = 0;
     let pos = idx.partition_point(|&i| {
-        let o = compare(&hay[i], needle);
+        let (o, cost) = compare_counted(&hay[i], needle);
+        work += cost;
         if ascending {
             o != Ordering::Greater
         } else {
             o != Ordering::Less
         }
     });
-    pos.checked_sub(1).map(|p| idx[p])
-}
-
-/// The steps that looking for a value counts as because of long texts.
-fn search_cost(needle: &Value, hay: &[Value]) -> u64 {
-    let Value::Text(p) = needle else { return 0 };
-    if has_wildcards(p) {
-        let work = 1 + p.len().min(255) as u64 / 8;
-        return hay.iter().map(length).sum::<u64>() / 8 * work;
-    }
-    hay.iter().map(|v| compare_cost(v, needle)).sum()
+    cx.eng.tick(work)?;
+    Ok(pos.checked_sub(1).map(|p| idx[p]))
 }
 
 fn exact_or_wildcard(needle: &Value) -> Mode {
@@ -163,11 +180,10 @@ fn lookup_table(cx: &mut Cx, a: &[Value], vertical: bool) -> R<Value> {
             }
         })
         .collect();
-    cx.eng.tick(search_cost(&needle, &keys))?;
     let found = if approximate {
-        search_sorted(&needle, &keys, true)
+        search_sorted(cx, &needle, &keys, true)?
     } else {
-        search(&needle, &keys, exact_or_wildcard(&needle), false)
+        search(cx, &needle, &keys, exact_or_wildcard(&needle), false)?
     };
     let i = found.ok_or(Stop::Err(ErrKind::NA))?;
     let j = index as usize - 1;
@@ -231,8 +247,8 @@ fn xsearch(
     if !matches!(order, 1 | -1 | 2 | -2) {
         return Err(ErrKind::Value.into());
     }
-    cx.eng.tick(hay.len() as u64 + search_cost(needle, hay))?;
-    Ok(search(needle, hay, mode, order == -1))
+    cx.eng.tick(hay.len() as u64)?;
+    search(cx, needle, hay, mode, order == -1)
 }
 
 fn sub_ref(area: AreaRef, r1: u32, c1: u32, r2: u32, c2: u32) -> Value {
@@ -465,9 +481,9 @@ pub const FUNCS: &[FuncDef] = &[
         let needle = cx.scalar(&a[0])?;
         let table = cx.array(&a[1])?;
         cx.eng.tick(table.data.len() as u64)?;
-        cx.eng.tick(search_cost(&needle, &table.data))?;
         if let Some(result) = a.get(2) {
-            let found = search_sorted(&needle, &table.data, true).ok_or(Stop::Err(ErrKind::NA))?;
+            let found =
+                search_sorted(cx, &needle, &table.data, true)?.ok_or(Stop::Err(ErrKind::NA))?;
             let res = cx.array(result)?;
             return Ok(res.data.get(found).cloned().unwrap_or(Value::Empty));
         }
@@ -483,7 +499,7 @@ pub const FUNCS: &[FuncDef] = &[
                 }
             })
             .collect();
-        let found = search_sorted(&needle, &keys, true).ok_or(Stop::Err(ErrKind::NA))?;
+        let found = search_sorted(cx, &needle, &keys, true)?.ok_or(Stop::Err(ErrKind::NA))?;
         Ok(if wide {
             table.get(table.rows - 1, found).clone()
         } else {
@@ -498,12 +514,11 @@ pub const FUNCS: &[FuncDef] = &[
             Some(v) => cx.int(v)?.signum(),
             None => 1,
         };
-        cx.eng
-            .tick(hay.data.len() as u64 + search_cost(&needle, &hay.data))?;
+        cx.eng.tick(hay.data.len() as u64)?;
         let found = match kind {
-            0 => search(&needle, &hay.data, exact_or_wildcard(&needle), false),
-            1 => search_sorted(&needle, &hay.data, true),
-            _ => search_sorted(&needle, &hay.data, false),
+            0 => search(cx, &needle, &hay.data, exact_or_wildcard(&needle), false)?,
+            1 => search_sorted(cx, &needle, &hay.data, true)?,
+            _ => search_sorted(cx, &needle, &hay.data, false)?,
         };
         match found {
             Some(i) => Ok(Value::Num(i as f64 + 1.0)),

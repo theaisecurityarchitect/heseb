@@ -1,5 +1,6 @@
 //! The values a formula works with, and how one kind turns into another.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -330,9 +331,11 @@ const fn passed_over(c: char) -> bool {
 /// What a text is sorted by first: signs before digits before letters,
 /// letters without their accents, also where the accent is a character of
 /// its own.
-fn sort_keys(s: &str) -> impl Iterator<Item = (u8, char)> {
+/// `seen` counts the characters looked at.
+fn sort_keys<'a>(s: &'a str, seen: &'a Cell<usize>) -> impl Iterator<Item = (u8, char)> + 'a {
     let skip = |c: &char| !passed_over(*c) && !matches!(c, '\u{300}'..='\u{36f}');
-    let lower = s.chars().flat_map(char::to_lowercase).filter(skip);
+    let counted = s.chars().inspect(|_| seen.set(seen.get() + 1));
+    let lower = counted.flat_map(char::to_lowercase).filter(skip);
     lower.flat_map(|c| {
         let plain = plain_letters(c);
         let own = plain.is_empty().then_some(c);
@@ -351,21 +354,46 @@ fn sort_keys(s: &str) -> impl Iterator<Item = (u8, char)> {
 /// beside "A", and "co-op" right after "coop". Texts that differ in anything
 /// but case are never equal.
 pub fn text_cmp(a: &str, b: &str) -> Ordering {
-    if a == b {
-        return Ordering::Equal;
+    text_cmp_counted(a, b).0
+}
+
+/// How many bytes two texts begin with that are the same, in whole
+/// characters.
+pub fn same_start(a: &str, b: &str) -> usize {
+    const RUN: usize = 32;
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let most = x.len().min(y.len());
+    let mut same = 0;
+    while same + RUN <= most && x[same..same + RUN] == y[same..same + RUN] {
+        same += RUN;
     }
+    while same < most && x[same] == y[same] {
+        same += 1;
+    }
+    while !a.is_char_boundary(same) {
+        same -= 1;
+    }
+    same
+}
+
+/// The same, with the steps it counts as because of long texts: for what was
+/// looked at, not for how long they are.
+fn text_cmp_counted(a: &str, b: &str) -> (Ordering, u64) {
     // What both begin with decides nothing, and bytes are compared fast.
-    let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-    let same = (0..=same)
-        .rev()
-        .find(|i| a.is_char_boundary(*i))
-        .unwrap_or(0);
-    let (a, b) = (&a[same..], &b[same..]);
-    let over = |s: &str| s.chars().filter(|c| passed_over(*c)).count();
-    sort_keys(a)
-        .cmp(sort_keys(b))
-        .then_with(|| over(a).cmp(&over(b)))
-        .then_with(|| lower_cmp(a, b))
+    let start = same_start(a, b);
+    let begin = start as u64 / 32;
+    let (a, b) = (&a[start..], &b[start..]);
+    if a == b {
+        return (Ordering::Equal, begin);
+    }
+    let seen = Cell::new(0usize);
+    let order = sort_keys(a, &seen).cmp(sort_keys(b, &seen));
+    let order = order.then_with(|| {
+        seen.set(seen.get() + (a.len() + b.len()) * 2);
+        let over = |s: &str| s.chars().filter(|c| passed_over(*c)).count();
+        over(a).cmp(&over(b)).then_with(|| lower_cmp(a, b))
+    });
+    (order, begin + long(seen.get()) / 4)
 }
 
 /// The bytes of a text beyond the first few, which the step for the value
@@ -380,11 +408,6 @@ pub fn length(v: &Value) -> u64 {
         Value::Text(t) => long(t.len()),
         _ => 0,
     }
-}
-
-/// The steps that comparing two values counts as, beside one.
-pub fn compare_cost(a: &Value, b: &Value) -> u64 {
-    length(a).min(length(b)) / 4
 }
 
 /// The steps that sorting values counts as, beside those for their number.
@@ -416,19 +439,25 @@ fn lower_cmp(a: &str, b: &str) -> Ordering {
 /// Orders two single values the way the comparison operators and sorting do.
 /// An empty cell counts as zero, or as an empty text next to a text.
 pub fn compare(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
+    compare_counted(a, b).0
+}
+
+/// The same, with the steps it counts as because of long texts.
+pub fn compare_counted(a: &Value, b: &Value) -> (Ordering, u64) {
+    let order = match (a, b) {
         (Value::Empty, Value::Empty) => Ordering::Equal,
-        (Value::Empty, Value::Text(t)) => text_cmp("", t),
-        (Value::Text(t), Value::Empty) => text_cmp(t, ""),
+        (Value::Empty, Value::Text(t)) => return text_cmp_counted("", t),
+        (Value::Text(t), Value::Empty) => return text_cmp_counted(t, ""),
         (Value::Empty, Value::Bool(b)) => false.cmp(b),
         (Value::Bool(b), Value::Empty) => b.cmp(&false),
         (Value::Empty, Value::Num(n)) => num_cmp(0.0, *n),
         (Value::Num(n), Value::Empty) => num_cmp(*n, 0.0),
         (Value::Num(x), Value::Num(y)) => num_cmp(*x, *y),
-        (Value::Text(x), Value::Text(y)) => text_cmp(x, y),
+        (Value::Text(x), Value::Text(y)) => return text_cmp_counted(x, y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         _ => a.rank().cmp(&b.rank()),
-    }
+    };
+    (order, 0)
 }
 
 /// A number as text when no format is given: up to fifteen digits, and an

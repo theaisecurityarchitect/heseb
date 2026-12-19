@@ -7,9 +7,7 @@ use std::sync::Arc;
 use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, TableRef, UnOp};
 use super::engine::{Engine, MAX_ARRAY_CELLS, R, Stop};
 use super::functions::{self, Kind};
-use super::value::{
-    AreaRef, Array, Lambda, Value, compare, compare_cost, general, length, parse_number,
-};
+use super::value::{AreaRef, Array, Lambda, Value, compare_counted, general, length, parse_number};
 use crate::addr::{CellRef, Range};
 
 /// How many expressions may be under way inside each other, through functions,
@@ -513,15 +511,17 @@ impl<'e> Cx<'e> {
                         for r in 0..rows {
                             for c in 0..cols {
                                 let (x, y) = (at(&a, r, c), at(&b, r, c));
-                                self.eng.tick(binary_cost(op, &x, &y))?;
-                                data.push(scalar_binary(op, &x, &y));
+                                let (v, cost) = scalar_binary(op, &x, &y);
+                                self.eng.tick(cost)?;
+                                data.push(v);
                             }
                         }
                         Ok(Value::Array(Arc::new(Array { rows, cols, data })))
                     }
                     _ => {
-                        self.eng.tick(binary_cost(op, &a, &b))?;
-                        Ok(scalar_binary(op, &a, &b))
+                        let (v, cost) = scalar_binary(op, &a, &b);
+                        self.eng.tick(cost)?;
+                        Ok(v)
                     }
                 }
             }
@@ -562,11 +562,7 @@ impl<'e> Cx<'e> {
     fn call_known(&mut self, def: &functions::FuncDef, args: Vec<Value>) -> R<Value> {
         let out = match def.kind {
             Kind::Unsupported | Kind::Special => return Err(unsupported(def.name)),
-            Kind::Fn {
-                f,
-                lift,
-                pass_errors,
-            } => {
+            Kind::Fn { lift, .. } => {
                 let mut vals = Vec::with_capacity(args.len());
                 let mut lifted = false;
                 for (i, mut v) in args.into_iter().enumerate() {
@@ -577,9 +573,9 @@ impl<'e> Cx<'e> {
                     vals.push(v);
                 }
                 if !lifted {
-                    self.apply(f, lift, pass_errors, &vals)
+                    self.apply(def, &vals)
                 } else {
-                    self.lifted(f, lift, pass_errors, &vals)
+                    self.lifted(def, lift, &vals)
                 }
             }
         };
@@ -590,13 +586,7 @@ impl<'e> Cx<'e> {
     }
 
     /// Calls a function for each value of the arguments that take one.
-    fn lifted(
-        &mut self,
-        f: functions::Func,
-        lift: u32,
-        pass_errors: bool,
-        vals: &[Value],
-    ) -> R<Value> {
+    fn lifted(&mut self, def: &functions::FuncDef, lift: u32, vals: &[Value]) -> R<Value> {
         let refs: Vec<&Value> = vals
             .iter()
             .enumerate()
@@ -614,7 +604,7 @@ impl<'e> Cx<'e> {
                         one[i] = at(v, r, c);
                     }
                 }
-                let v = self.apply(f, lift, pass_errors, &one)?;
+                let v = self.apply(def, &one)?;
                 data.push(match v {
                     Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
                     Value::Ref(_) | Value::Refs(_) => self.scalar(&v)?,
@@ -625,13 +615,15 @@ impl<'e> Cx<'e> {
         Ok(Value::Array(Arc::new(Array { rows, cols, data })))
     }
 
-    fn apply(
-        &mut self,
-        f: functions::Func,
-        lift: u32,
-        pass_errors: bool,
-        vals: &[Value],
-    ) -> R<Value> {
+    fn apply(&mut self, def: &functions::FuncDef, vals: &[Value]) -> R<Value> {
+        let Kind::Fn {
+            f,
+            lift,
+            pass_errors,
+        } = def.kind
+        else {
+            return Err(unsupported(def.name));
+        };
         if !pass_errors {
             for (i, v) in vals.iter().enumerate() {
                 if lift >> i.min(31) & 1 == 1 {
@@ -641,12 +633,19 @@ impl<'e> Cx<'e> {
                 }
             }
         }
+        // Getting a function to work takes longer than most of them work.
+        let begin = if searches(def.name) { 200 } else { 4 };
+        self.eng.tick(begin + vals.len() as u64)?;
         // Long texts cost whoever reads them, and memory once they are made.
-        self.eng.tick(vals.iter().map(length).sum::<u64>() / 8)?;
+        self.eng.tick(vals.iter().map(length).sum::<u64>() / 2)?;
+        // So do large arrays, but for those that only pick from them.
+        if !PICKS.contains(&def.name) {
+            self.eng.tick(vals.iter().map(cells).sum::<u64>() / 4)?;
+        }
         match f(self, vals) {
             Err(Stop::Err(e)) => Ok(Value::Err(e)),
             Ok(v) => {
-                self.eng.tick(length(&v))?;
+                self.eng.tick(length(&v) + cells(&v))?;
                 Ok(v)
             }
             other => other,
@@ -817,6 +816,7 @@ impl<'e> Cx<'e> {
         };
         match &v {
             Value::Array(a) => {
+                self.eng.tick(a.data.len() as u64)?;
                 if !a.data.iter().any(caught) {
                     return Ok(v);
                 }
@@ -873,8 +873,9 @@ impl<'e> Cx<'e> {
             if k.is_err() {
                 return Ok(k);
             }
-            self.eng.tick(compare_cost(&v, &k))?;
-            if compare(&v, &k) == Ordering::Equal && same_kind(&v, &k) {
+            let (order, cost) = compare_counted(&v, &k);
+            self.eng.tick(cost)?;
+            if order == Ordering::Equal && same_kind(&v, &k) {
                 return self.eval(&rest[i + 1]);
             }
             i += 2;
@@ -1452,22 +1453,36 @@ pub fn finite(n: f64) -> Result<f64, ErrKind> {
     }
 }
 
-/// The steps an operator counts as because of long texts. A text that is made
-/// counts in full, since it takes memory.
-fn binary_cost(op: BinOp, a: &Value, b: &Value) -> u64 {
-    match op {
-        BinOp::Concat => length(a) + length(b),
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compare_cost(a, b),
+/// Functions whose work does not grow with the arrays they are given, only
+/// with what they give back.
+const PICKS: &[&str] = &["INDEX", "ROWS", "COLUMNS", "TAKE", "DROP"];
+
+/// Whether a function adds up a series or searches for its result, which
+/// takes hundreds of rounds whatever it is given.
+fn searches(name: &str) -> bool {
+    const BEGIN: &[&str] = &[
+        "BESSEL", "BETA", "BINOM", "CHI", "F.", "FDIST", "FINV", "GAMMA", "NEGBINOM", "T.",
+        "TDIST", "TINV",
+    ];
+    BEGIN.iter().any(|b| name.starts_with(b)) || name == "CRITBINOM"
+}
+
+/// The values of an array, beyond the first few.
+fn cells(v: &Value) -> u64 {
+    match v {
+        Value::Array(a) => a.data.len().saturating_sub(8) as u64,
         _ => 0,
     }
 }
 
-fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
+/// What an operator gives for two values, and the steps it counts as because
+/// of long texts. A text that is made counts in full, since it takes memory.
+fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> (Value, u64) {
     if let Value::Err(e) = a {
-        return Value::Err(*e);
+        return (Value::Err(*e), 0);
     }
     if let Value::Err(e) = b {
-        return Value::Err(*e);
+        return (Value::Err(*e), 0);
     }
     let arith = |f: fn(f64, f64) -> Result<f64, ErrKind>| -> Value {
         match (to_num(a), to_num(b)) {
@@ -1478,7 +1493,7 @@ fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
             (Err(e), _) | (_, Err(e)) => Value::Err(e),
         }
     };
-    match op {
+    let v = match op {
         BinOp::Add => arith(|x, y| Ok(snap(x + y, x, y))),
         BinOp::Sub => arith(|x, y| Ok(snap(x - y, x, y))),
         BinOp::Mul => arith(|x, y| Ok(x * y)),
@@ -1504,14 +1519,22 @@ fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> Value {
             }
             (Err(e), _) | (_, Err(e)) => Value::Err(e),
         },
-        BinOp::Eq => Value::Bool(compare(a, b) == Ordering::Equal),
-        BinOp::Ne => Value::Bool(compare(a, b) != Ordering::Equal),
-        BinOp::Lt => Value::Bool(compare(a, b) == Ordering::Less),
-        BinOp::Le => Value::Bool(compare(a, b) != Ordering::Greater),
-        BinOp::Gt => Value::Bool(compare(a, b) == Ordering::Greater),
-        BinOp::Ge => Value::Bool(compare(a, b) != Ordering::Less),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let (o, cost) = compare_counted(a, b);
+            let holds = match op {
+                BinOp::Eq => o == Ordering::Equal,
+                BinOp::Ne => o != Ordering::Equal,
+                BinOp::Lt => o == Ordering::Less,
+                BinOp::Le => o != Ordering::Greater,
+                BinOp::Gt => o == Ordering::Greater,
+                _ => o != Ordering::Less,
+            };
+            return (Value::Bool(holds), cost);
+        }
         BinOp::Range | BinOp::Union | BinOp::Intersect => Value::Err(ErrKind::Value),
-    }
+    };
+    let cost = if op == BinOp::Concat { length(&v) } else { 0 };
+    (v, cost)
 }
 
 /// A sum or a difference that is only rounding noise next to its operands

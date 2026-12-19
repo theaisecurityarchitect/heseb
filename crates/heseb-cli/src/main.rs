@@ -58,7 +58,9 @@ fn plain(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         if c != '\n' && heseb::decode::steers(c) {
-            let _ = write!(out, "\\u{:04x}", u32::from(c));
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
         } else {
             out.push(c);
         }
@@ -128,6 +130,11 @@ fn write_output(output: &str, bytes: &[u8]) -> Result<(), String> {
 /// that was there stays whole if something goes wrong on the way.
 fn replace(output: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::ErrorKind;
+    // What stands for something open already, such as /dev/stdout, is not
+    // replaced, whatever it leads to.
+    if output.starts_with("/dev") {
+        return std::fs::write(output, bytes);
+    }
     // Where a link leads, the file is replaced and not the link.
     let place = match std::fs::canonicalize(output) {
         Ok(p) => p,
@@ -140,17 +147,22 @@ fn replace(output: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         // A pipe or a device.
         return std::fs::write(&place, bytes);
     }
-    if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
-        return Err(ErrorKind::PermissionDenied.into());
+    if old.is_some() {
+        // Only what may be written is replaced; the folder decides alone
+        // whether another file can be put in its place.
+        std::fs::OpenOptions::new().write(true).open(&place)?;
     }
-    let Some(name) = place.file_name() else {
+    #[cfg(unix)]
+    if old
+        .as_ref()
+        .is_some_and(|m| std::os::unix::fs::MetadataExt::nlink(m) > 1)
+    {
+        // The file has other names too, which are to show the same.
+        return std::fs::write(&place, bytes);
+    }
+    if place.file_name().is_none() {
         return Err(ErrorKind::InvalidInput.into());
-    };
-    let mut beside = std::ffi::OsString::from(".heseb-");
-    beside.push(std::process::id().to_string());
-    beside.push("-");
-    beside.push(name);
-    let beside = place.with_file_name(beside);
+    }
     let mut options = std::fs::OpenOptions::new();
     // Never through something that is there already.
     options.write(true).create_new(true);
@@ -160,7 +172,17 @@ fn replace(output: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         // As open as the old file only once it has the same rights.
         options.mode(0o600);
     }
-    let mut file = match options.open(&beside) {
+    let mut beside = place.clone();
+    let mut opened = Err(ErrorKind::AlreadyExists.into());
+    // A run that was cut off may have left one of these behind.
+    for n in 0..100 {
+        beside = place.with_file_name(format!(".heseb-{}-{n}", std::process::id()));
+        opened = options.open(&beside);
+        if !matches!(&opened, Err(e) if e.kind() == ErrorKind::AlreadyExists) {
+            break;
+        }
+    }
+    let mut file = match opened {
         Ok(f) => f,
         // The file may be written, but none beside it.
         Err(e)

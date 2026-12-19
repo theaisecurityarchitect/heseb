@@ -511,6 +511,23 @@ fn a_file_is_replaced_as_a_whole() {
         std::fs::set_permissions(&kept, mode(0o400)).expect("rights");
         assert!(!render(&kept).status.success());
         assert_eq!(std::fs::read(&kept).expect("there"), b"old");
+        // A second name of the file shows the new content too.
+        let (one, two) = (dir.join("one.xlsx"), dir.join("two.xlsx"));
+        std::fs::write(&one, "old").expect("a file");
+        std::fs::hard_link(&one, &two).expect("a second name");
+        assert!(render(&one).status.success());
+        assert_eq!(std::fs::read(&two).expect("there"), fresh);
+        // A name as long as names may be.
+        let long = dir.join(format!("{}.xlsx", "a".repeat(250)));
+        assert!(render(&long).status.success());
+        // What is open already is written to, also if it leads to a file.
+        let into = std::fs::File::create(dir.join("stream")).expect("a file");
+        let mut cmd = heseb();
+        cmd.arg("render").arg(&input).args(["-o", "/dev/stdout"]);
+        let done = cmd.stdout(into).status().expect("runs");
+        assert!(done.success());
+        let got = std::fs::read(dir.join("stream")).expect("there");
+        assert!(got.starts_with(&fresh), "{}", got.len());
     }
     assert!(render(&place).status.success());
     assert_eq!(std::fs::read(&place).expect("there"), fresh);

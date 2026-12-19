@@ -199,11 +199,10 @@ pub fn year_frac(start: f64, end: f64, basis: i64) -> Result<f64, ErrKind> {
                     365.0
                 }
             } else {
-                let mut days = 0.0;
-                for y in y1..=y2 {
-                    days += if date::is_leap(y) { 366.0 } else { 365.0 };
-                }
-                days / (y2 - y1 + 1) as f64
+                let years = y2 - y1 + 1;
+                let leap_before = |y: i64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
+                let leap = leap_before(y2 + 1) - leap_before(y1);
+                (years * 365 + leap) as f64 / years as f64
             };
             Ok((b - a) / year_len)
         }

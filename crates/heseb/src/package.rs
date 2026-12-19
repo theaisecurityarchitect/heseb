@@ -35,6 +35,11 @@ impl Default for PackageLimits {
     }
 }
 
+/// The largest part that only says how parts belong together, and the most
+/// of all of these that are read. Each entry in them is kept in memory.
+const MAX_LINKS: u64 = 8 << 20;
+const MAX_ALL_LINKS: u64 = 32 << 20;
+
 #[derive(Debug, Clone)]
 enum Content {
     /// As it stands in the file that was read.
@@ -55,6 +60,8 @@ pub struct Package<'a> {
     index: BTreeMap<String, usize>,
     /// The bytes unpacked so far.
     spent: u64,
+    /// Those of parts that say how parts belong together.
+    links: u64,
 }
 
 fn zip_error(e: &zip::result::ZipError) -> String {
@@ -105,6 +112,13 @@ impl<'a> Package<'a> {
                 // Folders carry nothing; they are left out when writing.
                 continue;
             }
+            // A link instead of a file could lead whoever unpacks it away.
+            if file
+                .unix_mode()
+                .is_some_and(|m| !matches!(m & 0o170_000, 0 | 0o100_000))
+            {
+                return Err(format!("the part {name} is a link and not a file"));
+            }
             // Entries that share their bytes would each be copied in full.
             packed = packed.saturating_add(file.compressed_size());
             if packed > source.len() as u64 {
@@ -138,6 +152,7 @@ impl<'a> Package<'a> {
             order,
             index,
             spent: 0,
+            links: 0,
         })
     }
 
@@ -188,6 +203,12 @@ impl<'a> Package<'a> {
                     ));
                 }
                 self.spent += data.len() as u64;
+                if name.to_ascii_lowercase().ends_with(".rels") {
+                    self.links += data.len() as u64;
+                    if data.len() as u64 > MAX_LINKS || self.links > MAX_ALL_LINKS {
+                        return Err(format!("the part {name} is larger than such a part may be"));
+                    }
+                }
                 Ok(data)
             }
             None => Err(format!("the file has no part {name}")),
@@ -248,7 +269,12 @@ impl<'a> Package<'a> {
                 None => {}
                 Some(Content::Stored(i)) => {
                     let file = zip.by_index_raw(*i).map_err(|e| zip_error(&e))?;
-                    out.raw_copy_file(file).map_err(|e| write_error(&e))?;
+                    let done = if file.name_raw().starts_with(b"/") {
+                        out.raw_copy_file_rename(file, name)
+                    } else {
+                        out.raw_copy_file(file)
+                    };
+                    done.map_err(|e| write_error(&e))?;
                 }
                 Some(Content::New(data)) => {
                     out.start_file(name.as_str(), fresh.large_file(data.len() > 0xffff_0000))
@@ -435,6 +461,32 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[test]
+    fn links_are_refused_and_names_cleaned() {
+        let file = archive(&[("/xl/a.xml", b"1"), ("b.xml", b"2")]);
+        let p = Package::open(&file, &PackageLimits::default()).expect("open");
+        let out = p.finish().expect("finish");
+        let zip = ZipArchive::new(Cursor::new(&out[..])).expect("zip");
+        for name in zip.file_names() {
+            let name = name.expect("a name");
+            assert!(!name.starts_with('/'), "{name}");
+        }
+
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        out.add_symlink("a.xml", "/etc/passwd", SimpleFileOptions::default())
+            .expect("link");
+        let file = out.finish().expect("finish").into_inner();
+        let e = Package::open(&file, &PackageLimits::default()).expect_err("a link");
+        assert!(e.contains("link"), "{e}");
+    }
+
+    #[test]
+    fn parts_about_parts_are_small() {
+        let file = archive(&[("_rels/.rels", &vec![b' '; 9 << 20]), ("a.xml", b"2")]);
+        let mut p = Package::open(&file, &PackageLimits::default()).expect("open");
+        assert!(p.read("_rels/.rels").is_err() && p.read("a.xml").is_ok());
     }
 
     #[test]

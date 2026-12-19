@@ -106,7 +106,8 @@ fn combin(n: f64, k: f64) -> Result<f64, ErrKind> {
     while i < k {
         r = r * (n - i) / (i + 1.0);
         i += 1.0;
-        if i > 1e6 {
+        // It only grows, and soon no number can hold it.
+        if i > 1e6 || !r.is_finite() {
             return Err(ErrKind::Num);
         }
     }
@@ -114,7 +115,7 @@ fn combin(n: f64, k: f64) -> Result<f64, ErrKind> {
 }
 
 fn gcd(mut a: f64, mut b: f64) -> f64 {
-    while b != 0.0 {
+    while b > 0.0 {
         let t = a % b;
         a = b;
         b = t;
@@ -206,14 +207,13 @@ pub fn matching(cx: &Cx, values: Option<&Value>, pairs: &[Value]) -> R<(Vec<Valu
     let mut out = Vec::new();
     let mut count = 0u64;
     for i in 0..n {
-        let cost = crits.iter().enumerate();
-        cx.eng
-            .tick(cost.map(|(k, c)| c.cost(&grids[k].data[i])).sum())?;
-        if crits
+        let mut work = 0;
+        let fits = crits
             .iter()
             .enumerate()
-            .all(|(k, c)| c.matches(&grids[k].data[i]))
-        {
+            .all(|(k, c)| c.matches_counted(&grids[k].data[i], &mut work));
+        cx.eng.tick(work)?;
+        if fits {
             count += 1;
             if values.is_some() {
                 out.push(grids[crits.len()].data[i].clone());
@@ -694,6 +694,9 @@ pub const FUNCS: &[FuncDef] = &[
                 return ok(0.0);
             }
             l = l / gcd(l, n) * n;
+            if l > 9_007_199_254_740_992.0 {
+                return Err(super::open_question("for a result beyond 2^53"));
+            }
         }
         ok(l)
     }),
@@ -708,6 +711,9 @@ pub const FUNCS: &[FuncDef] = &[
             }
             total += n;
             r *= combin(total, n)?;
+            if !f64::is_finite(r) {
+                return Err(ErrKind::Num.into());
+            }
         }
         ok(r)
     }),
@@ -1012,6 +1018,7 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("ARABIC", 1, 1, ALL, |cx, a| {
         let s = cx.text(&a[0])?.trim().to_ascii_uppercase();
+        cx.eng.tick(s.len() as u64)?;
         let (neg, body) = match s.strip_prefix('-') {
             Some(b) => (true, b),
             None => (false, s.as_str()),

@@ -326,6 +326,9 @@ pub struct Engine {
     pub closed: bool,
     /// What the new formulas use that reaches out, and how often.
     pub outside: RefCell<BTreeMap<&'static str, usize>>,
+    /// The names of an existing workbook that reach out of it, in lower
+    /// case and without their sheet, and by which function.
+    pub reaching: HashMap<String, &'static str>,
     /// The last regular expression read, and whether without regard to case.
     pub(super) pattern: RefCell<Option<(String, bool, Arc<super::regex::Regex>)>>,
 }

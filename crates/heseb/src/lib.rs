@@ -380,13 +380,6 @@ pub fn parse_with_data_from(
 /// the data of the workbook, where both have a name.
 pub fn parse_with(json: &str, data: Handed<'_>, limits: &Limits) -> Result<Workbook, Error> {
     use decode::{Cx, Decode};
-    let invalid = |path: &str, message: String, hint: Option<String>| {
-        Error::Invalid(vec![Problem {
-            path: path.to_owned(),
-            message,
-            hint,
-        }])
-    };
     let bytes = json.len();
     if bytes > limits.input_bytes {
         return Err(invalid(
@@ -444,6 +437,7 @@ pub fn parse_with(json: &str, data: Handed<'_>, limits: &Limits) -> Result<Workb
             }
         },
     }
+    few_enough(map, limits)?;
     let wb = Workbook::decode(&value, &mut cx);
     drop(value);
     let problems = cx.finish();
@@ -454,6 +448,52 @@ pub fn parse_with(json: &str, data: Handed<'_>, limits: &Limits) -> Result<Workb
         }
         _ => Err(Error::Invalid(problems)),
     }
+}
+
+fn invalid(path: &str, message: String, hint: Option<String>) -> Error {
+    Error::Invalid(vec![Problem {
+        path: path.to_owned(),
+        message,
+        hint,
+    }])
+}
+
+/// Counts the sheets and rows before anything is made of them.
+fn few_enough(
+    map: &serde_json::Map<String, serde_json::Value>,
+    limits: &Limits,
+) -> Result<(), Error> {
+    let Some(sheets) = map.get("sheets").and_then(|s| s.as_array()) else {
+        return Ok(());
+    };
+    if sheets.len() > limits.sheets {
+        return Err(invalid(
+            "/sheets",
+            format!("a workbook has up to {} sheets", limits.sheets),
+            None,
+        ));
+    }
+    let mut all = 0u64;
+    for (i, sheet) in sheets.iter().enumerate() {
+        let rows = sheet.get("rows").and_then(|r| r.as_array());
+        let rows = rows.map_or(0, Vec::len);
+        all += rows as u64;
+        if rows > addr::MAX_ROWS as usize {
+            return Err(invalid(
+                &format!("/sheets/{i}/rows"),
+                format!("there are {rows} rows; a sheet has {}", addr::MAX_ROWS),
+                None,
+            ));
+        }
+    }
+    if all > limits.cells {
+        return Err(invalid(
+            "/sheets",
+            format!("there are {all} rows; the limit is {}", limits.cells),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Reads a workbook description, places everything, and checks and

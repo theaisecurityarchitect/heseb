@@ -24,10 +24,15 @@ A program reads this before it writes its changes.
 
 Under `outside` it counts what reaches out of the workbook or may run: macros,
 links to other workbooks, programs and files, data connections, embedded
-files, controls, add-ins, and functions such as `WEBSERVICE` in cells and
-names. Charts bring embedded files of their own, so not everything there is
+files, controls, add-ins, and what formulas in cells, names, rules and the
+columns of tables ask for: functions such as `WEBSERVICE` or `CALL`, other
+workbooks and other programs. Charts bring embedded files of their own, so not everything there is
 harmful. Heseb follows and runs none of it, and keeps it when the workbook is
 changed. For a workbook from outside this is worth a look.
+
+With `--closed`, changes may not add a formula that reaches out. That counts
+for copies as well, where a table or a list grows, and for formulas that use a
+name of the workbook that reaches out or that Heseb cannot read.
 
 ## The changes
 

@@ -1880,6 +1880,9 @@ fn what_reaches_out_is_named() {
         ("HYPERLINK(A1)", true),
         ("HYPERLINK(\"https://a.example/\"&A1,\"c\")", false),
         ("HYPERLINK((\"#S!A1\"))", false),
+        ("HYPERLINK(\"#S!A\"&A1)", false),
+        ("HYPERLINK(\"#[\\\\a\\b.xlsx]S!A1\")", true),
+        ("HYPERLINK(\"#\"&\"\\\\a\\b\")", true),
         ("LEN(\"WEBSERVICE(1)\")", false),
     ] {
         let cells = serde_json::json!({ "B9": { "formula": formula } });
@@ -1988,4 +1991,265 @@ fn long_texts_count_as_work() {
     let done = heseb::render(&doc.to_string(), &limits).expect("written");
     assert!(done.warnings.iter().any(|w| w.message.contains("budget")));
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// A formula that reaches out by a name of the template, or as a copy of one
+/// that does, is a new one all the same.
+#[test]
+fn what_reaches_out_by_the_template_is_named() {
+    let closed = Limits {
+        closed: true,
+        ..Limits::default()
+    };
+    let book = r#"{ "heseb": 1,
+        "names": {
+            "Send": { "refers": "=LAMBDA(u,WEBSERVICE(u))" },
+            "Pass": { "refers": "=LAMBDA(u,send(u)&1)" },
+            "Calm": { "refers": "=LAMBDA(u,u+1)" } },
+        "sheets": [{ "name": "S", "cells": { "F1": 1 },
+            "tables": [
+                { "name": "Out", "at": "A1", "columns": ["a", { "name": "b", "formula": "=WEBSERVICE([@a])" }], "rows": [["x"], ["y"]] },
+                { "name": "By", "at": "A11", "columns": ["a", { "name": "b", "formula": "=Pass([@a])" }], "rows": [["x"], ["y"]] },
+                { "name": "In", "at": "A21", "columns": ["a", { "name": "b", "formula": "=Calm([@a])" }], "rows": [[1], [2]] }] }] }"#;
+    let file = heseb::render(book, &Limits::default())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .xlsx;
+    for (change, out) in [
+        (
+            r#""cells": { "S": { "H1": { "formula": "=Send(F1)" } } }"#,
+            true,
+        ),
+        (
+            r#""cells": { "S": { "H1": { "formula": "=pass(F1)" } } }"#,
+            true,
+        ),
+        (
+            r#""cells": { "S": { "H1": { "formula": "=MAP(F1,Pass)" } } }"#,
+            true,
+        ),
+        (
+            r#""cells": { "S": { "H1": { "formula": "=LET(Send,1,Send)+Send(F1)" } } }"#,
+            true,
+        ),
+        (
+            r#""cells": { "S": { "H1": { "formula": "=Calm(F1)" } } }"#,
+            false,
+        ),
+        (r#""tables": { "Out": { "add": [["z"]] } }"#, true),
+        (r#""tables": { "By": { "add": [["z"]] } }"#, true),
+        (r#""tables": { "In": { "add": [[3]] } }"#, false),
+    ] {
+        let changes = format!("{{ \"heseb\": 1, {change} }}");
+        let done = heseb::edit::edit(&file, &changes, &Limits::default())
+            .unwrap_or_else(|e| panic!("{change}: {e}"));
+        let says = |w: &heseb::Problem| w.message.contains("reach out of");
+        assert_eq!(done.warnings.iter().any(says), out, "{change}");
+        match heseb::edit::edit(&file, &changes, &closed) {
+            Ok(_) => assert!(!out, "{change}"),
+            Err(e) => assert!(
+                out && e.to_string().contains("reaches out"),
+                "{change}: {e}"
+            ),
+        }
+    }
+}
+
+/// `inspect` looks through formulas in rules and tables too, and does not
+/// take a text for what it says.
+#[test]
+fn formulas_that_run_or_reach_out_are_listed() {
+    let f = |text: &str| format!("<f>{text}</f>");
+    let row = |r: usize, text: &str| format!("<row r=\"{r}\"><c r=\"A{r}\">{}</c></row>", f(text));
+    let rows: String = [
+        "CALL(\"a\",\"b\",\"J\")",
+        "_xlfn._xlws.PY(0,1)",
+        "[1]S!A1",
+        "SUM('a b[x.xlsx]S'!A1)",
+        "cmd|'/c calc'!A0",
+        "T[1]&amp;T[[#All],[a]]&amp;\"[1]S!A1|WEBSERVICE(1)\"&amp;CALL",
+        "IF(1,\"a\"\"[1]S!A1\",2)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, t)| row(i + 1, t))
+    .collect();
+    let rules = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>WEBSERVICE(A1)=1</formula></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="custom" sqref="B1"><formula1>IMAGE(A1)=1</formula1></dataValidation></dataValidations>"#;
+    let sheet = format!(
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{rows}</sheetData>{rules}</worksheet>"
+    );
+    let mut all = excel_parts(CT_BOOK, SHEET1);
+    for p in &mut all {
+        if p.0 == "xl/worksheets/sheet1.xml" {
+            p.1 = sheet.clone().into();
+        }
+    }
+    all.push((
+        "xl/tables/table9.xml".into(),
+        "<table><tableColumn><calculatedColumnFormula>RTD(1,2)</calculatedColumnFormula></tableColumn></table>".into(),
+    ));
+    let seen = heseb::edit::inspect(&zip_of(&all), &Limits::default()).expect("read");
+    let mut want = serde_json::json!({ "CALL": 1, "PY": 1, "WEBSERVICE": 1, "IMAGE": 1, "RTD": 1,
+        "references to other workbooks": 2, "links to programs (DDE)": 1 });
+    if let Some(n) = seen["outside"].get("CUBEVALUE") {
+        want["CUBEVALUE"] = n.clone();
+    }
+    assert_eq!(seen["outside"], want);
+}
+
+/// Small input that asks for much memory.
+#[test]
+fn short_rows_and_objects_are_counted_first() {
+    let list = |what: &str, n: usize| vec![what; n].join(",");
+    let many = format!(r#""rows":[{}]"#, list("[]", 1_100_000));
+    assert!(problems(&sheet(&many), &Limits::default()).contains("a sheet has 1048576"));
+    let wide = format!(r#""rows":[[{}]]"#, list("{}", 4_000_000));
+    let p = problems(&sheet(&wide), &Limits::default());
+    assert!(p.contains("more memory than"), "{p}");
+    let sheets = format!(r#"{{"heseb":1,"sheets":[{}]}}"#, list("{}", 100_000));
+    assert!(problems(&sheets, &Limits::default()).contains("up to 1000 sheets"));
+}
+
+/// Work that ends at once, or is at least counted.
+#[test]
+fn work_found_in_the_seventeenth_review_is_counted() {
+    let start = std::time::Instant::now();
+    let limits = Limits {
+        calc_steps: 40_000_000,
+        ..Limits::default()
+    };
+    let run = |cells: serde_json::Value| {
+        let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S", "cells": cells }] });
+        let done = heseb::render(&doc.to_string(), &limits).expect("written");
+        done.warnings
+            .iter()
+            .map(|w| w.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let one = |f: &str| run(serde_json::json!({ "A1": { "formula": f } }));
+    let big = "SEQUENCE(1000000)";
+    for (f, want) in [
+        ("LCM(SEQUENCE(300))".to_owned(), "2^53"),
+        ("COMBIN(1E+15,1E+14)".to_owned(), "#NUM!"),
+        ("MULTINOMIAL(SEQUENCE(1000,,1000000,0))".to_owned(), "#NUM!"),
+        (
+            "ROWS(TEXTSPLIT(REPT(\"a,\",8000)&REPT(\";\",16000),\",\",\";\"))".to_owned(),
+            "larger than Heseb",
+        ),
+    ] {
+        let got = one(&f);
+        assert!(got.contains(want), "{f}: {got}");
+    }
+    for f in [
+        "DSUM(SEQUENCE(400,400),1,SEQUENCE(400,400))".to_owned(),
+        "POISSON.DIST(1000000,1000000,TRUE)".to_owned(),
+        format!("TOCOL({big})"),
+        "TOROW(SEQUENCE(1000,1000),x)".to_owned(),
+        format!("CHOOSEROWS({big},1)"),
+        format!("WRAPROWS({big},1000)"),
+        format!("IFERROR({big},0)"),
+        "XLOOKUP(x,SEQUENCE(1000),SEQUENCE(1000,1000))".to_owned(),
+        format!("DROP({big},1)"),
+        "MMULT(SEQUENCE(1000,1000),SEQUENCE(1000,1000))".to_owned(),
+        "(REPT(\"-\",32000)=REPT(\"-\",31999))".to_owned(),
+        "SEARCH(\"*a*b\",REPT(\"a\",32000))".to_owned(),
+        "TEXTSPLIT(REPT(\"a\",32000),CHAR(SEQUENCE(200)))".to_owned(),
+    ] {
+        // The same once in each turn, so that nothing is worked out once.
+        let got = one(&format!("SUM(MAP(SEQUENCE(100000),LAMBDA(x,ROWS({f}))))"));
+        assert!(
+            got.contains("budget") || got.contains("at its limit"),
+            "{f}: {got}"
+        );
+    }
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// What people do with long texts still fits into the budget.
+#[test]
+fn ordinary_work_with_long_texts_is_calculated() {
+    let text = |r: usize| {
+        format!(
+            "{}{r}",
+            "A sentence as it stands in a list of tasks. ".repeat(5)
+        )
+    };
+    let rows: Vec<_> = (1..=3000)
+        .map(|r| {
+            serde_json::json!([text(r), r, { "formula": format!("=MATCH(A{r},A$1:A$3000,0)") },
+            { "formula": format!("=COUNTIF(A$1:A$3000,A{r})") }])
+        })
+        .collect();
+    let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S", "rows": rows }] });
+    let done = heseb::render(&doc.to_string(), &Limits::default()).expect("written");
+    assert!(done.warnings.is_empty(), "{:?}", done.warnings[0]);
+}
+
+/// Every function with arguments that make it work hard, alone and once for
+/// each of many values. Takes minutes; prints what takes longer than its
+/// steps allow.
+#[test]
+#[ignore = "takes minutes"]
+fn no_function_works_uncounted() {
+    let limits = Limits {
+        calc_steps: 1_000_000,
+        ..Limits::default()
+    };
+    let heavy = [
+        "1E+308",
+        "1E+15",
+        "-1E+9",
+        "0.5",
+        "1000000",
+        "SEQUENCE(200000)",
+        "SEQUENCE(300)",
+        "SEQUENCE(400,400)",
+        "REPT(\"a\",32000)",
+        "REPT(\"-\",32000)",
+        "REPT(\"a,\",16000)",
+        "REPT(\"(a*)*\",50)",
+        "IF(SEQUENCE(1000)>0,REPT(\"ab\",16000))",
+        "LAMBDA(a,b,REPT(\"ab\",16000))",
+    ];
+    let names = heseb::formula::functions::names();
+    let one_by_one = &|part: usize| {
+        let mut slow = 0;
+        for name in names.iter().skip(part).step_by(4) {
+            let Some(def) = heseb::formula::functions::lookup(name) else {
+                continue;
+            };
+            let most = usize::from(def.max).min(usize::from(def.min) + 3).min(8);
+            for n in usize::from(def.min).max(1)..=most {
+                for h in heavy {
+                    let mut calls = vec![vec![h; n].join(",")];
+                    for k in 0..n {
+                        for small in ["1", "\"a\"", "x"] {
+                            let mut args = vec![small; n];
+                            args[k] = h;
+                            calls.push(args.join(","));
+                        }
+                    }
+                    for args in calls {
+                        let formula =
+                            format!("SUM(MAP(SEQUENCE(50000),LAMBDA(x,ROWS({name}({args})))))");
+                        let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S",
+                        "cells": { "A1": { "formula": formula } } }] });
+                        let start = std::time::Instant::now();
+                        let _ = heseb::render(&doc.to_string(), &limits);
+                        let took = start.elapsed().as_millis();
+                        if took > 600 {
+                            println!("{took} ms: {name}({args})");
+                            slow += 1;
+                        }
+                    }
+                }
+            }
+        }
+        slow
+    };
+    let slow: usize = std::thread::scope(|s| {
+        let parts: Vec<_> = (0..4).map(|p| s.spawn(move || one_by_one(p))).collect();
+        parts.into_iter().map(|t| t.join().expect("no crash")).sum()
+    });
+    assert_eq!(slow, 0);
 }
