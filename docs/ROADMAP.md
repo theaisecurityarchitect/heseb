@@ -42,7 +42,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Conditional formatting: rules, colour scales, data bars, icons
 - [x] Pivot tables that Excel fills when it opens the file
 - [x] Pivot tables with their numbers stored in the file
-- [ ] Items and lines of pivot tables described in full, so that other programs tell totals from other lines
+- [x] Items and lines of pivot tables described in full, so that other programs tell totals from other lines
 - [ ] Slicers
 - [x] Sparklines
 

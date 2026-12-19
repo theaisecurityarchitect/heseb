@@ -1,11 +1,15 @@
 //! What the writer does not know, added to the file it wrote.
 
+use std::collections::BTreeMap;
+
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range, quote_sheet};
 use crate::book::relationships;
 use crate::build::{
-    ChartRange, Content, DEGREE, Dash, FilterOp, FilterRule, FilterValue, Plan, PlanChart,
-    PlanPivot, PlanSeries, PlanShape, PlanSheet, PlanTable, PlanTheme,
+    ChartRange, Content, DEGREE, Dash, FilterOp, FilterRule, FilterValue, PivotLabel, PivotLine,
+    PivotLineKind, Plan, PlanChart, PlanPivot, PlanSeries, PlanShape, PlanSheet, PlanTable,
+    PlanTheme,
 };
+use crate::edit::patch::{cell_text, number_text};
 use crate::formula::Value;
 use crate::model::{ChartKind, Labels, LineEnd};
 use crate::package::{Package, PackageLimits};
@@ -586,10 +590,232 @@ fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
         // The headings of the values stand in one row with the others.
         set.extend([("firstHeaderRow", "0"), ("firstDataRow", "1")]);
     }
-    crate::edit::patch::set_attributes(xml, 1, "location", &set)
+    let mut xml = crate::edit::patch::set_attributes(xml, 1, "location", &set)
         .ok()
         .flatten()
-        .ok_or_else(lost)
+        .ok_or_else(lost)?;
+    let Some(shape) = &p.shape else {
+        return Ok(xml);
+    };
+    // The labels of each field, in the order shown.
+    let mut fields: Vec<&[PivotLabel]> = vec![&[]; p.fields.len()];
+    for (i, labels) in &shape.labels {
+        fields[*i] = labels;
+    }
+    let open = "<pivotField ";
+    let mut parts = xml.split(open);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for (i, part) in parts.enumerate() {
+        out.push_str(open);
+        let labels = fields.get(i).copied().ok_or_else(lost)?;
+        if labels.is_empty() {
+            out.push_str(part);
+            continue;
+        }
+        let usual = "<items count=\"1\"><item t=\"default\"/></items>";
+        let (before, after) = part.split_once(usual).ok_or_else(lost)?;
+        if all_dates(labels) {
+            out.push_str("numFmtId=\"14\" ");
+        }
+        out.push_str(before);
+        out.push_str(&format!("<items count=\"{}\">", labels.len() + 1));
+        for l in labels {
+            out.push_str(&format!("<item x=\"{}\"/>", l.found));
+        }
+        out.push_str("<item t=\"default\"/></items>");
+        out.push_str(after);
+    }
+    xml = out;
+    for (name, some, lines, values) in [
+        ("rowItems", !p.rows.is_empty(), &shape.rows, 1),
+        (
+            "colItems",
+            !p.columns.is_empty(),
+            &shape.columns,
+            p.values.len(),
+        ),
+    ] {
+        // Without fields there is one line, or one for each value.
+        if some {
+            let (a, b) = (format!("<{name} "), format!("</{name}>"));
+            let place = match xml.find(&a) {
+                Some(a) => a..a + xml[a..].find(&b).ok_or_else(lost)? + b.len(),
+                // The writer leaves the list out where there are no totals.
+                None => {
+                    let fields = format!("</{}>", name.replace("Items", "Fields"));
+                    let end = xml.find(&fields).ok_or_else(lost)? + fields.len();
+                    end..end
+                }
+            };
+            xml.replace_range(place, &pivot_lines(name, lines, values));
+        }
+    }
+    Ok(xml)
+}
+
+/// The lines of a pivot table as a list.
+fn pivot_lines(name: &str, lines: &[PivotLine], values: usize) -> String {
+    let item = |v: usize| match v {
+        0 => "<x/>".to_owned(),
+        v => format!("<x v=\"{v}\"/>"),
+    };
+    let mut out = format!("<{name} count=\"{}\">", lines.len() * values);
+    for l in lines {
+        for v in 0..values {
+            let group = l.kind == PivotLineKind::Group;
+            // The second value of a group repeats all its labels.
+            let repeats = match l.repeats as usize {
+                r if group && v > 0 => r + l.labels.len(),
+                r => r,
+            };
+            out.push_str(match l.kind {
+                PivotLineKind::Group => "<i",
+                PivotLineKind::Total => "<i t=\"default\"",
+                PivotLineKind::Grand => "<i t=\"grand\"",
+            });
+            if repeats > 0 {
+                out.push_str(&format!(" r=\"{repeats}\""));
+            }
+            if v > 0 {
+                out.push_str(&format!(" i=\"{v}\""));
+            }
+            out.push('>');
+            if l.labels.is_empty() {
+                out.push_str("<x/>");
+            }
+            if v == 0 || !group {
+                l.labels
+                    .iter()
+                    .for_each(|x| out.push_str(&item(*x as usize)));
+            }
+            if group && values > 1 {
+                out.push_str(&item(v));
+            }
+            out.push_str("</i>");
+        }
+    }
+    out.push_str(&format!("</{name}>"));
+    out
+}
+
+/// Whether the labels of a field are dates, but for empty cells.
+fn all_dates(labels: &[PivotLabel]) -> bool {
+    let mut full = labels.iter().filter(|l| l.content != Content::Blank);
+    full.clone().next().is_some() && full.all(|l| l.date)
+}
+
+/// A moment as the labels of pivot tables write it.
+fn moment(serial: f64) -> String {
+    let (y, m, d) = crate::date::ymd_from_serial(serial).unwrap_or((1900, 1, 1));
+    let (h, min, s, _) = crate::date::hms_from_serial(serial);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}")
+}
+
+/// The labels of a field in the order of the source, and what kinds of
+/// values are among them.
+fn shared_items(labels: &[PivotLabel]) -> String {
+    let dates = all_dates(labels);
+    let mut order: Vec<&PivotLabel> = labels.iter().collect();
+    order.sort_by_key(|l| l.found);
+    let (mut blank, mut long) = (false, false);
+    // Texts, numbers, true and false, errors.
+    let mut kinds = [false; 4];
+    let (mut least, mut most, mut whole) = (f64::INFINITY, f64::NEG_INFINITY, true);
+    let mut items = String::new();
+    for l in order {
+        match &l.content {
+            Content::Number(n) => {
+                kinds[1] = true;
+                least = least.min(*n);
+                most = most.max(*n);
+                whole &= n.fract() == 0.0;
+                if dates {
+                    items.push_str(&format!("<d v=\"{}\"/>", moment(*n)));
+                } else {
+                    items.push_str(&format!("<n v=\"{}\"/>", number_text(*n)));
+                }
+            }
+            Content::Text(t) => {
+                kinds[0] = true;
+                long |= crate::build::utf16_len(t) > 255;
+                let t = cell_text(t).replace('"', "&quot;");
+                let t = t.replace('\n', "_x000a_").replace('\t', "_x0009_");
+                items.push_str(&format!("<s v=\"{t}\"/>"));
+            }
+            Content::Bool(b) => {
+                kinds[2] = true;
+                items.push_str(&format!("<b v=\"{}\"/>", u8::from(*b)));
+            }
+            Content::Error(e) => {
+                kinds[3] = true;
+                items.push_str(&format!("<e v=\"{}\"/>", e.as_str()));
+            }
+            _ => {
+                blank = true;
+                items.push_str("<m/>");
+            }
+        }
+    }
+    let mut out = String::from("<sharedItems");
+    let mut say = |name: &str, v: String| out.push_str(&format!(" {name}=\"{v}\""));
+    let only_numbers = kinds == [false, true, false, false];
+    if only_numbers && !blank {
+        say("containsSemiMixedTypes", "0".into());
+    }
+    if dates {
+        say("containsNonDate", "0".into());
+        say("containsDate", "1".into());
+    }
+    if only_numbers {
+        say("containsString", "0".into());
+    }
+    if blank {
+        say("containsBlank", "1".into());
+    }
+    if kinds.iter().filter(|k| **k).count() > 1 {
+        say("containsMixedTypes", "1".into());
+    }
+    if dates {
+        say("minDate", moment(least.floor()));
+        // The day after the last.
+        say("maxDate", moment(most.floor() + 1.0));
+    } else if kinds[1] {
+        say("containsNumber", "1".into());
+        if whole {
+            say("containsInteger", "1".into());
+        }
+        say("minValue", number_text(least));
+        say("maxValue", number_text(most));
+    }
+    say("count", labels.len().to_string());
+    if long {
+        say("longText", "1".into());
+    }
+    out.push_str(&format!(">{items}</sharedItems>"));
+    out
+}
+
+/// The source of a pivot table, with the labels of its fields.
+fn pivot_source(all: &BTreeMap<usize, &[PivotLabel]>, xml: &str) -> Result<String, String> {
+    let lost = || "the source of a pivot table was written in an unknown form".to_owned();
+    let usual = "<sharedItems/>";
+    let mut parts = xml.split(usual);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for (i, part) in parts.enumerate() {
+        match all.get(&i) {
+            Some(labels) if !labels.is_empty() => {
+                if all_dates(labels) {
+                    let plain = "numFmtId=\"0\"";
+                    let at = out.rfind(plain).ok_or_else(lost)?;
+                    out.replace_range(at..at + plain.len(), "numFmtId=\"14\"");
+                }
+                out.push_str(&shared_items(labels));
+            }
+            _ => out.push_str(usual),
+        }
+        out.push_str(part);
+    }
+    Ok(out)
 }
 
 /// Whether a sheet holds results the writer was given with a mark.
@@ -695,12 +921,24 @@ pub(super) fn finish(plan: &Plan, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         let xml = drawing(s, &pkg.read_text(&part)?)?;
         pkg.write(&part, xml.into_bytes());
     }
+    let mut sources: BTreeMap<String, BTreeMap<usize, &[PivotLabel]>> = BTreeMap::new();
     for (i, p) in plan.sheets.iter().flat_map(|s| &s.pivots).enumerate() {
         if let Some(body) = p.body {
             let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
             let xml = pivot(p, body, &pkg.read_text(&part)?)?;
             pkg.write(&part, xml.into_bytes());
+            let mut all = relationships(&mut pkg, &part)?.into_iter();
+            let source = all.find(|(_, kind, _)| kind.ends_with("/pivotCacheDefinition"));
+            if let (Some((_, _, part)), Some(shape)) = (source, &p.shape) {
+                // Tables over the same cells share their source.
+                let labels = sources.entry(part).or_default();
+                labels.extend(shape.labels.iter().map(|(f, l)| (*f, l.as_slice())));
+            }
         }
+    }
+    for (part, labels) in sources {
+        let xml = pivot_source(&labels, &pkg.read_text(&part)?)?;
+        pkg.write(&part, xml.into_bytes());
     }
     if charts {
         let mut n = 0;

@@ -2158,3 +2158,54 @@ fn results_that_look_like_other_values() {
     }
     assert!(!cell(sheet, "A6").contains(" t="));
 }
+
+#[test]
+fn pivot_tables_describe_their_lines() {
+    let book = |pivots: &str| {
+        render(&format!(
+            r#"{{ "heseb": 1, "sheets": [
+            {{ "name": "P", "pivots": [{pivots}] }},
+            {{ "name": "Data", "rows": [["Land","Ort","Jahr","Netto","Tag"],
+              ["DE","Bonn",2025,10,{{ "date": "2026-01-05" }}],["DE","Bonn",2026,20,{{ "date": "2026-01-03" }}],
+              ["DE","K\"öln",2025,30,null],["AT","Wien",2025,5,{{ "date": "2026-01-05" }}],["AT",null,2026,7,null]] }}] }}"#
+        ))
+    };
+    let p = book(
+        r#"{ "source": "Data!A1:E6", "at": "A1", "rows": ["Land", "Ort"], "columns": ["Jahr"], "filters": ["Tag"],
+             "values": ["Netto", { "field": "Netto", "function": "count" }] },
+           { "source": "Data!A1:E6", "at": "A40", "rows": ["Land", "Ort"], "values": ["Netto"], "layout": "tabular" },
+           { "source": "Data!A1:E6", "at": "A80", "columns": ["Land", "Ort"], "values": ["Netto", { "field": "Netto", "function": "max" }] }"#,
+    );
+    // One source for all three, with its labels as they were found.
+    assert!(!p.contains_key("xl/pivotCache/pivotCacheDefinition2.xml"));
+    let source = &p["xl/pivotCache/pivotCacheDefinition1.xml"];
+    for want in [
+        r#"<cacheField name="Land" numFmtId="0"><sharedItems count="2"><s v="DE"/><s v="AT"/></sharedItems>"#,
+        r#"<sharedItems containsBlank="1" count="4"><s v="Bonn"/><s v="K&quot;öln"/><s v="Wien"/><m/></sharedItems>"#,
+        r#"<sharedItems containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1" minValue="2025" maxValue="2026" count="2"><n v="2025"/><n v="2026"/></sharedItems>"#,
+        r#"<cacheField name="Netto" numFmtId="0"><sharedItems/>"#,
+        r#"<cacheField name="Tag" numFmtId="14"><sharedItems containsNonDate="0" containsDate="1" containsString="0" containsBlank="1" minDate="2026-01-03T00:00:00" maxDate="2026-01-06T00:00:00" count="3"><d v="2026-01-05T00:00:00"/><d v="2026-01-03T00:00:00"/><m/></sharedItems>"#,
+    ] {
+        assert!(source.contains(want), "{want}: {source}");
+    }
+    let t = &p["xl/pivotTables/pivotTable1.xml"];
+    for want in [
+        // AT before DE, as shown.
+        r#"<items count="3"><item x="1"/><item x="0"/><item t="default"/></items>"#,
+        r#"<items count="4"><item x="1"/><item x="0"/><item x="2"/><item t="default"/></items>"#,
+        r#"<rowItems count="7"><i><x/></i><i r="1"><x v="2"/></i><i r="1"><x v="3"/></i><i><x v="1"/></i><i r="1"><x/></i><i r="1"><x v="1"/></i><i t="grand"><x/></i></rowItems>"#,
+        r#"<colItems count="6"><i><x/><x/></i><i r="1" i="1"><x v="1"/></i><i><x v="1"/><x/></i><i r="1" i="1"><x v="1"/></i><i t="grand"><x/></i><i t="grand" i="1"><x/></i></colItems>"#,
+    ] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    let t = &p["xl/pivotTables/pivotTable2.xml"];
+    assert!(
+        t.contains(r#"<rowItems count="7"><i><x/><x v="2"/></i><i r="1"><x v="3"/></i><i t="default"><x/></i><i><x v="1"/><x/></i><i r="1"><x v="1"/></i><i t="default"><x v="1"/></i><i t="grand"><x/></i></rowItems>"#),
+        "{t}"
+    );
+    let t = &p["xl/pivotTables/pivotTable3.xml"];
+    assert!(
+        t.contains(r#"<colItems count="14"><i><x/><x v="2"/><x/></i><i r="2" i="1"><x v="1"/></i><i r="1"><x v="3"/><x/></i><i r="2" i="1"><x v="1"/></i><i t="default"><x/></i><i t="default" i="1"><x/></i>"#),
+        "{t}"
+    );
+}

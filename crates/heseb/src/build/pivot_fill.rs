@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 
+use super::pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape};
 use super::*;
 use crate::formula::value::text_cmp;
 use crate::model::{PivotFunction, PivotLayout};
@@ -242,6 +243,22 @@ struct Line {
 }
 
 impl Axis {
+    fn shape(&self, lines: &[Line]) -> Vec<PivotLine> {
+        let line = |l: &Line| PivotLine {
+            kind: match (l.grand, l.total) {
+                (true, _) => PivotLineKind::Grand,
+                (_, true) => PivotLineKind::Total,
+                _ => PivotLineKind::Group,
+            },
+            repeats: l.shows.0 as u32,
+            labels: match self.leaves.get(l.leaf) {
+                Some((leaf, _)) if !l.grand => leaf[l.shows.0..l.shows.1].to_vec(),
+                _ => Vec::new(),
+            },
+        };
+        lines.iter().map(line).collect()
+    }
+
     fn group(&self, l: &Line) -> u32 {
         let of = self.leaves.get(l.leaf).and_then(|l| self.paths.get(l.1));
         of.map_or(0, |groups| groups[l.depth])
@@ -424,7 +441,8 @@ impl Builder<'_> {
         let r = p.source.range;
         let last = r.r2.min(self.filled_rows(p.source.sheet) - 1).max(r.r1);
         let unknown = || "its source holds formulas that are not calculated here".to_owned();
-        let places = (p.rows.len() as u64 + 1) * (p.columns.len() as u64 + 1);
+        let places =
+            (p.rows.len() as u64 + 1) * (p.columns.len() as u64 + 1) + p.filters.len() as u64;
         let work = u64::from(last - r.r1 + 1) * places * p.values.len() as u64;
         self.pivot_work = self.pivot_work.saturating_add(work);
         if self.pivot_work > self.limits.cells.saturating_mul(4) {
@@ -432,6 +450,13 @@ impl Builder<'_> {
         }
         let rows = self.axis(p, &p.rows, last).ok_or_else(unknown)?;
         let cols = self.axis(p, &p.columns, last).ok_or_else(unknown)?;
+        let mut filters = Vec::new();
+        for f in &p.filters {
+            filters.push(
+                self.axis(p, std::slice::from_ref(f), last)
+                    .ok_or_else(unknown)?,
+            );
+        }
         let n = p.values.len();
 
         // ----- the shape of the table -----
@@ -648,7 +673,47 @@ impl Builder<'_> {
         s.used_rows = s.used_rows.max(end.0);
         s.used_cols = s.used_cols.max(end.1);
         p.body = Some(body);
+        let mut shape = PivotShape {
+            labels: Vec::new(),
+            rows: rows.shape(&lines),
+            columns: cols.shape(&columns),
+        };
+        let names = p.rows.iter().chain(&p.columns).chain(&p.filters);
+        let lists = [&rows, &cols].into_iter().chain(&filters);
+        for (name, list) in names.zip(lists.flat_map(|a| &a.labels)) {
+            if let Some(field) = p.fields.iter().position(|f| f == name) {
+                shape.labels.push((field, self.pivot_labels(p, list)));
+            }
+        }
+        p.shape = Some(Box::new(shape));
         Ok(())
+    }
+
+    /// The labels of a field as the file describes them.
+    fn pivot_labels(&self, p: &PlanPivot, list: &[(Label, Option<CellRef>)]) -> Vec<PivotLabel> {
+        let row = |i: &u32| list[*i as usize].1.map_or(u32::MAX, |c| c.row);
+        let mut order: Vec<u32> = (0..list.len() as u32).collect();
+        order.sort_by_key(row);
+        let mut found = vec![0u32; list.len()];
+        for (to, from) in order.iter().enumerate() {
+            found[*from as usize] = to as u32;
+        }
+        let labels = list.iter().zip(found);
+        labels
+            .map(|(l, found)| {
+                let (content, format) = match l.0 {
+                    Label::Blank => (Content::Blank, None),
+                    _ => self.label_cell(p, l),
+                };
+                let date = matches!(content, Content::Number(n) if n >= 61.0)
+                    && format.as_deref().is_some_and(numfmt::is_date_format);
+                PivotLabel {
+                    content,
+                    date,
+                    found,
+                }
+            })
+            .collect()
     }
 
     /// A label as text, for the total of its group.

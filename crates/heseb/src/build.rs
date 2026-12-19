@@ -45,7 +45,7 @@ pub use extras::{
     PlanSparkline, PlanValidation, ValidationRule,
 };
 pub use filter::{FilterOp, FilterRule, FilterValue, PlanFilter};
-pub use pivot::{PlanPivot, PlanPivotValue};
+pub use pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, PlanPivotValue};
 
 /// The bounds a workbook has to stay within.
 #[derive(Debug, Clone)]
@@ -508,7 +508,7 @@ fn esc(key: &str) -> String {
 }
 
 /// The length of a text as Excel counts it.
-fn utf16_len(s: &str) -> usize {
+pub(crate) fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 

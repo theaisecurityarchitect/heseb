@@ -54,6 +54,53 @@ pub struct PlanPivot {
     /// The cells it fills, without its filters. `None` if its numbers were
     /// not worked out here.
     pub body: Option<Range>,
+    /// Its labels and lines, if its numbers were worked out here.
+    pub shape: Option<Box<PivotShape>>,
+}
+
+/// The labels of a pivot table and what each of its lines is.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PivotShape {
+    /// The fields with labels, as places in [`PlanPivot::fields`], and
+    /// their labels in the order shown.
+    pub labels: Vec<(usize, Vec<PivotLabel>)>,
+    /// The lines down the side.
+    pub rows: Vec<PivotLine>,
+    /// The columns, each for all the values summed up.
+    pub columns: Vec<PivotLine>,
+}
+
+/// A label of a field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotLabel {
+    /// What it is; blank for empty cells.
+    pub content: Content,
+    /// Whether it is a date.
+    pub date: bool,
+    /// Its place among the labels in the order of the source.
+    pub found: u32,
+}
+
+/// What a line of a pivot table is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PivotLineKind {
+    /// A group, or the numbers of one.
+    Group,
+    /// The total of a group, after the group.
+    Total,
+    /// The total of everything.
+    Grand,
+}
+
+/// A line or a column of a pivot table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PivotLine {
+    /// What it is.
+    pub kind: PivotLineKind,
+    /// How many labels it has in common with the line before.
+    pub repeats: u32,
+    /// The labels it shows, as places in the labels of their fields.
+    pub labels: Vec<u32>,
 }
 
 /// The most fields of a kind in a pivot table.
@@ -419,6 +466,7 @@ impl Builder<'_> {
             column_totals: p.column_totals,
             room,
             body: None,
+            shape: None,
         })
     }
 }

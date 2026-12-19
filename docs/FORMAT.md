@@ -571,6 +571,10 @@ the source with `SUMIFS` and the like. A pivot table stays empty until Excel
 opens the file, also with a warning, if its source holds formulas Heseb does
 not calculate.
 
+The file also lists the labels of each field and says of each line whether it
+is a group, its total or the grand total, so that programs that read the table
+without its source can tell them apart.
+
 Heseb works out how far the table can grow from the labels in the source,
 and reports whatever stands in that room, since Excel refuses to fill a
 pivot table over other content. On a protected sheet Excel cannot work the
