@@ -2373,3 +2373,46 @@ fn error_values_stand_alone() {
     let e = heseb::plan(json, &Limits::default()).map(|_| ());
     assert!(e.is_err_and(|e| e.to_string().contains("is not an error value")));
 }
+
+#[test]
+fn a_cell_can_be_plain_in_a_row_or_column_with_a_look() {
+    let json = |more: &str| {
+        format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "columns": {{ "A": {{ "bold": true }} }},
+            "cells": {{ "A1": {{ "value": 1, "bold": false }}, "A2": 2, "B1": {{ "value": 1, "bold": false }},
+            "C1": {{ "rich": [{{ "text": "b", "bold": true }}] }}, "C2": 5 {more} }} }}] }}"#
+        )
+    };
+    // The same in a small sheet and in a large one.
+    for more in ["", r#", "F1:Z1000": 7"#] {
+        let parts = render(&json(more));
+        let sheet = &parts["xl/worksheets/sheet1.xml"];
+        let fonts: Vec<&str> = parts["xl/styles.xml"].split("<font>").skip(1).collect();
+        let looks = parts["xl/styles.xml"]
+            .split("<cellXfs")
+            .nth(1)
+            .expect("looks");
+        let looks: Vec<&str> = looks.split("<xf ").skip(1).collect();
+        let bold = |at: &str| {
+            let c = cell(sheet, at);
+            let s = c
+                .split_once(" s=\"")
+                .map_or("0", |s| s.1.split_once('"').unwrap().0);
+            let font = looks[s.parse::<usize>().unwrap()]
+                .split_once("fontId=\"")
+                .unwrap()
+                .1;
+            let font = font.split_once('"').unwrap().0;
+            fonts[font.parse::<usize>().unwrap()].contains("<b/>")
+        };
+        for (at, want) in [
+            ("A1", false),
+            ("A2", true),
+            ("B1", false),
+            ("C1", true),
+            ("C2", false),
+        ] {
+            assert_eq!(bold(at), want, "{at} {more}");
+        }
+    }
+}

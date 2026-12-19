@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use super::{MARK, Plain, TEXT};
 use crate::addr::{CellRef, Range, col_name};
 use crate::build::{Content, Plan, PlanCell, PlanSheet, SeriesName};
 use crate::edit::patch::{cell_text, number_text};
@@ -20,16 +21,40 @@ pub(super) const LARGE: usize = 20_000;
 
 /// For each sheet whether a row is written here. Empty for sheets that the
 /// writer gets as a whole.
-pub(super) struct Bulk(Vec<Vec<bool>>);
+pub(super) struct Bulk {
+    rows: Vec<Vec<bool>>,
+    plain: Plain,
+}
 
 /// Whether a cell is one the writer has to write.
 fn special(cell: &PlanCell) -> bool {
     cell.extra.is_some()
         || match &cell.content {
             Content::Rich(_) => true,
-            Content::Formula(f) => f.dynamic,
+            Content::Formula(f) => f.dynamic || as_array(&f.text),
             _ => false,
         }
+}
+
+/// Whether the writer may store a formula as a dynamic array because of a
+/// newer function or a trimmed range in it. Where it does not, the row costs
+/// nothing but memory.
+fn as_array(formula: &str) -> bool {
+    ["_xlfn.", ".:", ":."].iter().any(|s| formula.contains(s))
+}
+
+/// A look as the plan numbers it, and whether it is a plain one in a row or
+/// a column with a look.
+type Look = (u32, bool);
+
+fn look(plain: &Plain, s: &PlanSheet, at: (u32, u32), cell: &PlanCell) -> Look {
+    (cell.style, plain.against(s, at, cell.style))
+}
+
+/// Whether the writer gives a cell a look that is not the one of the plan:
+/// the only piece of a rich text adds its own.
+fn own_look(cell: &PlanCell) -> bool {
+    matches!(cell.content, Content::Rich(_))
 }
 
 impl Bulk {
@@ -46,8 +71,9 @@ impl Bulk {
                 vec![true; last as usize + 1]
             })
             .collect();
+        let plain = Plain::new(plan);
         if out.iter().all(Vec::is_empty) {
-            return Self(out);
+            return Self { rows: out, plain };
         }
         // The writer looks at what charts and pivot tables name.
         let mut named: Vec<Vec<(u32, u32)>> = vec![Vec::new(); plan.sheets.len()];
@@ -112,10 +138,10 @@ impl Bulk {
             }
             // One cell of every look, and a text, so that there is a table
             // of texts.
-            let mut seen: HashSet<u32> = HashSet::new();
+            let mut seen: HashSet<Look> = HashSet::new();
             let mut text = false;
-            for (&(r, _), cell) in &s.cells {
-                let new = seen.insert(cell.style);
+            for (&(r, c), cell) in &s.cells {
+                let new = !own_look(cell) && seen.insert(look(&plain, s, (r, c), cell));
                 let first = !text && matches!(cell.content, Content::Text(_));
                 text |= first;
                 if new || first {
@@ -123,24 +149,24 @@ impl Bulk {
                 }
             }
         }
-        Self(out)
+        Self { rows: out, plain }
     }
 
     /// Whether the writer leaves a row out.
     pub(super) fn has(&self, sheet: usize, row: u32) -> bool {
-        let rows = self.0.get(sheet);
+        let rows = self.rows.get(sheet);
         rows.and_then(|r| r.get(row as usize)).is_some_and(|b| *b)
     }
 
     pub(super) fn any(&self) -> bool {
-        self.0.iter().flatten().any(|b| *b)
+        self.rows.iter().flatten().any(|b| *b)
     }
 
     /// Puts the cells into the file.
     pub(super) fn put(&self, plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
         let mut texts = Texts::read(pkg)?;
         for (si, s) in plan.sheets.iter().enumerate() {
-            if !self.0[si].contains(&true) {
+            if !self.rows[si].contains(&true) {
                 continue;
             }
             let part = format!("xl/worksheets/sheet{}.xml", si + 1);
@@ -162,7 +188,7 @@ impl Bulk {
         let start = xml.find("<sheetData>").ok_or_else(lost)? + "<sheetData>".len();
         let end = xml[start..].find("</sheetData>").ok_or_else(lost)? + start;
         let data = &xml[start..end];
-        let looks = looks(s, data, |row| self.has(si, row)).ok_or_else(lost)?;
+        let looks = looks(s, &self.plain, data, |row| self.has(si, row)).ok_or_else(lost)?;
 
         let mut out = String::with_capacity(xml.len() + s.cells.len() * 32);
         out.push_str(&size_again(&xml[..start], s).ok_or_else(lost)?);
@@ -203,7 +229,8 @@ impl Bulk {
             out.push('>');
             while let Some((&(_, c), cell)) = cells.next_if(|e| e.0.0 == row) {
                 let column = columns.entry(c).or_insert_with(|| col_name(c));
-                let look = looks.get(&cell.style).copied().unwrap_or(0);
+                let look = look(&self.plain, s, (row, c), cell);
+                let look = looks.get(&look).copied().unwrap_or(0);
                 write_cell(&mut out, column, row + 1, look, &cell.content, texts);
             }
             out.push_str("</row>");
@@ -226,22 +253,28 @@ fn push_attrs(out: &mut String, attrs: &str) {
 
 /// The numbers of the looks as the writer gave them, from the cells it wrote.
 /// In a row that is `ours` it may have put a formula of a table by itself.
-fn looks(s: &PlanSheet, data: &str, ours: impl Fn(u32) -> bool) -> Option<HashMap<u32, u32>> {
-    let mut out: HashMap<u32, u32> = HashMap::new();
+fn looks(
+    s: &PlanSheet,
+    plain: &Plain,
+    data: &str,
+    ours: impl Fn(u32) -> bool,
+) -> Option<HashMap<Look, u32>> {
+    let mut out: HashMap<Look, u32> = HashMap::new();
     for (at, _) in data.match_indices("<c ") {
         let tag = data[at + 3..].split('>').next()?.trim_end_matches('/');
-        let cell = CellRef::parse(&attr(tag, "r")?)?;
-        if ours(cell.row) {
+        let at = CellRef::parse(&attr(tag, "r")?)?;
+        if ours(at.row) {
             continue;
         }
-        let Some(cell) = s.cells.get(&(cell.row, cell.col)) else {
+        let at = (at.row, at.col);
+        let Some(cell) = s.cells.get(&at).filter(|c| !own_look(c)) else {
             continue;
         };
-        let look: u32 = match attr(tag, "s") {
+        let number: u32 = match attr(tag, "s") {
             Some(n) => n.parse().ok()?,
             None => 0,
         };
-        if *out.entry(cell.style).or_insert(look) != look {
+        if *out.entry(look(plain, s, at, cell)).or_insert(number) != number {
             return None;
         }
     }
@@ -434,6 +467,10 @@ fn write_cell<'p>(
             let (kind, result) = match &f.result {
                 None => ("", None),
                 Some(Value::Num(n)) => ("", Some(number_text(*n))),
+                // What begins like a mark gets one, which is taken away later.
+                Some(Value::Text(t)) if t.starts_with(MARK) => {
+                    (" t=\"str\"", Some(format!("{MARK}{TEXT}{}", cell_text(t))))
+                }
                 Some(Value::Text(t)) => (" t=\"str\"", Some(cell_text(t))),
                 Some(Value::Bool(b)) => (" t=\"b\"", Some(u8::from(*b).to_string())),
                 Some(Value::Err(k)) => (" t=\"e\"", Some(k.stored().to_owned())),
@@ -510,7 +547,7 @@ mod tests {
         for (k, v) in &a {
             assert_eq!(v, &b[k], "{k}");
         }
-        bulk.0.iter().flatten().filter(|b| **b).count()
+        bulk.rows.iter().flatten().filter(|b| **b).count()
     }
 
     #[test]
@@ -543,8 +580,14 @@ mod tests {
                 "K1": {{ "formula": "=SEQUENCE(3)" }}, "K30:K40": {{ "fill": "#ff0000" }},
                 "L50": {{ "value": "x", "note": "n" }}, "L51": {{ "value": " edge " }}, "L52": {{ "value": "_x0041_ <&>" }},
                 "L53": {{ "error": "#N/A" }}, "L54": {{ "rich": ["a", {{ "text": "b", "bold": true }}] }},
-                "M55": {{ "formula": "=INDIRECT(\"P!A1\")" }}, "L56": 1e18, "L57": 0.1, "L58": -1.5e-9 }},
+                "M55": {{ "formula": "=INDIRECT(\"P!A1\")" }}, "L56": 1e18,
+                "O1": {{ "rich": [{{ "text": "b", "bold": true, "color": "red" }}] }}, "O2:O30": 1,
+                "A61:A64": {{ "value": 1, "bold": false }}, "Q61:Q64": {{ "value": 1, "bold": false }},
+                "P1:P9": {{ "value": 2, "italic": false }}, "P62": {{ "italic": false }},
+                "Q1": {{ "formula": "=SUM(UNIQUE(A1:A9))" }}, "Q2": {{ "formula": "=COUNT(SORT(A1:A9))" }},
+                "Q3": {{ "formula": "=\"\\u{{10FFFD}}1abc\"" }}, "Q4": {{ "formula": "=\"\\u{{10FFFD}}0\"" }}, "L57": 0.1, "L58": -1.5e-9 }},
               "row_heights": {{ "20": 40, "45": 30, "80": 12 }},
+              "columns": {{ "A": {{ "bold": true }}, "P": {{ "italic": true }} }},
               "merge": ["N3:N6"] }},
             {{ "name": "P", "rows": [["only", "texts"], ["text 1", "y"], ["text 1", "y"], ["z", "y"]] }},
             {{ "name": "N", "rows": [[1], [2], [3]] }}] }}"##

@@ -11,8 +11,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Limits for input size, depth, counts and calculation steps; tests with hostile and randomly broken input
 - [ ] Fuzzing with a coverage-guided fuzzer
 - [x] The same input gives the same bytes
-- [x] Files open in Excel without a repair message (ten files opened by hand on 2026-12-19: the examples, comments, a password, a pivot table, moved rows)
-- [ ] The same for a sheet of more than 20,000 cells, whose rows are written another way
+- [x] Files open in Excel without a repair message (eleven files opened by hand on 2026-12-19: the examples, comments, a password, a pivot table, moved rows, a table of 30,000 rows)
 - [ ] The same in LibreOffice and Numbers
 - [x] Rows of tables from JSON data handed over by the caller, for new and for existing workbooks
 - [ ] The same from CSV

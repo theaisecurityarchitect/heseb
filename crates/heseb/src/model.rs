@@ -1521,8 +1521,8 @@ impl Decode for DataSet {
                             if gaps > MAX_GAPS {
                                 cx.index(i, |cx| {
                                     cx.error(
-                                        "the rows of the data have too many different keys",
-                                        Some("give every row the same keys".into()),
+                                        format!("the rows of the data leave out too many columns: up to {MAX_GAPS} values may be missing before the last one of their row"),
+                                        Some("write null for a missing value only where needed, and put the keys that every row has first; or hand the data over as { columns, rows }".into()),
                                     );
                                 });
                                 return None;

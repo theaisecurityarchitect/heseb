@@ -1306,7 +1306,7 @@ fn a_table_of_one_row_grows() {
     let table = SHARES_TABLE
         .replace("A1:C5", "A1:C3")
         .replace("SUM(B2:B4)", "SUM(B2)");
-    let chart = r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:ser><c:tx><c:strRef><c:f>Data!$B$1</c:f></c:strRef></c:tx><c:cat><c:numRef><c:f>Data!$A$2</c:f></c:numRef></c:cat><c:val><c:numRef><c:f>Data!$B$2</c:f></c:numRef></c:val></c:ser><c:ser><c:tx><c:strRef><c:f>Data!$A$2</c:f></c:strRef></c:tx><c:val><c:numRef><c:f>Data!$A$2:$B$2</c:f></c:numRef></c:val></c:ser></c:chart>"#;
+    let chart = r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:ser><c:tx><c:strRef><c:f>Data!$B$1</c:f></c:strRef></c:tx><c:cat><c:numRef><c:f>Data!$A$2</c:f></c:numRef></c:cat><c:val><c:numRef><c:f>Data!$B$2</c:f><c:extLst><c:ext><c15:formulaRef xmlns:c15="x"><c15:sqref>Data!$B$2</c15:sqref></c15:formulaRef></c:ext></c:extLst></c:numRef></c:val></c:ser><c:ser><c:tx><c:strRef><c:f>Data!$A$2</c:f></c:strRef></c:tx><c:val><c:numRef><c:f>Data!$A$2:$B$2</c:f></c:numRef></c:val></c:ser></c:chart>"#;
     let mut parts = table_parts(rows, &table, "", &[("xl/odd/one.xml", chart)]);
     for p in &mut parts {
         let all = String::from_utf8_lossy(&p.1).into_owned();
@@ -1338,6 +1338,7 @@ fn a_table_of_one_row_grows() {
         "<c:cat><c:numRef><c:f>Data!$A$2:$A$3<",
         "<c:val><c:numRef><c:f>Data!$B$2:$B$3<",
         "<c:strRef><c:f>Data!$A$2<",
+        "<c15:sqref>Data!$B$2:$B$3<",
         "<c:val><c:numRef><c:f>Data!$A$2:$B$2<",
     ] {
         assert!(chart.contains(f), "{f}: {chart}");
@@ -1878,4 +1879,125 @@ fn a_table_at_the_end_of_the_sheet_stays_whole() {
     let e = heseb::edit::edit(&book.xlsx, add, &Limits::default()).map(|_| ());
     let e = e.expect_err("no room").to_string();
     assert!(e.contains("no room for more rows"), "{e}");
+}
+
+/// A formula of a cell after two rows were added to a table with data in
+/// B2:B5 and totals in row 6, with more cells set at the same time.
+fn after_growing(file: &str, cells: &str, at: &str) -> (String, Edited) {
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{ "name": "T", "at": "A1", "columns": [{{ "name": "k" }}, {{ "name": "n", "total": "sum" }}, {{ "name": "m" }}], "rows": [["a", 5, 1], ["b", 2, 1], ["c", 1, 1], ["d", 2, 1]] }}], "cells": {{ {file} }} }}] }}"#
+    );
+    let book = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let edit = format!(
+        r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [["e", 10], ["f", 7]] }} }}, "cells": {{ "S": {{ {cells} }} }} }}"#
+    );
+    let done = change(&book.xlsx, &edit);
+    let s = text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml");
+    let c = cell(&s, at);
+    let f = c.split_once("<f>").and_then(|f| f.1.split_once("</f>"));
+    (f.unwrap_or_else(|| panic!("{at}: {c}")).0.to_owned(), done)
+}
+
+#[test]
+fn lists_in_the_instructions_follow_as_those_of_the_file() {
+    let one = |at: &str, f: &str| format!(r#""{at}": {{ "formula": "={f}" }}"#);
+    for (file, cells, want) in [
+        // Running totals beside the table, below it and in it.
+        (
+            String::new(),
+            one("F2:F5", "SUM(B$2:B2)"),
+            vec![("F2", "SUM(B$2:B2)"), ("F5", "SUM(B$2:B5)")],
+        ),
+        (
+            String::new(),
+            one("F20:F23", "SUM(B$2:B2)"),
+            vec![("F23", "SUM(B$2:B5)")],
+        ),
+        (
+            String::new(),
+            one("C2:C5", "SUM(B$2:B2)"),
+            vec![("C5", "SUM(B$2:B5)")],
+        ),
+        // What is left from each row on.
+        (
+            String::new(),
+            one("F2:F5", "SUM(B2:B$5)"),
+            vec![
+                ("F2", "SUM(B2:B$7)"),
+                ("F3", "SUM(B3:B$7)"),
+                ("F5", "SUM(B5:B$7)"),
+            ],
+        ),
+        // One by one, and after those of the file.
+        (
+            String::new(),
+            format!("{}, {}", one("F4", "SUM(B$2:B4)"), one("F5", "SUM(B$2:B5)")),
+            vec![("F5", "SUM(B$2:B5)")],
+        ),
+        (
+            one("F2:F4", "SUM(B$2:B2)"),
+            one("F5", "SUM(B$2:B5)"),
+            vec![("F5", "SUM(B$2:B5)")],
+        ),
+        (
+            one("F2:F4", "SUM(B2:B$5)"),
+            one("F5", "SUM(B5:B$5)"),
+            vec![("F4", "SUM(B4:B$7)"), ("F5", "SUM(B5:B$7)")],
+        ),
+        // A total is one, alone or in each cell.
+        (
+            String::new(),
+            one("F9", "SUM(B2:B5)"),
+            vec![("F9", "SUM(B2:B7)")],
+        ),
+        (
+            String::new(),
+            one("F2:F5", "B2/SUM(B$2:B$5)"),
+            vec![("F2", "B2/SUM(B$2:B$7)"), ("F5", "B5/SUM(B$2:B$7)")],
+        ),
+    ] {
+        for (at, f) in want {
+            assert_eq!(after_growing(&file, &cells, at).0, f, "{cells}: {at}");
+        }
+    }
+}
+
+#[test]
+fn formulas_of_the_instructions_that_cannot_follow_are_told() {
+    for (f, what) in [("SUM(A2:E5)", "beside it"), ("SUM(2:5)", "whole rows")] {
+        let cells = format!(r#""H20": {{ "formula": "={f}" }}"#);
+        let (same, done) = after_growing("", &cells, "H20");
+        assert_eq!(same, f);
+        assert!(warned(&done, what), "{:?}", done.warnings);
+    }
+    let file = small_book("");
+    let add =
+        r#"{ "heseb": 1, "tables": { "T": { "add": [["d", { "formula": "=SUM(B2:B4)" }]] } } }"#;
+    let s = text(&unzip(&change(&file, add).xlsx), "xl/worksheets/sheet1.xml");
+    assert!(cell(&s, "B5").contains("<f>SUM(B2:B4)</f><v>6</v>"), "{s}");
+}
+
+#[test]
+fn rows_put_in_between_two_blocks_tear_no_rule() {
+    for (range, names, told) in [
+        ("H20:H22", "H2", false),
+        ("H2:H4", "H20", false),
+        ("H2:H12", "H4", true),
+    ] {
+        let json = format!(
+            r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{ "name": "T", "at": "A1", "columns": [{{ "name": "k" }}], "rows": [["a"], ["b"]] }}], "cells": {{ "A8": "x" }},
+            "conditional": [{{ "range": "{range}", "formula": "={names}>0", "fill": "#ff0000" }}] }}] }}"##
+        );
+        let book = heseb::render(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+        let rows = [r#"["c"]"#; 6].join(",");
+        let add = format!(r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [{rows}] }} }} }}"#);
+        let done = change(&book.xlsx, &add);
+        assert!(warned(&done, "put in above row"), "{:?}", done.warnings);
+        assert_eq!(
+            warned(&done, "reference"),
+            told,
+            "{range}: {:?}",
+            done.warnings
+        );
+    }
 }

@@ -135,7 +135,7 @@ Columns the table does not have are left out without a word.
 - A list of running totals below the table or on another sheet stays as it
   is: its last sum ends with the row it ended with, like those before it. It
   is known by the formula before: up to eight rows above, or eight columns to
-  the left. A list there of what is left from a row on reaches to the new
+  the left; for the first of a list the one after it counts. A list there of what is left from a row on reaches to the new
   end; one such sum alone stays, with a warning.
 - In a table with one row of data, a chart that shows the one cell of a
   column shows the whole column afterwards, and a sum in the totals row adds
@@ -164,7 +164,9 @@ if that tears a block of cells apart.
 The places in the instructions are always those of the file as it was handed
 in: `"A12"` is the cell that was in A12, wherever it stands afterwards. The
 same holds for the cells their formulas name: they follow the tables as if
-they had been in the file. So `=B5` means the totals if those were in B5, also
+they had been in the file, and a list of running totals is known by its
+neighbours in the file and in the instructions. Only a range in a new row that
+would come to name its own cell stays as it is. So `=B5` means the totals if those were in B5, also
 in a new row that takes their place; there `[@Price]` names a cell of the own
 row.
 

@@ -478,6 +478,8 @@ pub(super) struct Element<'a> {
     pub parent: &'a str,
     /// The name of the element around that one, without prefix.
     pub around: &'a str,
+    /// The names of all elements around it, the outermost first.
+    pub path: &'a [&'a str],
     /// Its attributes, as written.
     pub attrs: &'a str,
     /// Its text, as written, if it holds nothing else.
@@ -549,6 +551,7 @@ pub(super) fn map_elements(
             name: local(name),
             parent: open.last().copied().unwrap_or_default(),
             around: open.iter().rev().nth(1).copied().unwrap_or_default(),
+            path: &open,
             attrs,
             text,
         });

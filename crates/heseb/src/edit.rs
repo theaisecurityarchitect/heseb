@@ -1709,7 +1709,6 @@ pub fn edit_with_data(
                     if let Some(ins) = &w.inserted {
                         op = ins.adopt(op, si);
                     }
-                    op = follow.adopt(op, si);
                     w.set((si, range.r1, range.c1), op);
                 }
             }
@@ -1811,12 +1810,12 @@ pub fn edit_with_data(
                     if let Some(ins) = &w.inserted {
                         one = ins.adopt(one, si);
                     }
-                    one = follow.adopt(one, si);
                     w.set((si, now, col), one);
                 }
             }
         }
     }
+    w.adopt(&follow);
     let mut style_book = styles::StyleBook::new();
     let mut rows_added = 0usize;
     for g in &growths {
@@ -1829,6 +1828,7 @@ pub fn edit_with_data(
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
     }
+    w.tell(&follow);
     if follow.work.get() > MAX_WORK {
         let message = "the formulas in the changes are too many to follow tables that grow";
         return Err(Error::Input(message.into()));

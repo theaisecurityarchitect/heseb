@@ -109,7 +109,7 @@ impl Inserts {
         let far = (i64::from(at) + i64::from(last) - i64::from(first)).max(0);
         let far = far.min(i64::from(MAX_ROWS) - 1) as u32;
         // What names its own row goes along with it.
-        at != first && self.within(sheet, first.min(at), last.max(far))
+        at != first && (self.within(sheet, first, last) || self.within(sheet, at, far))
     }
 
     /// A formula afterwards. `None` if it stays the same. `height` is over

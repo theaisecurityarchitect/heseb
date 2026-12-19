@@ -1641,7 +1641,7 @@ fn data_of_odd_shapes_is_bounded() {
         &Limits::default(),
     );
     let e = e.map(|_| ()).expect_err("too many gaps").to_string();
-    assert!(e.contains("too many different keys"), "{e}");
+    assert!(e.contains("leave out too many columns"), "{e}");
     let fine = book(&rows(1000, &|i| format!(r#"{{ "k{i}": 1 }}"#)));
     assert!(heseb::plan(&fine, &Limits::default()).is_ok());
 

@@ -343,6 +343,28 @@ fn result_text(v: &Value) -> String {
 struct Formats<'a> {
     plan: &'a Plan,
     made: HashMap<u32, xl::Format>,
+    plain: Plain,
+    /// The plain look of a cell in a row or a column with a look.
+    against: xl::Format,
+}
+
+/// Which looks are those of a cell without any.
+struct Plain(Vec<bool>);
+
+impl Plain {
+    fn new(plan: &Plan) -> Self {
+        let none = format(&plan.theme, &StyleProps::default());
+        let looks = plan.styles.iter();
+        Self(looks.map(|p| format(&plan.theme, p) == none).collect())
+    }
+
+    /// Whether a cell is plain though its row or column is not. The writer
+    /// would give it the look of those.
+    fn against(&self, s: &PlanSheet, (r, c): (u32, u32), look: u32) -> bool {
+        self.0[look as usize]
+            && (s.rows.get(&r).is_some_and(|r| r.style != 0)
+                || s.columns.get(&c).is_some_and(|c| c.style != 0))
+    }
 }
 
 impl Formats<'_> {
@@ -351,6 +373,14 @@ impl Formats<'_> {
         self.made
             .entry(id)
             .or_insert_with(|| format(&plan.theme, &plan.styles[id as usize]))
+    }
+
+    /// The look of a cell.
+    fn cell(&mut self, s: &PlanSheet, at: (u32, u32), id: u32) -> &xl::Format {
+        if self.plain.against(s, at, id) {
+            return &self.against;
+        }
+        self.get(id)
     }
 }
 
@@ -987,7 +1017,7 @@ impl Writer<'_> {
                 m.r2,
                 m.c2 as u16,
                 "",
-                self.formats.get(style),
+                self.formats.cell(s, (m.r1, m.c1), style),
             )?;
         }
 
@@ -1005,7 +1035,7 @@ impl Writer<'_> {
                     });
                     let mut formula = xl::Formula::new(&f.text);
                     formula = formula.set_result(result_of(f.result.as_ref()));
-                    let fmt = self.formats.get(cell.style);
+                    let fmt = self.formats.cell(s, (r, c), cell.style);
                     ws.write_dynamic_array_formula_with_format(
                         r,
                         c16,
@@ -1032,7 +1062,7 @@ impl Writer<'_> {
                     Content::Text(t) => t.clone(),
                     _ => String::new(),
                 };
-                let fmt = self.formats.get(cell.style);
+                let fmt = self.formats.cell(s, (r, c), cell.style);
                 ws.write_url_with_options(
                     r,
                     c16,
@@ -1045,35 +1075,55 @@ impl Writer<'_> {
             match &cell.content {
                 Content::Blank => {
                     if link.is_none() {
-                        ws.write_blank(r, c16, self.formats.get(cell.style))?;
+                        ws.write_blank(r, c16, self.formats.cell(s, (r, c), cell.style))?;
                     }
                 }
                 Content::Number(n) => {
-                    ws.write_number_with_format(r, c16, *n, self.formats.get(cell.style))?;
+                    ws.write_number_with_format(
+                        r,
+                        c16,
+                        *n,
+                        self.formats.cell(s, (r, c), cell.style),
+                    )?;
                 }
                 Content::Text(t) => {
                     if link.is_none() {
                         if t.is_empty() {
-                            ws.write_blank(r, c16, self.formats.get(cell.style))?;
+                            ws.write_blank(r, c16, self.formats.cell(s, (r, c), cell.style))?;
                         } else {
-                            ws.write_string_with_format(r, c16, t, self.formats.get(cell.style))?;
+                            ws.write_string_with_format(
+                                r,
+                                c16,
+                                t,
+                                self.formats.cell(s, (r, c), cell.style),
+                            )?;
                         }
                     }
                 }
                 Content::Bool(b) => {
-                    ws.write_boolean_with_format(r, c16, *b, self.formats.get(cell.style))?;
+                    ws.write_boolean_with_format(
+                        r,
+                        c16,
+                        *b,
+                        self.formats.cell(s, (r, c), cell.style),
+                    )?;
                 }
                 Content::Error(k) => {
                     // The writer has no way to store an error alone; the
                     // formula is taken out afterwards.
                     let f = xl::Formula::new(ALONE).set_result(k.stored());
-                    ws.write_formula_with_format(r, c16, f, self.formats.get(cell.style))?;
+                    ws.write_formula_with_format(
+                        r,
+                        c16,
+                        f,
+                        self.formats.cell(s, (r, c), cell.style),
+                    )?;
                 }
                 Content::Rich(runs) => {
                     let base = &plan.styles[cell.style as usize];
                     if runs.len() == 1 {
                         let own = run_format(&plan.theme, &runs[0], base);
-                        let merged = own.merge(self.formats.get(cell.style));
+                        let merged = own.merge(self.formats.cell(s, (r, c), cell.style));
                         ws.write_string_with_format(r, c16, &runs[0].text, &merged)?;
                     } else {
                         let made: Vec<xl::Format> = runs
@@ -1089,7 +1139,7 @@ impl Writer<'_> {
                             r,
                             c16,
                             &parts,
-                            self.formats.get(cell.style),
+                            self.formats.cell(s, (r, c), cell.style),
                         )?;
                     }
                 }
@@ -1101,28 +1151,43 @@ impl Writer<'_> {
                             r,
                             c16,
                             formula,
-                            self.formats.get(cell.style),
+                            self.formats.cell(s, (r, c), cell.style),
                         )?;
                     }
                 }
                 Content::Spilled(v) => match v {
                     Value::Num(n) => {
-                        ws.write_number_with_format(r, c16, *n, self.formats.get(cell.style))?;
+                        ws.write_number_with_format(
+                            r,
+                            c16,
+                            *n,
+                            self.formats.cell(s, (r, c), cell.style),
+                        )?;
                     }
                     Value::Text(t) => {
                         ws.write_string_with_format(
                             r,
                             c16,
                             t.as_ref(),
-                            self.formats.get(cell.style),
+                            self.formats.cell(s, (r, c), cell.style),
                         )?;
                     }
                     Value::Bool(b) => {
-                        ws.write_boolean_with_format(r, c16, *b, self.formats.get(cell.style))?;
+                        ws.write_boolean_with_format(
+                            r,
+                            c16,
+                            *b,
+                            self.formats.cell(s, (r, c), cell.style),
+                        )?;
                     }
                     Value::Err(k) => {
                         let f = xl::Formula::new(ALONE).set_result(k.stored());
-                        ws.write_formula_with_format(r, c16, f, self.formats.get(cell.style))?;
+                        ws.write_formula_with_format(
+                            r,
+                            c16,
+                            f,
+                            self.formats.cell(s, (r, c), cell.style),
+                        )?;
                     }
                     _ => {}
                 },
@@ -1476,6 +1541,10 @@ fn write_inner(plan: &Plan, bulk: &bulk::Bulk) -> R<Vec<u8>> {
         formats: Formats {
             plan,
             made: HashMap::new(),
+            plain: Plain::new(plan),
+            // At the bottom is where cells stand anyway, but for the writer
+            // this is a look.
+            against: format(&plan.theme, &StyleProps::default()).set_align(xl::FormatAlign::Bottom),
         },
     };
     for si in 0..plan.sheets.len() {
