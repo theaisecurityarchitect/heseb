@@ -319,6 +319,17 @@ fn chart_series(plan: &Plan, c: &PlanChart, s: &PlanSeries, xml: &str) -> Option
         let y = xml.rfind("</c:yVal>")? + "</c:yVal>".len();
         xml.insert_str(y, &sizes(plan, s.sizes?));
     }
+    // A line that does not say whether it is smoothed is straight in Excel and
+    // smoothed in Numbers.
+    let kind = s.kind.unwrap_or(c.kind);
+    let has_lines = matches!(
+        kind,
+        ChartKind::Line | ChartKind::Scatter | ChartKind::Stock
+    );
+    if has_lines && !xml.contains("<c:smooth ") {
+        let end = xml.rfind("</c:ser>")?;
+        xml.insert_str(end, "<c:smooth val=\"0\"/>");
+    }
     Some(xml)
 }
 
@@ -366,7 +377,7 @@ fn axis_formats(plan: &Plan, c: &PlanChart, xml: &mut String) {
         if let (Some(code), Some(n)) = (code, xml[start..end].find(LINKED)) {
             let new = format!(
                 "<c:numFmt formatCode=\"{}\" sourceLinked=\"1\"/>",
-                escape_attr(code)
+                escape_attr(&crate::numfmt::as_stored(code))
             );
             xml.replace_range(start + n..start + n + LINKED.len(), &new);
         }

@@ -1707,12 +1707,106 @@ pub fn is_time_format(code: &str) -> bool {
     Format::parse(code).is_ok_and(|f| f.is_time())
 }
 
+/// A format code as Excel puts it into a file: a minus that is only a sign to
+/// show is marked with a backslash. Excel reads both alike; Numbers shows the
+/// minus twice without it. Dates keep theirs, except for one in front.
+pub(crate) fn as_stored(code: &str) -> String {
+    let mut out = String::with_capacity(code.len() + 4);
+    // Where the minus signs of the section are in the result, and whether
+    // each stands in front of everything that shows a value.
+    let mut signs: Vec<(usize, bool)> = Vec::new();
+    let (mut dates, mut begun) = (false, false);
+    let mut before = ' ';
+    let mut chars = code.chars();
+    let finish = |out: &mut String, signs: &mut Vec<(usize, bool)>, dates: bool| {
+        let mut marked = String::with_capacity(out.len() + signs.len());
+        let mut from = 0;
+        for (at, front) in signs.drain(..) {
+            if front || !dates {
+                marked.push_str(&out[from..at]);
+                marked.push('\\');
+                from = at;
+            }
+        }
+        marked.push_str(&out[from..]);
+        marked
+    };
+    let mut done = String::with_capacity(code.len() + 4);
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '[' => {
+                let close = if c == '"' { '"' } else { ']' };
+                let mut inside = String::new();
+                out.push(c);
+                for d in chars.by_ref() {
+                    out.push(d);
+                    if d == close {
+                        break;
+                    }
+                    inside.push(d);
+                }
+                // Hours, minutes and seconds that count on: [h].
+                if c == '[' && inside.chars().all(|d| "hmsHMS".contains(d)) {
+                    (dates, begun) = (true, true);
+                }
+            }
+            '\\' | '_' | '*' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            ';' => {
+                done.push_str(&finish(&mut out, &mut signs, dates));
+                done.push(';');
+                out.clear();
+                (dates, begun) = (false, false);
+            }
+            // The sign of an exponent belongs to the number.
+            '-' if matches!(before, 'E' | 'e') => out.push(c),
+            '-' => {
+                signs.push((out.len(), !begun));
+                out.push(c);
+            }
+            _ => {
+                dates |= "ymdhsYMDHS".contains(c);
+                begun |= "0#?@".contains(c) || c.is_alphabetic();
+                out.push(c);
+            }
+        }
+        before = c;
+    }
+    done.push_str(&finish(&mut out, &mut signs, dates));
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn f(code: &str, n: f64) -> String {
         format_value(code, &Value::Num(n), &Locale::EN).unwrap_or_else(|| panic!("{code}"))
+    }
+
+    #[test]
+    fn a_minus_is_stored_as_excel_stores_it() {
+        for (code, stored) in [
+            ("#,##0;[Red]-#,##0", "#,##0;[Red]\\-#,##0"),
+            ("#,##0;[Red]\\-#,##0", "#,##0;[Red]\\-#,##0"),
+            ("0;-0;\"-\"??;_-@_-", "0;\\-0;\"-\"??;_-@_-"),
+            ("_-* #,##0_-;-* #,##0_-", "_-* #,##0_-;\\-* #,##0_-"),
+            ("000-0000", "000\\-0000"),
+            ("0.00E-00;-0.00E-00", "0.00E-00;\\-0.00E-00"),
+            ("yyyy-mm-dd", "yyyy-mm-dd"),
+            ("[h]:mm;-[h]:mm", "[h]:mm;\\-[h]:mm"),
+            ("[$-409]d-mmm", "[$-409]d-mmm"),
+            ("General;-General", "General;\\-General"),
+            ("0\"a-b", "0\"a-b"),
+            ("", ""),
+        ] {
+            assert_eq!(as_stored(code), stored);
+            let same = |x: f64| f(code, x) == f(stored, x);
+            let number = !code.contains("\"a-b") && !code.contains(['m', 'd']);
+            assert!(!number || [1234.5, -1234.5, 0.0].into_iter().all(same));
+        }
     }
 
     #[test]

@@ -457,6 +457,72 @@ fn chart_xml(chart: &str) -> String {
     p["xl/charts/chart1.xml"].clone()
 }
 
+/// Excel takes a line that says nothing for straight, Numbers for smoothed.
+#[test]
+fn every_line_says_whether_it_is_smoothed() {
+    let straight = "<c:smooth val=\"0\"/></c:ser>";
+    let smoothed = "<c:smooth val=\"1\"/></c:ser>";
+    for (chart, zeros, ones) in [
+        (r#"{ "type": "line", "data": "A1:C4" }"#, 2, 0),
+        (
+            r#"{ "type": "line", "stacked": true, "data": "A1:C4" }"#,
+            2,
+            0,
+        ),
+        (
+            r#"{ "type": "line", "smooth": true, "data": "A1:C4" }"#,
+            0,
+            2,
+        ),
+        (r#"{ "type": "column", "data": "A1:C4" }"#, 0, 0),
+        (r#"{ "type": "radar", "data": "A1:C4" }"#, 0, 0),
+        (
+            r#"{ "type": "column", "series": [{ "values": "B2:B4" },
+                { "values": "C2:C4", "type": "line" }] }"#,
+            1,
+            0,
+        ),
+        (
+            r#"{ "type": "scatter", "series": [{ "values": "C2:C4", "categories": "B2:B4" }] }"#,
+            1,
+            0,
+        ),
+        (
+            r#"{ "type": "scatter", "smooth": true,
+                "series": [{ "values": "C2:C4", "categories": "B2:B4" }] }"#,
+            0,
+            1,
+        ),
+        (
+            r#"{ "type": "bubble",
+                "series": [{ "values": "C2:C4", "categories": "B2:B4", "sizes": "D2:D4" }] }"#,
+            0,
+            0,
+        ),
+    ] {
+        let c = chart_xml(chart);
+        assert_eq!(
+            c.matches("<c:smooth ").count(),
+            zeros + ones,
+            "{chart}: {c}"
+        );
+        assert_eq!(c.matches(straight).count(), zeros, "{chart}: {c}");
+        assert_eq!(c.matches(smoothed).count(), ones, "{chart}: {c}");
+    }
+}
+
+/// Numbers shows a minus twice that is not marked as Excel marks it.
+#[test]
+fn a_minus_in_a_format_is_marked() {
+    let p = render(&example("financial-model"));
+    let styles = &p["xl/styles.xml"];
+    assert!(
+        styles.contains("formatCode=\"#,##0;[Red]\\-#,##0\""),
+        "{styles}"
+    );
+    assert!(!styles.contains("]-#"), "{styles}");
+}
+
 #[test]
 fn every_kind_of_chart() {
     for (kind, tag) in [

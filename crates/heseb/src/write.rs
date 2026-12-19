@@ -15,6 +15,7 @@ use rust_xlsxwriter as xl;
 
 use crate::build::{Compare, CondRule, ValidationRule};
 use crate::model::{ErrorStyle, SparkKind, When};
+use crate::numfmt::as_stored;
 
 use crate::addr::{CellRef, Range};
 use crate::build::{
@@ -260,7 +261,7 @@ fn format(theme: &PlanTheme, p: &StyleProps) -> xl::Format {
         .as_deref()
         .filter(|c| !c.eq_ignore_ascii_case("General"))
     {
-        f = f.set_num_format(code);
+        f = f.set_num_format(as_stored(code));
     }
     if p.locked == Some(false) {
         f = f.set_unlocked();
@@ -520,7 +521,7 @@ fn data_label(l: &Labels, kind: ChartKind, stacked: Stacking) -> xl::ChartDataLa
         d.show_percentage();
     }
     if let Some(f) = &l.format {
-        d.set_num_format(f);
+        d.set_num_format(as_stored(f));
     }
     // Labels given for a whole combined chart may stand at a place that one
     // of its kinds does not know.
@@ -557,7 +558,7 @@ fn axis(a: &Axis, out: &mut xl::ChartAxis, value_axis: bool) {
         out.set_major_unit(v);
     }
     if let Some(f) = &a.format {
-        out.set_num_format(f);
+        out.set_num_format(as_stored(f));
     }
     if let Some(g) = a.gridlines {
         out.set_major_gridlines(g);
@@ -1284,7 +1285,7 @@ impl Writer<'_> {
                     field = field.set_custom_name(n);
                 }
                 if let Some(f) = &v.format {
-                    field = field.set_num_format(f);
+                    field = field.set_num_format(as_stored(f));
                 }
                 pivot = pivot.add_value_field(&field);
             }

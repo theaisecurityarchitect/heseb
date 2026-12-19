@@ -212,7 +212,7 @@ applies to every cell.
 | `border` | A line style for all sides, or an object with `top`, `bottom`, `left`, `right`, `diagonal_up`, `diagonal_down`; each a style such as `"thin"`, `"medium"`, `"thick"`, `"double"`, `"dashed"`, `"dotted"`, `"hair"`, or `{ "style", "color" }`. |
 | `align`, `valign` | `"left"`, `"center"`, `"right"`, `"justify"`, and `"top"`, `"middle"`, `"bottom"`. |
 | `wrap`, `shrink`, `rotate`, `indent` | How text sits in the cell. |
-| `format` | The number format: a name or a format code. |
+| `format` | The number format: a name or a format code. A bare minus in the code of a number is written as `\-`, as Excel does when it saves; it looks the same. |
 | `locked`, `hide_formula` | For protected sheets. |
 
 Looks lie on top of each other in this order, later ones winning: the
@@ -786,3 +786,20 @@ each of its cells, and so may the labels that all pivot tables read. In data giv
 up to 4 million values may be missing before the last one of their row, in all
 data together. A
 program that uses the library can set its own limits.
+
+## In other programs
+
+Heseb writes for Excel. Its files were also opened in LibreOffice and in
+Numbers, and their values compared. Numbers shows these things otherwise,
+whatever program wrote the file:
+
+- Rules of conditional formats that are formulas are dropped, such as the bars
+  of a schedule drawn with cells. Rules that compare a cell with a value stay.
+- Stacked lines are drawn unstacked and charts of share prices as lines.
+- Slicers are missing; the rows they hid stay hidden.
+- Pivot tables are made anew, with the words and the looks of Numbers.
+- Formulas it does not know keep their value and are formulas no longer, such
+  as `GROUPBY` and `REGEXEXTRACT`. Some it knows it calculates in its own way:
+  `SUM("5",TRUE)` is an error there.
+- Values follow the language of the Mac: `TEXTJOIN` with numbers and `FIXED`
+  give a decimal comma on a German one, and `VALUE("1,234.5")` fails there.
