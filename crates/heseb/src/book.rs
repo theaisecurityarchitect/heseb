@@ -450,6 +450,16 @@ pub fn outside_calls(formula: &str, out: &mut Outside) {
     });
 }
 
+/// Counts what in the formula of a cell or a rule reaches out of the
+/// workbook, but for calls of names of its own.
+pub fn calls_in_cell(formula: &str, own: &[&str], out: &mut Outside) {
+    each_outside(formula, &mut |what| {
+        if !own.contains(&what) {
+            *out.entry(what.to_owned()).or_default() += 1;
+        }
+    });
+}
+
 /// The first of it.
 pub fn calls_out(formula: &str) -> Option<&'static str> {
     let mut first = None;
@@ -498,23 +508,21 @@ fn flag(attrs: &str, name: &str) -> Option<bool> {
 }
 
 impl<'a> Book<'a> {
-    /// Counts what in the formula of a cell or a rule reaches out of the
-    /// workbook. A name of the workbook may be called like a function that
-    /// runs something.
-    pub fn calls_in_cell(&self, formula: &str, out: &mut Outside) {
-        each_outside(formula, &mut |what| {
-            let own = crate::formula::functions::runs(what).is_some()
-                && self.names.iter().any(|n| n.name.eq_ignore_ascii_case(what));
-            if !own {
-                *out.entry(what.to_owned()).or_default() += 1;
-            }
-        });
+    /// The functions that run something after which the workbook has named
+    /// something of its own.
+    pub fn names_like_functions(&self) -> Vec<&'static str> {
+        let like = |n: &BookName| crate::formula::functions::runs(&n.name.to_ascii_uppercase());
+        let mut out: Vec<&str> = self.names.iter().filter_map(like).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// What the file holds that reaches out of it or could run, except for
     /// the formulas in its cells. Heseb follows and runs none of it.
     pub fn outside(&mut self) -> Result<Outside, String> {
         let mut out = Outside::new();
+        let own = self.names_like_functions();
         let all: Vec<String> = self.pkg.names().map(str::to_owned).collect();
         for part in all {
             if !part.to_ascii_lowercase().ends_with(".rels") {
@@ -553,7 +561,7 @@ impl<'a> Book<'a> {
                     // The values of a scale of colours may be formulas.
                     Token::Start { name, attrs, .. } if local(name) == "cfvo" => {
                         if let Some(v) = attr(attrs, "val") {
-                            self.calls_in_cell(&v, &mut out);
+                            calls_in_cell(&v, &own, &mut out);
                         }
                         continue;
                     }
@@ -578,7 +586,7 @@ impl<'a> Book<'a> {
                 };
                 if rule && !empty {
                     let formula = r.text().map_err(|e| bad(&part, e))?;
-                    self.calls_in_cell(&formula, &mut out);
+                    calls_in_cell(&formula, &own, &mut out);
                 }
             }
         }

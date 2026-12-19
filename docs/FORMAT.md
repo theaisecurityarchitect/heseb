@@ -477,7 +477,8 @@ its name.
 The pixels are stored as they are, and once, however often the file is used.
 What else the file tells is left out: the place and time of a photo, the
 camera, comments, previews, and what follows behind its end. Colours, density
-and how a photo is to be turned stay.
+and how a JPEG is to be turned stay. A colour profile keeps its name, but not
+what it says about the device it was made for.
 
 ## Text boxes
 

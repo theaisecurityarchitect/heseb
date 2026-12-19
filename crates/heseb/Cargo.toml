@@ -16,7 +16,9 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 # Already part of serde_json; used directly to read data as it comes in.
 serde = { version = "1", default-features = false, features = ["std"] }
 rust_xlsxwriter = { version = "0.106", default-features = false }
-# Already part of rust_xlsxwriter; used directly to read existing workbooks.
 # Placeholders and repetition over data, shared with the sister projects.
 medu-template = { path = "../../../medu/crates/medu-template" }
+# Part of zip and pure Rust with zlib-rs; unpacks the colour profile of a PNG.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Already part of rust_xlsxwriter; used directly to read existing workbooks.
 zip = { version = "9", default-features = false, features = ["deflate"] }

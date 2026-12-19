@@ -8,25 +8,117 @@
 
 use crate::files::ImageFormat;
 
-/// The picture without what does not belong to its pixels. A picture that
-/// breaks off ends where it can be read no further.
-pub fn bare(data: &[u8], format: ImageFormat) -> Vec<u8> {
-    let out = match format {
+/// The picture without what does not belong to its pixels. One that breaks
+/// off keeps what is there of them; with none at all it is no picture.
+pub fn bare(data: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
+    match format {
         ImageFormat::Png => png(data),
         ImageFormat::Jpeg => jpeg(data),
         ImageFormat::Gif => gif(data),
         ImageFormat::Bmp => bmp(data),
-    };
-    out.unwrap_or_else(|| data.to_vec())
+    }
 }
+
+/// A profile of colours without what tells about the screen or the camera it
+/// was made for: only the parts that say what the colours look like, its
+/// name and its licence. `None` if it is not sound.
+fn profile(d: &[u8]) -> Option<Vec<u8>> {
+    const KEEP: &[&[u8; 4]] = &[
+        b"desc", b"cprt", b"wtpt", b"bkpt", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC", b"bTRC",
+        b"kTRC", b"chad", b"cicp", b"A2B0", b"A2B1", b"A2B2", b"B2A0", b"B2A1", b"B2A2", b"gamt",
+    ];
+    let four = |at: usize| -> Option<usize> {
+        let b = d.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    if d.get(36..40)? != b"acsp" {
+        return None;
+    }
+    let count = four(128)?;
+    if count > 256 {
+        return None;
+    }
+    let mut tags = Vec::new();
+    for i in 0..count {
+        let at = 132 + i * 12;
+        let name = d.get(at..at + 4)?;
+        let (from, len) = (four(at + 4)?, four(at + 8)?);
+        let part = d.get(from..from.checked_add(len)?)?;
+        if KEEP.iter().any(|k| *k == name) {
+            tags.push((name, from, part));
+        }
+    }
+    let mut out = d.get(..128)?.to_vec();
+    // When and by what it was made, and for which device.
+    out[24..36].copy_from_slice(&[0x07, 0xd0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    out[48..56].fill(0);
+    out[80..100].fill(0);
+    out.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+    let mut data: Vec<u8> = Vec::new();
+    let start = 132 + tags.len() * 12;
+    let mut at: Vec<(usize, usize, usize)> = Vec::new();
+    for (name, from, part) in tags {
+        // Several parts may share their bytes.
+        let there = at.iter().find(|a| a.0 == from && a.1 == part.len());
+        let place = match there {
+            Some(a) => a.2,
+            None => {
+                let place = start + data.len();
+                data.extend_from_slice(part);
+                data.resize(data.len().next_multiple_of(4), 0);
+                at.push((from, part.len(), place));
+                place
+            }
+        };
+        out.extend_from_slice(name);
+        out.extend_from_slice(&(place as u32).to_be_bytes());
+        out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+    }
+    out.extend(data);
+    let size = out.len() as u32;
+    out[..4].copy_from_slice(&size.to_be_bytes());
+    Some(out)
+}
+
+/// A chunk of a PNG with its length and its check.
+fn chunk(kind: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc = flate2::Crc::new();
+    crc.update(&out[4..]);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
+    out
+}
+
+/// The profile in a PNG: a name, a zero, another for the way it is packed,
+/// and then the packed profile.
+fn png_profile(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    let end = data.iter().take(80).position(|b| *b == 0)?;
+    let packed = data.get(end + 2..)?;
+    let mut plain = Vec::new();
+    let mut read = flate2::read::ZlibDecoder::new(packed).take(MAX_PROFILE as u64 + 1);
+    read.read_to_end(&mut plain).ok()?;
+    if plain.len() > MAX_PROFILE {
+        return None;
+    }
+    let mut out = flate2::write::ZlibEncoder::new(b"icc\0\0".to_vec(), flate2::Compression::best());
+    out.write_all(&profile(&plain)?).ok()?;
+    out.finish().ok()
+}
+
+/// The largest profile of colours that is read.
+const MAX_PROFILE: usize = 8 << 20;
 
 fn png(d: &[u8]) -> Option<Vec<u8>> {
     const KEEP: &[&[u8; 4]] = &[
-        b"IHDR", b"PLTE", b"IDAT", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"sBIT", b"bKGD",
-        b"pHYs", b"cICP", b"acTL", b"fcTL", b"fdAT",
+        b"IHDR", b"PLTE", b"IDAT", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"sBIT", b"bKGD", b"pHYs",
+        b"cICP", b"acTL", b"fcTL", b"fdAT",
     ];
     const END: &[u8] = &[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
     let mut out = d.get(..8)?.to_vec();
+    let mut pixels = false;
     let mut at = 8usize;
     while let Some(head) = d.get(at..at + 8) {
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -34,7 +126,23 @@ fn png(d: &[u8]) -> Option<Vec<u8>> {
         let Some(end) = at.checked_add(len).and_then(|e| e.checked_add(12)) else {
             break;
         };
-        let Some(chunk) = d.get(at..end) else { break };
+        let Some(whole) = d.get(at..end) else {
+            // The file breaks off here, and with it the picture.
+            let data = d.get(at + 8..).unwrap_or_default();
+            let data = &data[..data.len().min(len)];
+            if matches!(kind, b"IDAT" | b"fdAT") && data.len() > 4 {
+                pixels |= kind == b"IDAT";
+                out.extend(chunk(kind, data));
+            }
+            break;
+        };
+        pixels |= kind == b"IDAT";
+        if kind == b"iCCP" {
+            let new = png_profile(&whole[8..8 + len]);
+            out.extend(new.map(|p| chunk(b"iCCP", &p)).unwrap_or_default());
+            at = end;
+            continue;
+        }
         if kind == b"IEND" {
             break;
         }
@@ -54,62 +162,112 @@ fn png(d: &[u8]) -> Option<Vec<u8>> {
             _ => true,
         };
         if sound && KEEP.iter().any(|k| *k == kind) {
-            out.extend_from_slice(chunk);
+            out.extend_from_slice(whole);
         }
         at = end;
     }
     out.extend_from_slice(END);
+    pixels.then_some(out)
+}
+
+/// The next part of a JPEG from `at` on: its marker, its content, and where
+/// it begins and ends. Bytes of 0xff may fill up the space before it.
+fn segment(d: &[u8], mut at: usize) -> Option<(u8, &[u8], usize, usize)> {
+    loop {
+        match *d.get(at..at + 2)? {
+            [0xff, 0xff] => at += 1,
+            // These stand alone and say nothing here.
+            [0xff, 0x01 | 0xd0..=0xd8] => at += 2,
+            [0xff, marker] if marker != 0xd9 => {
+                let b = d.get(at + 2..at + 4)?;
+                let end = at + 2 + usize::from(u16::from_be_bytes([b[0], b[1]]));
+                return Some((marker, d.get(at + 4..end)?, at, end));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The parts of a JPEG before its pixels.
+fn head(d: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut at = 2usize;
+    std::iter::from_fn(move || {
+        let (marker, body, _, end) = segment(d, at)?;
+        at = end;
+        (marker != 0xda).then_some((marker, body))
+    })
+}
+
+const ICC: &[u8] = b"ICC_PROFILE\0";
+
+/// The profile of a JPEG, which may be spread over several parts, each with
+/// its number and how many there are.
+fn jpeg_profile(d: &[u8]) -> Option<Vec<u8>> {
+    let mut parts: Vec<(u8, u8, &[u8])> = head(d)
+        .filter(|(marker, _)| *marker == 0xe2)
+        .filter_map(|(_, body)| match body.strip_prefix(ICC)? {
+            [n, of, rest @ ..] => Some((*n, *of, rest)),
+            _ => None,
+        })
+        .collect();
+    parts.sort_by_key(|p| p.0);
+    let sound = |(i, p): (usize, &(u8, u8, &[u8]))| {
+        usize::from(p.0) == i + 1 && usize::from(p.1) == parts.len()
+    };
+    if parts.is_empty() || !parts.iter().enumerate().all(sound) {
+        return None;
+    }
+    let whole: Vec<u8> = parts.iter().flat_map(|p| p.2).copied().collect();
+    let new = profile(&whole).filter(|p| p.len() <= MAX_PROFILE)?;
+    let pieces = new.chunks(65_000);
+    let of = pieces.len() as u8;
+    let mut out = Vec::new();
+    for (i, piece) in pieces.enumerate() {
+        out.extend_from_slice(&[0xff, 0xe2]);
+        out.extend_from_slice(&((piece.len() + ICC.len() + 4) as u16).to_be_bytes());
+        out.extend_from_slice(ICC);
+        out.extend_from_slice(&[i as u8 + 1, of]);
+        out.extend_from_slice(piece);
+    }
     Some(out)
 }
 
 fn jpeg(d: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0xff, 0xd8];
-    let turn = orientation(d).filter(|o| (2..=8).contains(o));
-    let mut turned = false;
+    // Programs look for this part first.
+    let jfif = head(d).find(|(m, b)| *m == 0xe0 && b.starts_with(b"JFIF\0") && b.len() >= 12);
+    if let Some((_, body)) = jfif {
+        // Without the small copy of the picture that may follow.
+        out.extend_from_slice(&[0xff, 0xe0, 0, 16]);
+        out.extend_from_slice(&body[..12]);
+        out.extend_from_slice(&[0, 0]);
+    }
+    // How a photo is to be turned stands in the part that tells the most
+    // about it, and is the one thing kept of it.
+    if let Some(turn) = orientation(d).filter(|o| (2..=8).contains(o)) {
+        out.extend_from_slice(&[0xff, 0xe1, 0, 34]);
+        out.extend_from_slice(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0");
+        out.extend_from_slice(&[turn, 0, 0, 0, 0, 0, 0]);
+    }
+    out.extend(jpeg_profile(d).unwrap_or_default());
     let mut at = 2usize;
-    loop {
-        // Bytes of 0xff may fill up the space before a part.
-        while d.get(at) == Some(&0xff) && d.get(at + 1) == Some(&0xff) {
-            at += 1;
-        }
-        let Some(&[0xff, marker, a, b]) = d.get(at..at + 4) else {
-            break;
-        };
-        if marker == 0xd9 {
-            break;
-        }
-        let end = at + 2 + usize::from(u16::from_be_bytes([a, b]));
-        let Some(body) = d.get(at + 4..end) else {
-            break;
-        };
-        // How a photo is to be turned stands in the part that tells the most
-        // about it, and is the one thing kept of it.
-        if let (false, Some(turn), false) = (turned, turn, marker == 0xe0) {
-            turned = true;
-            out.extend_from_slice(&[0xff, 0xe1, 0, 34]);
-            out.extend_from_slice(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0");
-            out.extend_from_slice(&[turn, 0, 0, 0, 0, 0, 0]);
-        }
+    let mut pixels = false;
+    while let Some((marker, body, start, end)) = segment(d, at) {
         match marker {
-            0xe0 if body.starts_with(b"JFIF\0") && body.len() >= 12 => {
-                // Without the small copy of the picture that may follow.
-                out.extend_from_slice(&[0xff, 0xe0, 0, 16]);
-                out.extend_from_slice(&body[..12]);
-                out.extend_from_slice(&[0, 0]);
-            }
-            // A profile of the colours, and how they are stored.
-            0xe2 if body.starts_with(b"ICC_PROFILE\0") => out.extend_from_slice(&d[at..end]),
+            // How the colours are stored.
             0xee if body.starts_with(b"Adobe") && body.len() >= 12 => {
                 out.extend_from_slice(&[0xff, 0xee, 0, 14]);
                 out.extend_from_slice(&body[..12]);
             }
+            0xdd if body.len() != 2 => {}
             // Other parts of programs, comments, and what nobody defined.
             0xe0..=0xff | 0x00..=0xbf | 0xc8 | 0xd0..=0xd9 | 0xde | 0xdf => {}
-            _ => out.extend_from_slice(&d[at..end]),
+            _ => out.extend_from_slice(&d[start..end]),
         }
         at = end;
         if marker == 0xda {
             // The pixels, up to the next part.
+            pixels = true;
             let rest = d.get(at..)?;
             let next = (0..rest.len().saturating_sub(1))
                 .find(|&i| rest[i] == 0xff && !matches!(rest[i + 1], 0 | 0xd0..=0xd7 | 0xff));
@@ -119,29 +277,14 @@ fn jpeg(d: &[u8]) -> Option<Vec<u8>> {
         }
     }
     out.extend_from_slice(&[0xff, 0xd9]);
-    Some(out)
+    pixels.then_some(out)
 }
 
 /// How a photo is to be turned or mirrored when it is shown, as Exif counts.
 fn orientation(d: &[u8]) -> Option<u8> {
-    let mut at = 2usize;
-    let tiff = loop {
-        while d.get(at) == Some(&0xff) && d.get(at + 1) == Some(&0xff) {
-            at += 1;
-        }
-        let &[0xff, marker, a, b] = d.get(at..at + 4)? else {
-            return None;
-        };
-        if marker == 0xda {
-            return None;
-        }
-        let end = at + 2 + usize::from(u16::from_be_bytes([a, b]));
-        let body = d.get(at + 4..end)?;
-        if let (0xe1, Some(tiff)) = (marker, body.strip_prefix(b"Exif\0\0")) {
-            break tiff;
-        }
-        at = end;
-    };
+    let tiff = head(d)
+        .filter(|(marker, _)| *marker == 0xe1)
+        .find_map(|(_, body)| body.strip_prefix(b"Exif\0\0"))?;
     let little = tiff.starts_with(b"II*\0");
     if !little && !tiff.starts_with(b"MM\0*") {
         return None;
@@ -171,10 +314,8 @@ fn gif(d: &[u8]) -> Option<Vec<u8>> {
         _ => 3usize << ((flags & 7) + 1),
     };
     let mut at = 13 + table(*d.get(10)?);
-    let Some(head) = d.get(..at) else {
-        return Some(d.to_vec());
-    };
-    let mut out = head.to_vec();
+    let mut out = d.get(..at)?.to_vec();
+    let mut pixels = false;
     // The end of a row of blocks, each with its length before it.
     let blocks = |mut at: usize| -> Option<usize> {
         loop {
@@ -194,9 +335,12 @@ fn gif(d: &[u8]) -> Option<Vec<u8>> {
                 let keep = match kind {
                     // How long a frame stays, and how often all are shown.
                     Some(0xf9) => part.len() == 8,
-                    Some(0xff) => {
-                        part.len() == 19
-                            && (part[3..14] == *b"NETSCAPE2.0" || part[3..14] == *b"ANIMEXTS1.0")
+                    Some(0xff) if part.len() >= 19 && part[14..16] == [3, 1] => {
+                        if matches!(&part[3..14], b"NETSCAPE2.0" | b"ANIMEXTS1.0") {
+                            out.extend_from_slice(&part[..18]);
+                            out.push(0);
+                        }
+                        false
                     }
                     _ => false,
                 };
@@ -204,9 +348,26 @@ fn gif(d: &[u8]) -> Option<Vec<u8>> {
             }
             Some(0x2c) => {
                 let Some(flags) = d.get(at + 9) else { break };
-                let Some(end) = blocks(at + 11 + table(*flags)) else {
+                let mut block = at + 11 + table(*flags);
+                let Some(end) = blocks(block) else {
+                    // The file breaks off in this picture. Its last block is
+                    // as long as what is there.
+                    let Some(start) = d.get(at..block) else { break };
+                    out.extend_from_slice(start);
+                    while let Some(len) = d.get(block).copied() {
+                        let rest = &d[block + 1..];
+                        let len = rest.len().min(usize::from(len));
+                        if len > 0 {
+                            out.push(len as u8);
+                            out.extend_from_slice(&rest[..len]);
+                            pixels = true;
+                        }
+                        block += 1 + len;
+                    }
+                    out.push(0);
                     break;
                 };
+                pixels = true;
                 (end, true)
             }
             _ => break,
@@ -217,28 +378,64 @@ fn gif(d: &[u8]) -> Option<Vec<u8>> {
         at = end;
     }
     out.push(0x3b);
-    Some(out)
+    pixels.then_some(out)
 }
 
-/// A BMP has no room for such things but behind its end.
+/// A BMP has no room for such things but behind its end, and for a profile
+/// of its colours, which may also be the path of a file.
 fn bmp(d: &[u8]) -> Option<Vec<u8>> {
     let four = |at: usize| -> Option<u32> {
         let b = d.get(at..at + 4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     let start = u64::from(four(10)?);
+    // The pixels begin behind what the file says about them.
+    if start < 14 + u64::from(four(14)?.max(40)) {
+        return None;
+    }
     let wide = u64::from(four(18)?);
     let high = u64::from((four(22)? as i32).unsigned_abs());
     let bits = u64::from(four(28)? & 0xffff);
-    let packed = four(30)?;
-    if !matches!(packed, 0 | 3 | 6) || bits == 0 || bits > 32 {
+    let size = match four(30)? {
+        0 | 3 | 6 if (1..=32).contains(&bits) => (wide * bits)
+            .div_ceil(32)
+            .checked_mul(4)?
+            .checked_mul(high)?,
+        // Packed pixels are as long as the file says.
+        _ => match four(34)? {
+            0 => d.len() as u64,
+            n => u64::from(n),
+        },
+    };
+    let end = usize::try_from(start.checked_add(size)?).ok()?.min(d.len());
+    if end as u64 <= start {
         return None;
     }
-    let row = (wide * bits).div_ceil(32) * 4;
-    let end = row.checked_mul(high)?.checked_add(start)?;
-    // Where a profile of the colours or a mask follows, the file says so.
-    let end = usize::try_from(end.max(u64::from(four(2)?))).ok()?;
-    Some(d.get(..end.min(d.len()))?.to_vec())
+    let mut out = d[..end].to_vec();
+    let space = 14 + 56;
+    if four(14)? == 124 && matches!(d.get(space..space + 4)?, b"DEBM" | b"KNIL") {
+        let from = 14 + four(126)? as usize;
+        let own = from
+            .checked_add(four(130)? as usize)
+            .and_then(|to| d.get(from..to));
+        let own = own.filter(|_| &d[space..space + 4] == b"DEBM");
+        let (mut at, mut len) = (0u32, 0u32);
+        match own.and_then(profile) {
+            Some(p) => {
+                out.resize(out.len().next_multiple_of(4), 0);
+                at = (out.len() - 14) as u32;
+                len = p.len() as u32;
+                out.extend(p);
+            }
+            // The usual colours.
+            None => out[space..space + 4].copy_from_slice(b"BGRs"),
+        }
+        out[126..130].copy_from_slice(&at.to_le_bytes());
+        out[130..134].copy_from_slice(&len.to_le_bytes());
+    }
+    let size = out.len() as u32;
+    out[2..6].copy_from_slice(&size.to_le_bytes());
+    Some(out)
 }
 
 #[cfg(test)]
@@ -254,10 +451,14 @@ mod tests {
 
     fn check(data: &[u8], broken: bool) {
         let p = probe(data).expect("a picture");
-        let out = bare(data, p.format);
+        let out = bare(data, p.format).expect("pixels");
         assert!(has(data) && !has(&out), "{:?}", p.format);
         assert_eq!(probe(&out), Ok(p), "the same size and density");
-        assert_eq!(bare(&out, p.format), out, "nothing left to take out");
+        assert_eq!(
+            bare(&out, p.format).as_ref(),
+            Some(&out),
+            "nothing left to take out"
+        );
         if !broken {
             for i in 0..data.len() {
                 let _ = bare(&data[..i], p.format);
@@ -268,12 +469,72 @@ mod tests {
         }
     }
 
-    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-        let mut c = (data.len() as u32).to_be_bytes().to_vec();
-        c.extend(kind);
-        c.extend(data);
-        c.extend([0; 4]);
-        c
+    /// A profile with a part about the screen it belongs to.
+    fn screen() -> Vec<u8> {
+        let mut p = vec![0; 128];
+        p[36..40].copy_from_slice(b"acsp");
+        p[48..52].copy_from_slice(b"APPL");
+        p.extend(3u32.to_be_bytes());
+        for (name, at, len) in [
+            (b"rTRC", 168u32, 8u32),
+            (b"mmod", 176, 17),
+            (b"gTRC", 168, 8),
+        ] {
+            p.extend(name);
+            p.extend(at.to_be_bytes());
+            p.extend(len.to_be_bytes());
+        }
+        p.extend(b"curv\0\0\0\0");
+        p.extend(SECRET);
+        let size = p.len() as u32;
+        p[..4].copy_from_slice(&size.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn profiles_tell_about_colours_only() {
+        let new = profile(&screen()).expect("sound");
+        assert!(!has(&new) && !new.windows(4).any(|w| w == b"APPL"));
+        assert_eq!(new.windows(4).filter(|w| *w == b"curv").count(), 1);
+        assert_eq!(profile(&new).as_ref(), Some(&new));
+        for i in 0..screen().len() {
+            let _ = profile(&screen()[..i]);
+            let mut m = screen();
+            m[i] ^= 0xff;
+            let _ = profile(&m);
+        }
+        // In a PNG it is packed.
+        let mut zip =
+            flate2::write::ZlibEncoder::new(b"My screen\0\0".to_vec(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut zip, &screen()).expect("packed");
+        let packed = png_profile(&zip.finish().expect("packed")).expect("sound");
+        assert!(packed.starts_with(b"icc\0\0"));
+        let mut plain = Vec::new();
+        let mut read = flate2::read::ZlibDecoder::new(&packed[5..]);
+        std::io::Read::read_to_end(&mut read, &mut plain).expect("unpacked");
+        assert_eq!(plain, new);
+    }
+
+    #[test]
+    fn pictures_that_break_off_keep_what_is_there() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+        assert!(bare(&png, ImageFormat::Png).is_none());
+        png.extend(chunk(b"IDAT", &[7; 50]));
+        let out = bare(&png[..png.len() - 20], ImageFormat::Png).expect("some");
+        assert!(out.windows(34).any(|w| w == [7; 34]));
+        let mut gif = b"GIF89a\x02\0\x01\0\0\0\0".to_vec();
+        assert!(bare(&gif, ImageFormat::Gif).is_none());
+        gif.extend(b",\0\0\0\0\x02\0\x01\0\0\x02\x05\x44\x0a\x01");
+        let out = bare(&gif, ImageFormat::Gif).expect("some");
+        assert!(out.ends_with(b"\x02\x03\x44\x0a\x01\0;"), "{out:?}");
+        // The second block of an animation does not cost it the first.
+        let mut gif =
+            b"GIF89a\x02\0\x01\0\0\0\0!\xff\x0bNETSCAPE2.0\x03\x01\0\0\x05\x02\0\x10\0\0\0"
+                .to_vec();
+        gif.extend(b",\0\0\0\0\x02\0\x01\0\0\x02\x01\x44\0;");
+        let out = bare(&gif, ImageFormat::Gif).expect("sound");
+        assert!(out.windows(16).any(|w| w == b"NETSCAPE2.0\x03\x01\0\0\0"));
     }
 
     #[test]
@@ -312,7 +573,13 @@ mod tests {
         d.extend(part(0xe2, &[b"MPF\0", SECRET].concat()));
         d.extend(part(0xfe, SECRET));
         d.extend(part(0xee, &[b"Adobe\0\x64\0\0\0\0\x01", SECRET].concat()));
-        d.extend(part(0xe2, b"ICC_PROFILE\0\x01\x01abc"));
+        d.extend([0xff, 0xff, 0xff, 0x01]);
+        d.extend(part(
+            0xe2,
+            &[b"ICC_PROFILE\0\x01\x01".as_slice(), &screen()].concat(),
+        ));
+        d.extend(part(0xe0, b"AVI1\0\0\x01\x02\x03\x04\x05\x06"));
+        d.extend(part(0xdd, SECRET));
         d.extend(part(0xdb, &[0; 65]));
         d.extend(part(0xc2, &[8, 1, 0xe0, 2, 0x80, 1, 1, 0x11, 0]));
         d.extend(part(0xda, &[1, 1, 0, 0, 0, 0]));
@@ -323,7 +590,7 @@ mod tests {
         d.extend([4, 0xff, 0xd9]);
         d.extend(SECRET);
         check(&d, false);
-        let out = bare(&d, ImageFormat::Jpeg);
+        let out = bare(&d, ImageFormat::Jpeg).expect("pixels");
         assert_eq!(orientation(&out), Some(6), "it is still turned");
         let holds = |w: &[u8]| out.windows(w.len()).any(|x| x == w);
         assert!(holds(&[1, 0xff, 0, 2, 0xff, 0xd0, 3]) && holds(b"ICC_PROFILE"));
@@ -348,7 +615,7 @@ mod tests {
         d.push(0x3b);
         d.extend(SECRET);
         check(&d, false);
-        let out = bare(&d, ImageFormat::Gif);
+        let out = bare(&d, ImageFormat::Gif).expect("pixels");
         assert!(out.ends_with(b"\x02\x02\x44\x0a\0;") && out.windows(8).any(|w| w == b"NETSCAPE"));
 
         let mut d = b"BM".to_vec();
@@ -361,5 +628,17 @@ mod tests {
         d.resize(62, 0);
         d.extend(SECRET);
         check(&d, false);
+        // With the path of a profile behind the pixels.
+        let mut v5 = d[..54].to_vec();
+        v5[10] = 138;
+        v5[14] = 124;
+        v5.resize(138, 0);
+        v5[70..74].copy_from_slice(b"KNIL");
+        v5[126] = 138 - 14 + 8;
+        v5[130] = SECRET.len() as u8;
+        v5.resize(146, 1);
+        v5.extend(SECRET);
+        v5[2] = v5.len() as u8;
+        check(&v5, false);
     }
 }

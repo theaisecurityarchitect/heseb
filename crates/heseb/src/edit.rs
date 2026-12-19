@@ -1019,11 +1019,10 @@ impl Work<'_, '_> {
             });
             let ways = graph.spread(ways.collect());
             if eng.closed {
-                let is_name = |n: &str| graph.knows(n);
-                let unclear = names
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| n.expr.is_none_or(|e| calls_unknown(e, &is_name)));
+                let unclear = names.iter().enumerate().filter(|(_, n)| {
+                    let is_name = |name: &str| graph.knows(name, n.sheet);
+                    n.expr.is_none_or(|e| calls_unknown(e, &is_name))
+                });
                 let unclear = graph.spread(unclear.map(|(i, _)| (i, ())).collect());
                 let unclear = names.iter().zip(unclear).filter(|(_, u)| u.is_some());
                 eng.unclear = unclear.map(|(n, _)| name_key(n.name, n.sheet)).collect();
@@ -2153,6 +2152,13 @@ pub fn edit_with(
     let mut kept = 0usize;
     let mut left: Vec<Key> = Vec::new();
     let mut results: HashMap<Key, (Option<Value>, bool)> = HashMap::new();
+    if !(has_formulas && !w.ops.is_empty()) && !w.wider_rules.is_empty() {
+        // There is nothing to calculate, but rules are looked at there.
+        w.load(true, &HashSet::new());
+        if !w.problems.is_empty() {
+            return Err(Error::Invalid(w.problems));
+        }
+    }
     if has_formulas && !w.ops.is_empty() {
         let Earlier {
             distrust,
@@ -2712,6 +2718,7 @@ fn finish_workbook(book: &mut Book<'_>, has_formulas: bool) -> Result<(), String
 /// What an existing workbook holds, as JSON: its sheets, names and tables. A program reads this before it writes instructions.
 pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
     let mut book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
+    let own = book.names_like_functions();
     let mut outside = book.outside().map_err(Error::Input)?;
     let mut sheets = Vec::new();
     for si in 0..book.sheets.len() {
@@ -2725,7 +2732,7 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
         let mut formulas = 0usize;
         for c in &sheet.cells {
             if let Some(f) = &c.formula {
-                book.calls_in_cell(&f.text, &mut outside);
+                crate::book::calls_in_cell(&f.text, &own, &mut outside);
             }
             if c.value.is_none() && c.formula.is_none() && c.inline.is_none() {
                 continue;

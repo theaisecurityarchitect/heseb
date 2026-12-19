@@ -551,7 +551,10 @@ fn sample_pictures() -> Vec<Vec<u8>> {
     bmp.resize(18, 0);
     bmp.extend(10i32.to_le_bytes());
     bmp.extend((-20i32).to_le_bytes());
-    bmp.resize(40, 0);
+    bmp.extend([1, 0, 24, 0]);
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp.resize(54 + 32 * 20, 0);
     vec![png, gif, jpeg, bmp]
 }
 
@@ -2313,6 +2316,11 @@ fn long_ways_out_are_found() {
         ("Files(1)", false),
         ("Row_use", false),
         ("Lam(1)", false),
+        ("LET(Rel,1,Rel)", false),
+        ("LET(Rel,Rel,1)", true),
+        ("LET(Rel,1,Rel)&Rel", true),
+        ("LAMBDA(Rel,Rel)(Rel)", true),
+        ("LAMBDA(Rel,Rel)(1)", false),
         ("Own(1)", true),
     ] {
         let change = serde_json::json!({ "heseb": 1,
@@ -2352,6 +2360,23 @@ fn long_ways_out_are_found() {
             out,
             "{formula} {rule}"
         );
+    }
+    // Also where there is nothing to calculate, or no cell is written.
+    let rule = |r: &str| {
+        format!(
+            "<conditionalFormatting sqref=\"A2\"><cfRule type=\"expression\" priority=\"1\"><formula>{r}</formula></cfRule></conditionalFormatting>"
+        )
+    };
+    let filled = "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>{{it}}</t></is></c></row>";
+    let apart = "<row r=\"1\"><c r=\"B1\"><f>1+1</f><v>2</v></c></row><row r=\"2\"/>";
+    for rows in [filled, apart] {
+        for (r, out) in [("_xlfn.WEBSERVICE(A2)=1", true), ("LEN(A2)=1", false)] {
+            let file = template("", &format!("<sheetData>{rows}</sheetData>{}", rule(r)));
+            let done = edit(&file, repeat, &Limits::default()).expect(r);
+            let says = |w: &heseb::Problem| w.message.contains("reach out of");
+            assert_eq!(done.warnings.iter().any(says), out, "{rows} {r}");
+            assert_eq!(edit(&file, repeat, &closed).is_err(), out, "{rows} {r}");
+        }
     }
 }
 

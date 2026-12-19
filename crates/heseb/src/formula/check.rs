@@ -2,6 +2,7 @@
 //! number of arguments, and references that exist.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::ast::{BinOp, ErrKind, Expr, SheetRef, TableItem};
 use super::engine::Engine;
@@ -102,15 +103,13 @@ pub struct NameIn<'a> {
 /// Whether the formula of a name calls what Heseb does not know: no function
 /// of Excel, no name of the workbook and nothing of its own.
 pub fn calls_unknown(expr: &Expr, is_name: &dyn Fn(&str) -> bool) -> bool {
-    let mut bound = HashSet::new();
-    expr.walk(|e| bound.extend(bound_names(e).map(str::to_lowercase)));
     let mut unknown = false;
-    expr.walk(|e| {
+    walk_bound(expr, |e, bound| {
         if let Expr::Call(name, _) = e {
             unknown |= functions::lookup(name).is_none()
                 && functions::runs(name).is_none()
                 && !is_name(name)
-                && !bound.contains(&name.to_lowercase());
+                && !bound;
         }
     });
     unknown
@@ -207,9 +206,15 @@ impl NameGraph {
         }
     }
 
-    /// Whether there is a name like this, on whatever sheet.
-    pub fn knows(&self, name: &str) -> bool {
-        self.alike.contains_key(&bare(name).to_lowercase())
+    /// Whether a name that belongs to `sheet`, or to the whole workbook, sees
+    /// one like this.
+    pub fn knows(&self, name: &str, sheet: Option<&str>) -> bool {
+        let own = if name.contains('!') {
+            name.to_lowercase()
+        } else {
+            name_key(name, sheet)
+        };
+        self.at.contains_key(&own) || self.at.contains_key(&bare(name).to_lowercase())
     }
 
     /// What holds for some names and for all that use them.
@@ -241,17 +246,77 @@ pub fn first_way_out(expr: &Expr) -> Option<&'static str> {
     first
 }
 
+/// Calls `f` with every part of a formula, and whether it is a name to which
+/// LET or LAMBDA gives a meaning at that place. No recursion.
+fn walk_bound<'a>(expr: &'a Expr, mut f: impl FnMut(&'a Expr, bool)) {
+    struct Scope {
+        name: String,
+        outer: Option<Rc<Scope>>,
+    }
+    let bind = |e: &Expr, outer: &Option<Rc<Scope>>| match e {
+        Expr::Name(n) | Expr::Optional(n) => Some(Rc::new(Scope {
+            name: n.to_lowercase(),
+            outer: outer.clone(),
+        })),
+        _ => outer.clone(),
+    };
+    let mut stack: Vec<(&Expr, Option<Rc<Scope>>)> = vec![(expr, None)];
+    while let Some((e, scope)) = stack.pop() {
+        let mut bound = false;
+        if let (Expr::Name(n) | Expr::Call(n, _), Some(_)) = (e, &scope) {
+            let n = n.to_lowercase();
+            let mut at = scope.as_deref();
+            while let Some(s) = at {
+                bound |= s.name == n;
+                at = s.outer.as_deref();
+            }
+        }
+        f(e, bound);
+        match e {
+            Expr::Unary(_, a) | Expr::Paren(a) => stack.push((a, scope)),
+            Expr::Binary(_, a, b) => {
+                stack.push((b, scope.clone()));
+                stack.push((a, scope));
+            }
+            Expr::Call(name, args) if name.eq_ignore_ascii_case("LET") && !args.is_empty() => {
+                // A name counts behind its own value.
+                let mut scope = scope;
+                for pair in args[..args.len() - 1].chunks(2) {
+                    if let Some(value) = pair.get(1) {
+                        stack.push((value, scope.clone()));
+                    }
+                    scope = bind(&pair[0], &scope);
+                }
+                stack.push((&args[args.len() - 1], scope));
+            }
+            Expr::Call(name, args) if name.eq_ignore_ascii_case("LAMBDA") && !args.is_empty() => {
+                let (params, body) = args.split_at(args.len() - 1);
+                let inner = params.iter().fold(scope, |s, p| bind(p, &s));
+                stack.push((&body[0], inner));
+            }
+            Expr::Call(_, args) => stack.extend(args.iter().map(|a| (a, scope.clone()))),
+            Expr::Apply(a, args) => {
+                stack.extend(args.iter().map(|a| (a, scope.clone())));
+                stack.push((a, scope));
+            }
+            Expr::Array(rows) => stack.extend(rows.iter().flatten().map(|a| (a, None))),
+            _ => {}
+        }
+    }
+}
+
 /// Notes what in a new formula reaches out of the workbook, also through the
 /// names of the workbook. Where that is not wanted, it is a finding.
 pub fn note_outside(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
-    expr.walk(|e| {
+    walk_bound(expr, |e, bound| {
         if let Some(what) = way_out(e, &|n| eng.name(n, sheet).is_some()) {
             outside(what, None, eng, &mut out);
             return;
         }
-        // Whether LET or LAMBDA gives the name another meaning here is not
-        // looked at: it may do so in one place and not in another.
+        if bound {
+            return;
+        }
         let (Expr::Name(n) | Expr::Call(n, _)) = e else {
             return;
         };
@@ -282,14 +347,12 @@ pub fn note_copy(expr: &Expr, eng: &Engine, sheet: u32) -> Vec<Finding> {
     if !eng.closed {
         return out;
     }
-    let mut bound = HashSet::new();
-    expr.walk(|e| bound.extend(bound_names(e).map(str::to_lowercase)));
-    expr.walk(|e| {
+    walk_bound(expr, |e, bound| {
         let Expr::Call(name, _) = e else { return };
-        let known = functions::lookup(name).is_some()
+        let known = bound
+            || functions::lookup(name).is_some()
             || functions::runs(name).is_some()
-            || eng.name(name, sheet).is_some()
-            || bound.contains(&name.to_lowercase());
+            || eng.name(name, sheet).is_some();
         if !known && out.len() < 10 {
             out.push(finding(
                 format!(

@@ -159,14 +159,22 @@ pub fn probe(d: &[u8]) -> Result<Probe, &'static str> {
         let (w, h) = size.ok_or(TRUNCATED)?;
         (ImageFormat::Png, w, h, dpi.0, dpi.1)
     } else if d.starts_with(&[0xff, 0xd8]) {
-        // The segments are walked up to the start of the scan, again as
-        // the writer does.
+        // The segments are walked up to the start of the scan. The writer
+        // does the same once the picture holds only what it needs.
         let mut at = 2usize;
         let mut size = None;
         let mut dpi: (f64, f64) = (96.0, 96.0);
         let mut scan = false;
         while at < d.len() {
             let marker = be16(d, at).ok_or(TRUNCATED)?;
+            if marker == 0xffff {
+                at += 1;
+                continue;
+            }
+            if matches!(marker, 0xff01 | 0xffd0..=0xffd8) {
+                at += 2;
+                continue;
+            }
             let len = be16(d, at.saturating_add(2)).ok_or(TRUNCATED)? as usize;
             if marker & 0xff00 != 0xff00 || len < 2 {
                 return Err(TRUNCATED);
@@ -179,7 +187,7 @@ pub fn probe(d: &[u8]) -> Result<Probe, &'static str> {
                 let w = be16(d, at + 7).ok_or(TRUNCATED)?;
                 size = Some((w, h));
             }
-            if marker == 0xffe0 {
+            if marker == 0xffe0 && d.get(at + 4..at + 9) == Some(b"JFIF\0") && len >= 14 {
                 let unit = *d.get(at + 11).ok_or(TRUNCATED)?;
                 let x = f64::from(be16(d, at + 12).ok_or(TRUNCATED)?);
                 let y = f64::from(be16(d, at + 14).ok_or(TRUNCATED)?);

@@ -3168,7 +3168,9 @@ fn sheet_rules(
                 c
             }
             "cfvo" => {
-                if let Some(v) = attr(at.attrs, "val").filter(|_| wider) {
+                let scale = attr(at.attrs, "type").is_some_and(|t| !matches!(&*t, "min" | "max"));
+                let v = attr(at.attrs, "val").filter(|v| scale && wider && !v.trim().is_empty());
+                if let Some(v) = v {
                     follow.wider.borrow_mut().insert((si, v.into_owned()));
                 }
                 let new = attr(at.attrs, "val")

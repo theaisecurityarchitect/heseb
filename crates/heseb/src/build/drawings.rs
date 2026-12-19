@@ -266,7 +266,7 @@ impl Builder<'_> {
         let data = match self.bare.get(&im.src) {
             Some(d) => Arc::clone(d),
             None => {
-                let d = Arc::new(bare(&data, probe.format));
+                let d = Arc::new(bare(&data, probe.format).unwrap_or_default());
                 if files::probe(&d) != Ok(probe) {
                     self.err(&sp, "the picture file is cut short or damaged", None);
                     return None;
