@@ -689,7 +689,7 @@ fn what_names_the_rows_takes_in_all_copies() {
     assert!(
         warned(
             &done,
-            "2 reference(s) name one cell of rows that are repeated, such as that in S!D14"
+            "2 reference(s) name cells of one row that is repeated, such as that in S!D14"
         ),
         "{:?}",
         done.warnings
@@ -777,6 +777,8 @@ fn data_never_becomes_a_code_of_a_header() {
         ("&amp;L&amp;{{x}}", "P", "&amp;L&amp;&amp;P"),
         ("&amp;L{{x}}", "_x0041_&P", "&amp;L_x005F_x0041_&amp;&amp;P"),
         ("&amp;L&amp;8{{x}}", "7", "&amp;L&amp;8 7"),
+        ("&amp;L{{x}}_F", "_x0026", "&amp;L_x005F_x0026_F"),
+        ("&amp;L_x00{{x}}", "26_P", "&amp;L_x005F_x0026_P"),
     ] {
         let file = changed(&file, &|name, text| {
             if name != "xl/worksheets/sheet1.xml" {
@@ -891,4 +893,69 @@ fn tables_are_handed_over_beside_the_data() {
         .unwrap_or_else(|e| panic!("{e}"));
     let out = cells(&done.xlsx, 0);
     assert_eq!((&*out["A6"], &*out["D6"]), ("Lamp", "=B6*C6 -> 30"));
+}
+
+#[test]
+fn what_begins_inside_of_the_rows_says_so() {
+    let file = render(&json!({ "heseb": 1, "sheets": [{ "name": "S", "cells": {
+        "B5": "{{it.qty}}", "B6": 1, "B7": 5, "B8": { "formula": "=SUM(B6:B7)" }
+    } }] }));
+    let file = changed(&file, &|name, text| {
+        match name {
+        "xl/workbook.xml" => {
+            let names = "<definedNames><definedName name=\"Two\">S!$A$5:$A$6,S!$C$5:$C$6</definedName><definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">S!$A$1:$C$6,S!$E$1:$F$9</definedName></definedNames>";
+            text.replace("</sheets>", &format!("</sheets>{names}"))
+        }
+        "xl/worksheets/sheet1.xml" => text.replace(
+            "</sheetData>",
+            "</sheetData><conditionalFormatting sqref=\"B6:B9\"><cfRule type=\"cellIs\" priority=\"1\" operator=\"equal\"><formula>1</formula></cfRule></conditionalFormatting>",
+        ),
+        _ => text,
+    }
+    });
+    let done = edit(
+        &file,
+        &json!({ "heseb": 1, "data": { "items": items(3) },
+            "rows": { "S": [{ "at": "5:6", "in": "items", "as": "it" }] } }),
+    );
+    assert!(warned(&done, "some of several rows"), "{:?}", done.warnings);
+    assert!(!warned(&done, "cannot be read"), "{:?}", done.warnings);
+    let all = parts(&done.xlsx);
+    let sheet = &all["xl/worksheets/sheet1.xml"];
+    assert!(sheet.contains("sqref=\"B6 B8 B10 B11:B13\""), "{sheet}");
+    let book = &all["xl/workbook.xml"];
+    for want in [">S!$A$5:$A$10,S!$C$5:$C$10<", ">S!$A$1:$C$10,S!$E$1:$F$13<"] {
+        assert!(book.contains(want), "{want}: {book}");
+    }
+}
+
+#[test]
+fn a_total_label_says_what_its_cell_says() {
+    let file = render(
+        &json!({ "heseb": 1, "sheets": [{ "name": "S", "tables": [{ "name": "T", "at": "A1",
+        "columns": [{ "name": "A", "total_label": "{{h}}" }, { "name": "B", "total": "sum" }],
+        "rows": [["x", 1]] }] }] }),
+    );
+    let label = |cells: serde_json::Value| {
+        let done = edit(
+            &file,
+            &json!({ "heseb": 1, "fill": true, "data": { "h": "Sum" }, "cells": { "S": cells } }),
+        );
+        assert!(!warned(&done, "no text"), "{:?}", done.warnings);
+        let table = parts(&done.xlsx)["xl/tables/table1.xml"].clone();
+        let at = table.find("totalsRowLabel=\"").expect("a label") + 16;
+        (
+            cells_of(&done.xlsx),
+            table[at..].split('"').next().unwrap_or_default().to_owned(),
+        )
+    };
+    assert_eq!(label(json!({})), ("Sum".into(), "Sum".into()));
+    assert_eq!(
+        label(json!({ "A3": "mine" })),
+        ("mine".into(), "mine".into())
+    );
+}
+
+fn cells_of(xlsx: &[u8]) -> String {
+    cells(xlsx, 0)["A3"].clone()
 }

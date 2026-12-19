@@ -168,6 +168,12 @@ impl Growth {
             .then_some(r.r2 + self.by)
     }
 
+    /// Whether a range begins inside of rows that are repeated together, not
+    /// with the first of them, and ends below: the copies lie in it then.
+    fn cut(&self, r: &Range) -> bool {
+        self.repeats && self.by > 0 && r.r1 > self.first && r.r1 <= self.last && r.r2 > self.last
+    }
+
     /// The last row of a block that ends with the data or the totals of the
     /// table, or goes beyond. `None` if it does not change.
     fn end(&self, r1: u32, r2: u32) -> Option<u32> {
@@ -647,6 +653,18 @@ impl<'g> Follow<'g> {
         self.counts.set(c);
     }
 
+    /// Whether the formula looked at stands in rows that are repeated.
+    fn in_copies(&self) -> bool {
+        self.cell.get().is_some_and(|(sheet, row, _)| {
+            let here = self.at(sheet);
+            self.spend(here.len() as u64)
+                && here.iter().any(|g| {
+                    let g = &self.growths[*g];
+                    g.repeats && (g.first..=g.last).contains(&row)
+                })
+        })
+    }
+
     fn at(&self, sheet: usize) -> &[usize] {
         self.by_sheet.get(&sheet).map_or(&[], Vec::as_slice)
     }
@@ -758,14 +776,19 @@ impl<'g> Follow<'g> {
                 if ends && a.kind == AreaKind::Cell && !sums {
                     let spot = spot(g, i, &a);
                     if spot.one != One::Data || !g.one_row(&a) {
-                        if spot.single {
+                        // A formula that is repeated itself goes along, and
+                        // is spoken of where its copies are made.
+                        if spot.single && (a.abs[1] || !self.in_copies()) {
                             self.stay(|c| c.first += 1);
+                        } else if spot.one == One::Data {
+                            self.stay(|c| c.part += 1);
                         }
                         continue;
                     }
                 }
                 if !(g.touches(&a) || g.tail(&a)) {
-                    if ends && spot(g, i, &a).one != One::Row {
+                    let cut = a.kind == AreaKind::Range && g.cut(&a.range);
+                    if (ends || cut) && spot(g, i, &a).one != One::Row {
                         self.stay(|c| c.part += 1);
                     }
                     continue;
@@ -781,7 +804,13 @@ impl<'g> Follow<'g> {
                         // A formula of these rows, or a rule for them, means
                         // the cells beside it.
                         if spot.one == One::Data {
-                            self.stay(|c| c.part += 1);
+                            self.stay(|c| {
+                                if g.one_row(&a) {
+                                    c.first += 1;
+                                } else {
+                                    c.part += 1;
+                                }
+                            });
                         }
                     } else if spot.say
                         // A range with one end fixed is meant to go along.
@@ -850,13 +879,17 @@ impl<'g> Follow<'g> {
             self.count(|c| c.unread += 1);
             return None;
         }
-        match parse_stored(body) {
-            Ok(e) => self.expr(&e, home, print, spot).map(|e| printed(&e)),
-            Err(_) => {
-                self.count(|c| c.unread += 1);
-                None
-            }
+        if let Ok(e) = parse_stored(body) {
+            return self.expr(&e, home, print, spot).map(|e| printed(&e));
         }
+        // Names hold several ranges without brackets around them.
+        if let Ok(e) = parse_stored(&format!("({body})")) {
+            let new = printed(&self.expr(&e, home, print, spot)?);
+            let inner = new.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+            return Some(inner.unwrap_or(&new).to_owned());
+        }
+        self.count(|c| c.unread += 1);
+        None
     }
 
     /// The same for a place something points at. What it says need not be a
@@ -894,7 +927,9 @@ impl<'g> Follow<'g> {
                 let within = old.c1 >= g.old.c1 && old.c2 <= g.old.c2;
                 let height = g.last - g.first + 1;
                 let top = old.r1.max(g.first);
-                let part = old.r2 >= top && old.r2 <= g.last && old.r2 - top + 1 < height;
+                let cut = g.cut(&old);
+                let end = old.r2.min(g.last);
+                let part = cut || old.r2 >= top && old.r2 <= g.last && old.r2 - top + 1 < height;
                 if g.repeats && part {
                     // It holds for the same of the rows in every copy.
                     let copies = g.by / height;
@@ -906,9 +941,19 @@ impl<'g> Follow<'g> {
                         self.bytes.set(bytes);
                         more.extend((height..=g.by).step_by(height as usize).map(|down| Range {
                             r1: top + down,
-                            r2: old.r2 + down,
+                            r2: end + down,
                             ..old
                         }));
+                        // What follows the rows comes after the copies.
+                        if cut {
+                            r.r2 = g.last;
+                            if old.r2 > g.last + g.by {
+                                more.push(Range {
+                                    r1: g.last + g.by + 1,
+                                    ..old
+                                });
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1711,6 +1756,11 @@ impl Work<'_, '_> {
         } else {
             "a table that grows"
         };
+        let among = if follow.growths.iter().all(|g| g.repeats) {
+            "some of which are repeated"
+        } else {
+            "some of which belong to a table that grows"
+        };
         let (wide_text, loose_text) = if follow.insert.is_some() {
             (
                 "name cells of several sheets, on one of which they have moved; they stay as they are".to_owned(),
@@ -1719,7 +1769,7 @@ impl Work<'_, '_> {
         } else {
             (
                 format!(
-                    "name whole rows of {grows}, or cells of several sheets; they stay as they are"
+                    "name whole rows, {among}, or cells of several sheets; they stay as they are"
                 ),
                 format!(
                     "name the rows of {grows} without \"$\"; they mean other cells for every cell and stay as they are"
@@ -1762,14 +1812,14 @@ impl Work<'_, '_> {
         if first > 0 {
             self.warn(
                 "",
-                format!("{first} reference(s) name one cell of rows that are repeated{such}; they stay with the first copy"),
-                Some("to add up all copies, write SUM(D5) for the cell D5".into()),
+                format!("{first} reference(s) name cells of one row that is repeated{such}; they stay with the first copy"),
+                Some("to take in all copies, name the cells of one column; a formula adds them up with SUM(D5)".into()),
             );
         }
         if rules > 0 {
             self.warn(
                 "",
-                format!("{rules} rule(s) hold for some of the repeated rows; repeated that often, the copies do not get them"),
+                format!("{rules} rule(s) hold for some of the repeated rows; the copies do not get them, because they would be too many"),
                 Some("let each rule hold for all the rows that are repeated together".into()),
             );
         }
@@ -2991,7 +3041,11 @@ fn sheet_rules(
             "autoFilter" | "sortState" | "sortCondition" => {
                 let new = attr(at.attrs, "ref").and_then(|v| {
                     let mut r = Range::parse(&v)?;
-                    let mut here = follow.at(si).iter().map(|g| &follow.growths[*g]);
+                    let here = follow.at(si);
+                    if !follow.spend(1 + here.len() as u64) {
+                        return None;
+                    }
+                    let mut here = here.iter().map(|g| &follow.growths[*g]);
                     r.r2 = here.find_map(|g| g.down_to(&r))?;
                     Some(range_text(r))
                 });

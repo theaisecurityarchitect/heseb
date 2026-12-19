@@ -103,7 +103,8 @@ Columns left out, or `null`, stay empty. A calculated column fills itself: its
 cells are left out or `null`.
 
 Rows can also come from data, under `data` or from outside with `--data` or `--csv`
-(`edit_with_data` or, from any reader, `edit_with_data_from` in the library):
+(`edit_with_data` or, from any reader, `edit_with_data_from` in the library;
+`edit_with` also takes tables in CSV):
 
 ```json
 { "heseb": 1,
@@ -294,9 +295,11 @@ name of a counter that begins at 1.
   a warning says so. The row right above is the one exception, so that a
   balance can go on from the entry before.
 - Of several rows that are repeated together, `=SUM(E5:E6)` takes in all, while
-  `=SUM(E5)` stays with the first, with a warning. A rule for some of these
-  rows needs a range for each copy; beyond 1000 copies they do not get it, and
-  a warning says so.
+  `=SUM(E5)` stays with the first, with a warning. A range that begins with
+  the second of them and ends below, `=SUM(E6:E9)`, takes in the copies
+  as a whole, also with a warning. A rule for some of these
+  rows needs a range for each copy; beyond 1000 copies, or where
+  many rules come together, they do not get it, and a warning says so.
 - If the list has no entries, the rows stay and are left empty, with a warning.
 - The cells of these rows are filled with or without `"fill": true`, and cannot
   be given content under `cells`.

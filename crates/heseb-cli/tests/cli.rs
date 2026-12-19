@@ -420,4 +420,20 @@ fn a_table_in_csv_is_data() {
     let twice = named.to_string_lossy().into_owned();
     let o = run(&["--csv", &twice]);
     assert!(text(&o.stderr).contains("two tables"));
+    // What is wrong in a table is a problem like others.
+    let odd = file("odd.csv", "a;a\n1;2\n");
+    let odd = format!("q1.x={}", odd.display());
+    let o = run(&["--csv", &odd, "--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    let said: serde_json::Value = serde_json::from_slice(&o.stderr).expect("JSON");
+    assert!(said.to_string().contains("/data/q1.x"), "{said}");
+    let good = file("good.csv", "a\n1.10\n");
+    let good = format!("q1.x={}", good.display());
+    let o = run(&["--csv", &good, "--csv-text", "q1.x.a"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let o = heseb()
+        .args(["inspect", "x.xlsx", "--decimal", ","])
+        .output()
+        .expect("it runs");
+    assert!(text(&o.stderr).contains("goes with --csv"));
 }

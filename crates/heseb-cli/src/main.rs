@@ -7,13 +7,14 @@ const USAGE: &str = "\
 heseb - write Excel workbooks from JSON
 
 Usage:
-  heseb render <input.json> -o <output.xlsx> [--data <data.json>] [--csv <name>=<table.csv>]...
-               [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--json]
-  heseb check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
-  heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [--data <data.json>] [--csv <name>=<table.csv>]... [--json]
+  heseb render <input.json> -o <output.xlsx> [--file [name=]<file>]... [<data>] [--json]
+  heseb check  <input.json> [--file [name=]<file>]... [<data>] [--json]
+  heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [<data>] [--json]
   heseb inspect <workbook.xlsx>
   heseb schema [edit]
 
+<data> is [--data <data.json>] [--csv <name>=<table.csv>]... [--decimal <. or ,>]
+[--csv-text <name>.<column>]...
 render, edit and inspect also take --password-file <file>.
 
 <input.json> may be - to read standard input; -o - writes to standard output.
@@ -207,20 +208,27 @@ fn load_files(specs: &[String]) -> Result<heseb::Files, String> {
     Ok(files)
 }
 
-/// Reads the tables that are handed over, each with its name.
-fn load_tables(args: &Args) -> Result<Vec<(String, heseb::csv::Table)>, String> {
+/// Reads the tables that are handed over, each with its name. The inner error
+/// is one of their content.
+fn load_tables(
+    args: &Args,
+) -> Result<Result<Vec<(String, heseb::csv::Table)>, heseb::Error>, String> {
     let mut texts: Vec<(&str, &str)> = Vec::new();
     for text in &args.texts {
-        let (table, column) = text
-            .split_once('.')
-            .ok_or_else(|| format!("--csv-text {text} should be written as name.column"))?;
-        let given = |t: &String| t.split_once('=').is_some_and(|(n, _)| n == table);
-        if !args.tables.iter().any(given) {
-            return Err(format!(
-                "--csv-text names the table {table}, but no --csv does"
-            ));
-        }
-        texts.push((table, column));
+        // A point may be part of the name as well; the longest name counts.
+        let names = args.tables.iter().filter_map(|t| t.split_once('='));
+        let found = names
+            .filter_map(|(n, _)| Some((n, text.strip_prefix(n)?.strip_prefix('.')?)))
+            .max_by_key(|(n, _)| n.len());
+        let Some(found) = found.filter(|(_, column)| !column.is_empty()) else {
+            return Err(match text.split_once('.') {
+                Some((table, column)) if !column.is_empty() => {
+                    format!("--csv-text names the table {table}, but no --csv does")
+                }
+                _ => format!("--csv-text {text} should be written as name.column"),
+            });
+        };
+        texts.push(found);
     }
     let mut out: Vec<(String, heseb::csv::Table)> = Vec::new();
     for table in &args.tables {
@@ -237,10 +245,18 @@ fn load_tables(args: &Args) -> Result<Vec<(String, heseb::csv::Table)>, String> 
             delimiter: None,
             texts: of_table.map(|(_, column)| (*column).to_owned()).collect(),
         };
-        let read = heseb::csv::table(&read_bytes(path)?, options);
-        out.push((name.to_owned(), read.map_err(|e| format!("{path}: {e}"))?));
+        match heseb::csv::table(&read_bytes(path)?, options) {
+            Ok(table) => out.push((name.to_owned(), table)),
+            Err(e) => {
+                return Ok(Err(heseb::Error::Invalid(vec![heseb::Problem {
+                    path: format!("/data/{}", name.replace('~', "~0").replace('/', "~1")),
+                    message: format!("the table {path} cannot be taken: {e}"),
+                    hint: None,
+                }])));
+            }
+        }
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// Reads a password from a file, where other users of the computer do not
@@ -319,6 +335,9 @@ fn run() -> Result<ExitCode, String> {
     {
         return Err(format!("{} takes no data", args.command));
     }
+    if args.decimal.is_some() && args.tables.is_empty() {
+        return Err("--decimal goes with --csv".into());
+    }
     let mut inputs: Vec<&str> = args
         .tables
         .iter()
@@ -326,7 +345,7 @@ fn run() -> Result<ExitCode, String> {
         .map(|(_, p)| p)
         .collect();
     inputs.extend(
-        [&args.input, &args.second, &args.data]
+        [&args.input, &args.second, &args.data, &args.password_file]
             .into_iter()
             .flatten()
             .map(String::as_str),
@@ -334,7 +353,10 @@ fn run() -> Result<ExitCode, String> {
     if inputs.iter().filter(|i| **i == "-").count() > 1 {
         return Err("only one of the inputs can be standard input".into());
     }
-    let tables = load_tables(&args)?;
+    let tables = match load_tables(&args)? {
+        Ok(t) => t,
+        Err(e) => return Ok(failed(&e, args.json)),
+    };
     let password = read_password(args.password_file.as_ref())?;
     let password = password.as_ref();
     match args.command.as_str() {

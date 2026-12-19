@@ -336,7 +336,9 @@ fn plain(t: &str) -> Cow<'_, str> {
 
 /// Fills a header or a footer, in which `&` begins a code.
 fn header(filler: &mut Filler, text: &str, path: &str) -> Result<String, Vec<Wrong>> {
-    let mut text = text.to_owned();
+    // As Excel reads it. It is written so again as a whole, so that no code
+    // comes about where a text of the data meets another or the template.
+    let mut text = unescape_x(text);
     for p in placeholders(&text).into_iter().rev() {
         // A number right after a size would be read as a part of it.
         let before = &text[..p.range.start];
@@ -355,7 +357,7 @@ fn header(filler: &mut Filler, text: &str, path: &str) -> Result<String, Vec<Wro
     let guard = |at: &Insertion<'_>| -> Result<Cow<'static, str>, String> {
         let clean = |c: char| c < ' ' && c != '\n';
         let t = lines(at.text).replace(clean, " ").replace('&', "&&");
-        Ok(patch::coded(&t).into_owned().into())
+        Ok(t.into())
     };
     let filled = filler.text_guarded(&format!("x{text}"), path, &[], &|at| guard(at))?;
     let filled = filled
@@ -372,7 +374,7 @@ fn header(filler: &mut Filler, text: &str, path: &str) -> Result<String, Vec<Wro
             hint: None,
         }]);
     }
-    Ok(filled.to_owned())
+    Ok(patch::coded(filled).into_owned())
 }
 
 impl Work<'_, '_> {
@@ -507,10 +509,10 @@ impl Work<'_, '_> {
     ) -> Result<usize, String> {
         let (found, formulas) = self.cells_to_fill(growths)?;
         self.tell_braces(&formulas, "/fill");
-        self.fill_labels(filler)?;
+        let labels = self.fill_labels(filler, growths)?;
         let count = found.len();
         if count == 0 {
-            return Ok(0);
+            return Ok(labels);
         }
         let mut filled = Filled::new(self)?;
         for f in found {
@@ -548,27 +550,56 @@ impl Work<'_, '_> {
     }
 
     /// Fills the texts in totals rows where the tables say them once more.
-    fn fill_labels(&mut self, filler: &mut Filler) -> Result<(), String> {
+    /// Gives how many.
+    fn fill_labels(&mut self, filler: &mut Filler, growths: &[Growth]) -> Result<usize, String> {
+        let mut count = 0usize;
         for ti in 0..self.book.tables.len() {
             let part = self.book.tables[ti].part.clone();
             let text = self.book.pkg.read_text(&part)?;
             if !text.contains("totalsRowLabel") || !text.contains("{{") {
                 continue;
             }
-            let path = format!("/fill/{}", esc(&self.book.tables[ti].name));
+            let t = &self.book.tables[ti];
+            let path = format!("/fill/{}", esc(&t.name));
+            let mut rows = vec![t.range.r2];
+            rows.extend(
+                growths
+                    .iter()
+                    .filter(|g| g.table == ti && !g.repeats)
+                    .map(Growth::bottom),
+            );
+            let mut col = t.range.c1;
             let out = patch::map_elements(&text, &mut |at| {
-                let label = attr(at.attrs, "totalsRowLabel")
-                    .filter(|l| at.name == "tableColumn" && l.contains("{{"));
-                let Some(label) = label else {
+                if at.name != "tableColumn" {
+                    return Change::default();
+                }
+                let here = col;
+                col += 1;
+                let Some(label) = attr(at.attrs, "totalsRowLabel").filter(|l| l.contains("{{"))
+                else {
                     return Change::default();
                 };
+                count += 1;
+                let write = |t: &str| {
+                    Change::attr(
+                        "totalsRowLabel",
+                        patch::coded(&lines(t)).replace('\n', "_x000a_"),
+                    )
+                };
+                // A cell that is given something else says that.
+                let given = rows.iter().find_map(|r| self.ops.get(&(t.sheet, *r, here)));
+                if let Some(op) = given {
+                    return match &op.body {
+                        Body::Value(Value::Text(t)) => write(t),
+                        _ => write(""),
+                    };
+                }
                 // What is wrong with it is said of the cell that shows it.
                 match in_text(filler, &unescape_x(&label), &path, &[]) {
-                    Ok(new) => Change::attr(
-                        "totalsRowLabel",
-                        patch::coded(&lines(&new)).replace('\n', "_x000a_"),
-                    ),
-                    Err(_) => Change::default(),
+                    Ok(new) if utf16_len(&new) <= crate::formula::functions::MAX_TEXT => {
+                        write(&new)
+                    }
+                    _ => Change::default(),
                 }
             })
             .map_err(|e| format!("the part {part} cannot be read: {e}"))?;
@@ -576,7 +607,7 @@ impl Work<'_, '_> {
                 self.book.pkg.write(&part, out.into_bytes());
             }
         }
-        Ok(())
+        Ok(count)
     }
 
     /// Writes the texts that have joined the shared ones, and says what was
