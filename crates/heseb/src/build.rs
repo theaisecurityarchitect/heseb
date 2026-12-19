@@ -864,10 +864,21 @@ impl Builder<'_> {
         const MOST: usize = 200_000;
         let cross = |s: usize| self.row_style[s].len() * self.col_style[s].len();
         let all: usize = (0..self.sheets.len()).map(cross).sum();
-        if all > MOST {
+        // Every pair of looks may make a new one.
+        let mut pairs: HashSet<(u32, u32, u32)> = HashSet::new();
+        if all <= MOST {
+            for si in 0..self.sheets.len() {
+                for r in self.row_style[si].values() {
+                    let cols = self.col_style[si].values();
+                    pairs.extend(cols.map(|c| (self.sheet_style[si], *c, *r)));
+                }
+            }
+        }
+        // Each is made in up to two steps.
+        if all > MOST || self.styles.len() + 2 * pairs.len() > self.limits.styles {
             self.warn(
                 "",
-                format!("rows and columns with a look cross in more than {MOST} cells; where these are empty they show the look of the row alone"),
+                format!("rows and columns with a look cross in more than {MOST} cells, or have too many looks; where these are empty they show the look of the row alone"),
                 Some("give the look to the cells, such as \"A1:D20\" under \"cells\"".into()),
             );
             return;

@@ -1523,8 +1523,16 @@ impl Work<'_, '_> {
                 Some(o.and_then(|o| alike(e, &o)))
             };
             let next: RefCell<Vec<(Way, Option<Vec<Area>>)>> = RefCell::new(Vec::new());
+            let mut own = follow.at(si).iter().map(|g| &follow.growths[*g]);
+            let own = own
+                .find(|g| rows && g.claims(si, row, col))
+                .map(|g| NewRow {
+                    row,
+                    start: g.start,
+                    cols: (g.old.c1, g.old.c2),
+                });
             let spot = |g: &Growth, i: usize, a: &Area| {
-                if rows && g.sheet == si && own_run(a, row) {
+                if g.sheet == si && own.is_some_and(|own| own.run(a)) {
                     return Spot {
                         free: false,
                         ..Spot::FREE
@@ -1535,7 +1543,7 @@ impl Work<'_, '_> {
                     if !next.iter().any(|n| n.0 == way) {
                         let other = way
                             .cells(row, col)
-                            .take_while(|_| follow.spend(1))
+                            .take_while(|_| follow.spend(1 + follow.at(si).len() as u64))
                             .find_map(|(row, col)| there(row, col));
                         next.push((way, other.flatten()));
                     }
@@ -1551,7 +1559,7 @@ impl Work<'_, '_> {
             if let Some(e) = follow.expr(e, Some(si), false, &spot) {
                 new.push((key, e));
             }
-            if !follow.spend(1) {
+            if !follow.spend(1 + follow.at(si).len() as u64) {
                 return;
             }
         }
@@ -1641,6 +1649,7 @@ impl Work<'_, '_> {
         let mut formulas: Vec<Option<Carried>> = Vec::new();
         // The columns whose formula is there but cannot be carried on.
         let mut unread: Vec<bool> = Vec::new();
+        let mut ended: Vec<bool> = Vec::new();
         {
             let Some(sheet) = self.sheets[g.sheet].as_ref() else {
                 return Ok(());
@@ -1678,6 +1687,17 @@ impl Work<'_, '_> {
             for (ci, calculated) in calculated.iter().enumerate() {
                 let col = g.old.c1 + ci as u32;
                 looks.push(sheet.cell(g.last, col).and_then(|c| c.style));
+                // A value set in the last row ends what the column had there.
+                let gone = calculated.is_none()
+                    && self
+                        .ops
+                        .get(&(g.sheet, g.last, col))
+                        .is_some_and(|op| !matches!(op.body, Body::Formula(_)));
+                ended.push(gone);
+                if gone {
+                    formulas.push(None);
+                    continue;
+                }
                 if let Some(f) = self.set_formula(g, col, calculated.is_some(), &name, &read) {
                     formulas.push(Some(f));
                     continue;
@@ -1726,7 +1746,7 @@ impl Work<'_, '_> {
                 let col = g.old.c1 + ci as u32;
                 let has = calculated[ci].is_some()
                     || sheet.cell(g.last, col).is_some_and(|c| c.formula.is_some());
-                unread.push(has && f.is_none());
+                unread.push(has && f.is_none() && !ended[ci]);
             }
         }
         let shows: Vec<Shows> = looks
@@ -1813,7 +1833,14 @@ impl Work<'_, '_> {
                         };
                         if let Some(ins) = &self.inserted {
                             let old = op.clone();
-                            op = keep_runs(ins.adopt(op, g.sheet), &old, at);
+                            let down = g.first - ins.before(g.sheet, g.first);
+                            let new = NewRow {
+                                row: at - down,
+                                start: g.start - down,
+                                cols: (g.old.c1, g.old.c2),
+                            };
+                            let sheet = &self.book.sheets[g.sheet].name;
+                            op = keep_runs(ins.adopt(op, g.sheet), &old, new, down, sheet);
                         }
                         if matches!(op.body, Body::Formula(_)) {
                             self.fresh.insert(key);
@@ -2310,32 +2337,54 @@ fn kept_places(e: &Expr, g: &Growth, sheet: &str, other: Option<&[Area]>, by: i6
     out
 }
 
-/// Whether a range in a new row goes from a fixed row down to the own one, as
-/// a running total does. It means the rows as they stand in the end.
-const fn own_run(a: &Area, row: u32) -> bool {
-    matches!(a.kind, AreaKind::Range)
-        && a.abs[1]
-        && !a.abs[3]
-        && a.range.r2 == row
-        && a.range.r1 < row
+/// The new rows of a table, as a formula in one of them sees them.
+#[derive(Debug, Clone, Copy)]
+struct NewRow {
+    /// The row of the formula, and the first of the new ones.
+    row: u32,
+    start: u32,
+    /// The columns of the table.
+    cols: (u32, u32),
 }
 
-/// The content of a new row after rows were put in, with its running totals
-/// as they were in `old`.
-fn keep_runs(mut op: SetOp, old: &SetOp, row: u32) -> SetOp {
-    if let (Body::Formula(new), Body::Formula(old)) = (&mut op.body, &old.body) {
-        let mut runs: Vec<Option<Area>> = Vec::new();
+impl NewRow {
+    /// Whether a range goes from a fixed row above the new ones down to the
+    /// own one, as a running total does, or to a new one before it. It means
+    /// the rows as they stand in the end.
+    const fn run(&self, a: &Area) -> bool {
+        let r = &a.range;
+        let inside = r.c1 >= self.cols.0 && r.c2 <= self.cols.1;
+        matches!(a.kind, AreaKind::Range)
+            && a.abs[1]
+            && !a.abs[3]
+            && r.r1 < r.r2
+            && (r.r2 == self.row
+                || inside && r.r1 < self.start && r.r2 >= self.start && r.r2 < self.row)
+    }
+}
+
+/// The content of a new row after rows were put in, which moved the table
+/// down by `down`. Its running totals reach to the same new rows as in `old`.
+/// `new` is the row as `old` sees it, `sheet` the name of its sheet.
+fn keep_runs(mut op: SetOp, old: &SetOp, new: NewRow, down: u32, sheet: &str) -> SetOp {
+    if let (Body::Formula(now), Body::Formula(old)) = (&mut op.body, &old.body) {
+        let mut ends: Vec<Option<u32>> = Vec::new();
         old.walk(|e| {
             if let Expr::Ref(r) = e {
-                runs.push(Some(r.area).filter(|a| r.sheet.is_none() && own_run(a, row)));
+                let here = match &r.sheet {
+                    None => true,
+                    Some(SheetRef::One(s)) => s.to_lowercase() == sheet.to_lowercase(),
+                    Some(SheetRef::Span(..)) => false,
+                };
+                ends.push((here && new.run(&r.area)).then_some(r.area.range.r2 + down));
             }
         });
-        if runs.iter().any(Option::is_some) {
-            let mut runs = runs.into_iter();
-            Arc::make_mut(new).walk_mut(&mut |e| {
+        if ends.iter().any(Option::is_some) {
+            let mut ends = ends.into_iter();
+            Arc::make_mut(now).walk_mut(&mut |e| {
                 if let Expr::Ref(r) = e {
-                    if let Some(a) = runs.next().flatten() {
-                        r.area = a;
+                    if let Some(end) = ends.next().flatten() {
+                        r.area.range.r2 = end;
                     }
                 }
             });

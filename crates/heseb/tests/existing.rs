@@ -2048,9 +2048,14 @@ fn formulas_of_new_rows_follow_by_their_neighbours() {
     };
     let sum = r#", "total": "sum""#;
     // Alone, with totals that move, and with rows put in.
-    for (total, below) in [("", ""), (sum, ""), (sum, r#", "A6": "x""#)] {
+    for (total, below, on) in [
+        ("", "", ""),
+        (sum, "", "S!"),
+        (sum, r#", "A6": "x""#, ""),
+        (sum, r#", "A6": "x""#, "s!"),
+    ] {
         let file = book(total, below);
-        let run = |r: u32| format!(r#"{{ "formula": "=SUM(B$2:B{r})" }}"#);
+        let run = |r: u32| format!(r#"{{ "formula": "=SUM({on}B$2:B{r})" }}"#);
         let add = format!(
             r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [["c", 10, {}], ["d", 20, {}], ["e", 30, {}]] }} }} }}"#,
             run(4),
@@ -2061,9 +2066,24 @@ fn formulas_of_new_rows_follow_by_their_neighbours() {
             &unzip(&change(&file, &add).xlsx),
             "xl/worksheets/sheet1.xml",
         );
-        is(&s, "C4", "<f>SUM(B$2:B4)</f><v>13</v>");
-        is(&s, "C5", "<f>SUM(B$2:B5)</f><v>33</v>");
-        is(&s, "C6", "<f>SUM(B$2:B6)</f><v>63</v>");
+        is(&s, "C4", &format!("<f>SUM({on}B$2:B4)</f><v>13</v>"));
+        is(&s, "C5", &format!("<f>SUM({on}B$2:B5)</f><v>33</v>"));
+        is(&s, "C6", &format!("<f>SUM({on}B$2:B6)</f><v>63</v>"));
+        // The rows before the own one.
+        let add = format!(
+            r#"{{ "heseb": 1, "tables": {{ "T": {{ "add": [["c", 10, {}], ["d", 20, {}], ["e", 30, {}], ["f", 1, {}]] }} }} }}"#,
+            run(3),
+            run(4),
+            run(5),
+            run(6)
+        );
+        let s = text(
+            &unzip(&change(&file, &add).xlsx),
+            "xl/worksheets/sheet1.xml",
+        );
+        is(&s, "C4", &format!("<f>SUM({on}B$2:B3)</f><v>3</v>"));
+        is(&s, "C5", &format!("<f>SUM({on}B$2:B4)</f><v>13</v>"));
+        is(&s, "C7", &format!("<f>SUM({on}B$2:B6)</f><v>63</v>"));
     }
     // A new row of another table follows as well.
     let add = r#"{ "heseb": 1, "tables": { "T": { "add": [["c", 10], ["d", 20]] }, "U": { "add": [["sum", { "formula": "=SUM($B$2:$B$3)" }]] } } }"#;
@@ -2087,6 +2107,8 @@ fn new_rows_carry_on_the_formula_the_instructions_set() {
             r#""C2:C3": { "formula": "=B2*3" }"#,
             [("C4", "B4*3"), ("C5", "B5*3")],
         ),
+        // A value ends what the last row had, but not a calculated column.
+        (r#""C3": 7"#, [("C4", "B4*2"), ("C5", "B5*2")]),
         // One exception is none for the column.
         (
             r#""C3": { "formula": "=B3*3" }"#,
@@ -2109,4 +2131,43 @@ fn new_rows_carry_on_the_formula_the_instructions_set() {
             assert!(c.contains(&format!("<f>{f}</f>")), "{cells}: {at}: {c}");
         }
     }
+}
+
+#[test]
+fn running_totals_in_a_table_that_moved_down() {
+    let json = r#"{ "heseb": 1, "sheets": [{ "name": "S", "tables": [
+        { "name": "T", "at": "A1", "columns": ["k", "n", "r"], "rows": [["a", 1, 1], ["b", 2, { "formula": "=B3*2" }]] },
+        { "name": "U", "at": "A10", "columns": ["k", "n", "r"], "rows": [["a", 1], ["b", 2]] }],
+        "cells": { "A5": "y", "A14": "z" } }] }"#;
+    let book = heseb::render(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    let add = r#"{ "heseb": 1, "cells": { "S": { "C3": 7 } }, "tables": {
+        "T": { "add": [["c", 1], ["d", 1], ["e", 1]] },
+        "U": { "add": [["c", 10, { "formula": "=SUM(B$11:B13)" }], ["d", 20, { "formula": "=SUM(B$11:B14)" }], ["e", 30, { "formula": "=SUM(B$11:B15)" }]] } } }"#;
+    let s = text(
+        &unzip(&change(&book.xlsx, add).xlsx),
+        "xl/worksheets/sheet1.xml",
+    );
+    let sums: Vec<&str> = s
+        .split("<f>SUM(")
+        .skip(1)
+        .map(|f| f.split_once("</v>").unwrap().0)
+        .collect();
+    assert_eq!(sums.len(), 3, "{s}");
+    let top: u32 = sums[0]
+        .split_once("B$")
+        .unwrap()
+        .1
+        .split_once(':')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    for (i, v) in [13, 33, 63].into_iter().enumerate() {
+        assert_eq!(
+            sums[i],
+            format!("B${top}:B{})</f><v>{v}", top + 2 + i as u32)
+        );
+    }
+    // The formula of the last row is gone, and no new row has one.
+    assert!(!s.contains("*2</f>"), "{s}");
 }

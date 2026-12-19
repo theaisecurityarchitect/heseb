@@ -63,6 +63,20 @@ impl Inserts {
         }
     }
 
+    /// The row that stands in this one afterwards, or the last one above it.
+    pub(super) fn before(&self, sheet: usize, row: u32) -> u32 {
+        let (mut low, mut high) = (0, row);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if self.row(sheet, mid) <= row {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
+
     /// Where a cell stands afterwards.
     pub(super) fn key(&self, k: Key) -> Key {
         (k.0, self.row(k.0, k.1), k.2)

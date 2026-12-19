@@ -2453,3 +2453,20 @@ fn looks_of_rows_and_columns_meet_in_empty_cells() {
     assert_eq!(look("A1"), look("C1"));
     assert!(!sheet.contains("r=\"B2\""));
 }
+
+#[test]
+fn many_looks_of_rows_and_columns_are_no_mistake() {
+    let columns: Vec<String> = (0..64)
+        .map(|i| format!(r##"{{ "color": "#0000{i:02x}" }}"##))
+        .collect();
+    let rows: Vec<String> = (0..64)
+        .map(|i| format!(r##"{{ "fill": "#00{i:02x}00", "cells": [] }}"##))
+        .collect();
+    let json = format!(
+        r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "columns": [{}], "rows": [{}] }}] }}"#,
+        columns.join(","),
+        rows.join(",")
+    );
+    let plan = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+}
