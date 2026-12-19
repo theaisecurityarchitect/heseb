@@ -2,7 +2,7 @@
 //! footers, its text boxes and the titles of its charts.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range as Span;
 use std::sync::Arc;
 
@@ -476,6 +476,8 @@ impl Work<'_, '_> {
         let offset = if self.book.date1904 { 1462.0 } else { 0.0 };
         let mut plainer: Vec<Key> = Vec::new();
         let count = found.len();
+        // Filled texts that join the shared ones, with their index.
+        let mut added: HashMap<String, usize> = HashMap::new();
         for f in found {
             if self.problems.len() >= 100 {
                 return Ok(count);
@@ -536,8 +538,18 @@ impl Work<'_, '_> {
                                 None => None,
                             };
                             match self.rich_fill(filler, &f, xml, &path) {
-                                Ok(Some(xml)) => {
-                                    self.rich.insert(f.key, xml);
+                                Ok(Some(new)) => {
+                                    // Not every program shows the looks of
+                                    // pieces in a text that stands in the cell.
+                                    let rich = match xml {
+                                        Some(_) => {
+                                            let next = self.book.strings.len() + added.len();
+                                            let i = *added.entry(new).or_insert(next);
+                                            super::Rich::Shared(i)
+                                        }
+                                        None => super::Rich::Inline(new),
+                                    };
+                                    self.rich.insert(f.key, rich);
                                 }
                                 Ok(None) => {}
                                 Err(()) => plainer.push(f.key),
@@ -566,6 +578,7 @@ impl Work<'_, '_> {
                 },
             );
         }
+        self.share(&strings, added)?;
         if let Some(first) = plainer.first() {
             self.warn(
                 "/fill",
@@ -578,6 +591,35 @@ impl Work<'_, '_> {
             );
         }
         Ok(count)
+    }
+
+    /// Adds texts to those the cells of the workbook share.
+    fn share(&mut self, text: &str, added: HashMap<String, usize>) -> Result<(), String> {
+        let Some(part) = self.book.strings_part.clone().filter(|_| !added.is_empty()) else {
+            return Ok(());
+        };
+        let bad = |e: String| format!("the part {part} cannot be changed: {e}");
+        let end = text
+            .rfind("</")
+            .ok_or_else(|| bad("it does not end".into()))?;
+        let name = text[end + 2..].trim_end().trim_end_matches('>').trim_end();
+        let prefix = &name[..name.len() - local(name).len()];
+        let mut new: Vec<(usize, String)> = added.into_iter().map(|(x, i)| (i, x)).collect();
+        new.sort_unstable();
+        let mut out = text[..end].to_owned();
+        for (_, xml) in &new {
+            out.push_str(&format!("<{prefix}si>{xml}</{prefix}si>"));
+        }
+        out.push_str(&text[end..]);
+        let all = (self.book.strings.len() + new.len()).to_string();
+        let set = [("count", all.as_str()), ("uniqueCount", all.as_str())];
+        if let Some(counted) =
+            patch::set_attributes(&out, 0, "sst", &set).map_err(|e| bad(e.to_string()))?
+        {
+            out = counted;
+        }
+        self.book.pkg.write(&part, out.into_bytes());
+        Ok(())
     }
 
     /// What stands in the cell if parts of its text have looks of their own.
@@ -602,7 +644,7 @@ impl Work<'_, '_> {
         let Some(rich) = rich(xml).map_err(|_| ())? else {
             return Ok(None);
         };
-        if rich.prefix != sheet.prefix {
+        if shared.is_none() && rich.prefix != sheet.prefix {
             return Err(());
         }
         match in_pieces(filler, &rich.pieces, path) {

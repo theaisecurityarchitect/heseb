@@ -342,7 +342,15 @@ struct Work<'a, 'l> {
     fresh: BTreeSet<Key>,
     /// Filled texts with a look for each of their pieces, as the file writes
     /// them.
-    rich: HashMap<Key, String>,
+    rich: HashMap<Key, Rich>,
+}
+
+/// A text whose pieces have looks of their own.
+enum Rich {
+    /// What stands in the `<is>` of the cell.
+    Inline(String),
+    /// The index of a text that cells share.
+    Shared(usize),
 }
 
 /// The formulas that groups of cells of a sheet share: where each stands
@@ -2300,7 +2308,8 @@ pub fn edit_with_data_from(
         let content = match op.body {
             Body::Blank => Content::Blank,
             Body::Value(v) => match w.rich.remove(&key) {
-                Some(xml) => Content::Rich(xml),
+                Some(Rich::Inline(xml)) => Content::Rich(xml),
+                Some(Rich::Shared(i)) => Content::Shared(i),
                 None => Content::Value(v),
             },
             Body::Formula(e) => {

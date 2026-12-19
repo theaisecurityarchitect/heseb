@@ -258,7 +258,8 @@ fn a_workbook_is_filled() {
     let all = parts(&done.xlsx);
     let sheet = &all["xl/worksheets/sheet1.xml"];
     // Each piece keeps its look; a placeholder has that it begins with.
-    let a2 = &sheet[sheet.find("r=\"A2\"").expect("A2")..sheet.find("r=\"B2\"").expect("B2")];
+    let strings = &all["xl/sharedStrings.xml"];
+    let a2 = &strings[strings.rfind("<si>").expect("a text")..];
     assert!(a2.contains("<b/>") && a2.contains("<i/>"), "{a2}");
     assert!(
         a2.contains(">€201.00</t>") && a2.contains("> net</t>"),

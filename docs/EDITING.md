@@ -71,7 +71,8 @@ in. Those formats follow the language of the reader's Excel. To show dates
 in another way, give the cell that look in the template.
 
 Texts are written into the cell itself. The list of texts that the cells of
-a workbook share is left alone.
+a workbook share is left alone; only filled texts with several looks are added
+at its end.
 
 ### `cells`: content by place
 

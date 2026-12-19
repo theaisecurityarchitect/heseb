@@ -40,6 +40,8 @@ pub enum Content {
     Value(Value),
     /// A text whose pieces have looks of their own: what stands in `<is>`.
     Rich(String),
+    /// One of the texts the cells of the workbook share, by its index.
+    Shared(usize),
     /// A formula as stored in a file, with its result.
     Formula {
         /// The text, without a leading `=`.
@@ -155,6 +157,9 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
                         " t=\"inlineStr\"><{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is></{p}c>",
                         cell_text(t)
                     ));
+                }
+                Content::Shared(i) => {
+                    out.push_str(&format!(" t=\"s\"><{p}v>{i}</{p}v></{p}c>"));
                 }
                 Content::Rich(xml) => {
                     out.push_str(&format!(" t=\"inlineStr\"><{p}is>{xml}</{p}is></{p}c>"));
