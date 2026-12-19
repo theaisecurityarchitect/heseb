@@ -33,7 +33,7 @@ use crate::formula::functions::{self, file_prefix};
 use crate::formula::parse::{bound_names, parse_stored, parse_with};
 use crate::model::DataSet;
 use crate::object;
-use crate::{Error, Limits, Problem, date};
+use crate::{Error, Handed, Limits, Problem, date};
 
 mod fill;
 mod grow;
@@ -1525,11 +1525,7 @@ impl Reach<'_> {
 }
 
 /// Reads the instructions.
-fn read_edit(
-    json: &str,
-    data: Option<&mut dyn Read>,
-    limits: &Limits,
-) -> Result<(Edit, Option<Json>), Error> {
+fn read_edit(json: &str, data: Handed<'_>, limits: &Limits) -> Result<(Edit, Option<Json>), Error> {
     let bytes = json.len();
     if bytes > limits.input_bytes {
         return Err(Error::Invalid(vec![Problem {
@@ -1599,6 +1595,18 @@ pub fn edit_with_data_from(
     xlsx: &[u8],
     json: &str,
     data: Option<&mut dyn Read>,
+    limits: &Limits,
+) -> Result<Edited, Error> {
+    let tables = Vec::new();
+    edit_with(xlsx, json, Handed { json: data, tables }, limits)
+}
+
+/// Like [`edit`], with all the data that is handed over: it is laid over the
+/// data of the instructions, where both have a name.
+pub fn edit_with(
+    xlsx: &[u8],
+    json: &str,
+    data: Handed<'_>,
     limits: &Limits,
 ) -> Result<Edited, Error> {
     let (mut edit, words) = read_edit(json, data, limits)?;
@@ -1923,7 +1931,7 @@ pub fn edit_with_data_from(
             .filter(|g| g.repeats)
             .map(|g| g.by as usize)
             .sum::<usize>();
-        w.fill_rows(&repeats, &growths, f, &mut style_book)
+        w.fill_rows(&repeats, &growths, f, &mut style_book, edit.fill)
             .map_err(Error::Input)?;
     }
     if !w.problems.is_empty() {

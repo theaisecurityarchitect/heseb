@@ -377,3 +377,47 @@ fn data_is_handed_over() {
     let (code, err, _) = run(&["check", "-", "--data", "-"]);
     assert_eq!(code, Some(2), "{err}");
 }
+
+#[test]
+fn a_table_in_csv_is_data() {
+    let dir = scratch("csv");
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("a file");
+        path
+    };
+    let table = file(
+        "items.csv",
+        "\u{feff}No.;Unit price;Item\r\n007;1.234,50;\"=1+1\"\r\n010;2,5;Chair\r\n",
+    );
+    let book = file(
+        "book.json",
+        r#"{ "heseb": 1, "sheets": [{ "name": "S",
+            "tables": [{ "name": "T", "at": "A1", "from": "items", "columns": ["No.", "Unit price", "Item"] }],
+            "cells": { "F1": "{{items.1.Unit_price}}", "F2": "{{items.0.Item}}" } }] }"#,
+    );
+    let out = dir.join("out.xlsx");
+    let mut named = std::ffi::OsString::from("items=");
+    named.push(&table);
+    let run = |more: &[&str]| {
+        let mut cmd = heseb();
+        cmd.arg("render").arg(&book).arg("-o").arg(&out);
+        cmd.arg("--csv").arg(&named).args(more);
+        cmd.output().expect("the command runs")
+    };
+    let o = run(&["--csv-text", "items.No."]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let seen = heseb().arg("inspect").arg(&out).output().expect("it runs");
+    let seen = text(&seen.stdout);
+    for want in ["No.", "Unit price", "Item"] {
+        assert!(seen.contains(want), "{want}: {seen}");
+    }
+    let o = run(&["--csv-text", "other.No"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o.stderr).contains("no --csv does"));
+    let o = run(&["--decimal", "x"]);
+    assert_eq!(o.status.code(), Some(2));
+    let twice = named.to_string_lossy().into_owned();
+    let o = run(&["--csv", &twice]);
+    assert!(text(&o.stderr).contains("two tables"));
+}

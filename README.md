@@ -21,6 +21,7 @@ heseb render budget.json -o budget.xlsx   # write the workbook
 heseb check budget.json                   # only check and calculate it
 heseb schema                              # the JSON Schema of the format
 heseb render budget.json --data march.json -o march.xlsx  # with rows from elsewhere
+heseb render budget.json --csv costs=costs.csv -o march.xlsx  # or from a table in CSV
 heseb render report.json -o report.xlsx --file logo.png   # with a picture
 ```
 

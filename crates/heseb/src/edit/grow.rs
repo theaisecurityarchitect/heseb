@@ -86,6 +86,9 @@ pub(super) struct Spot {
     /// That must not come to name the cell it stands in.
     own: Option<u32>,
     one: One,
+    /// Whether one that names a single cell of rows that are repeated is
+    /// worth a word, because it stays with the first copy.
+    single: bool,
 }
 
 impl Spot {
@@ -95,6 +98,7 @@ impl Spot {
         tail: false,
         own: None,
         one: One::Other,
+        single: false,
     };
     const FIXED: Self = Self {
         free: false,
@@ -102,6 +106,7 @@ impl Spot {
         tail: false,
         own: None,
         one: One::Other,
+        single: false,
     };
 }
 
@@ -154,6 +159,13 @@ impl Growth {
             r2: self.bottom(),
             c2: self.old.c2,
         }
+    }
+
+    /// The last row of a range that begins above the repeated rows, or with
+    /// them, and ends in them: it takes in all the copies.
+    fn down_to(&self, r: &Range) -> Option<u32> {
+        (self.repeats && r.r1 <= self.first && r.r2 >= self.first && r.r2 <= self.last)
+            .then_some(r.r2 + self.by)
     }
 
     /// The last row of a block that ends with the data or the totals of the
@@ -241,7 +253,7 @@ impl Growth {
                 (_, One::Row) => false,
                 (AreaKind::Cell, _) => self.repeats && sums,
                 (_, One::Data) => column,
-                _ => column || (r.c1 == self.old.c1 && r.c2 == self.old.c2),
+                _ => self.repeats || column || (r.c1 == self.old.c1 && r.c2 == self.old.c2),
             };
             if !follows {
                 return None;
@@ -422,6 +434,10 @@ struct Counts {
     wide: usize,
     /// References to some of the rows that are repeated together.
     part: usize,
+    /// References to one cell of rows that are repeated.
+    first: usize,
+    /// Rules for some of the repeated rows that the copies do not get.
+    rules: usize,
 }
 
 impl Counts {
@@ -432,6 +448,8 @@ impl Counts {
         self.alone += o.alone;
         self.wide += o.wide;
         self.part += o.part;
+        self.first += o.first;
+        self.rules += o.rules;
     }
 
     /// What has come since an earlier count.
@@ -443,6 +461,8 @@ impl Counts {
             alone: self.alone - o.alone,
             wide: self.wide - o.wide,
             part: self.part - o.part,
+            first: self.first - o.first,
+            rules: self.rules - o.rules,
         }
     }
 }
@@ -455,6 +475,10 @@ pub(super) struct Follow<'g> {
     /// The sheets by name in small letters.
     sheets: HashMap<String, usize>,
     counts: Cell<Counts>,
+    /// The cell whose formula is looked at.
+    cell: Cell<Option<Key>>,
+    /// The first one whose reference stays with the first copy.
+    stays: Cell<Option<Key>>,
     /// The parts of all the formulas of cells.
     pub nodes: Cell<u64>,
     /// The bytes of the cells written again.
@@ -476,6 +500,8 @@ impl<'g> Follow<'g> {
             by_sheet: HashMap::new(),
             sheets: ins.sheets.clone(),
             counts: Cell::new(Counts::default()),
+            cell: Cell::new(None),
+            stays: Cell::new(None),
             nodes: Cell::new(0),
             bytes: Cell::new(0),
             work: Cell::new(work),
@@ -500,6 +526,8 @@ impl<'g> Follow<'g> {
             by_sheet,
             sheets,
             counts: Cell::new(Counts::default()),
+            cell: Cell::new(None),
+            stays: Cell::new(None),
             nodes: Cell::new(0),
             bytes: Cell::new(0),
             work: Cell::new(work),
@@ -528,6 +556,7 @@ impl<'g> Follow<'g> {
             a.abs[1] && a.abs[3]
         };
         let within = g.sheet == si && row >= g.first && row <= g.last;
+        spot.single = g.repeats && !within;
         // Elsewhere a list may go along with the table as well, such as
         // one of running totals. A copy of its totals follows them.
         let list = a.kind == AreaKind::Range && !a.abs[3] && a.range.r1 <= g.last;
@@ -555,6 +584,11 @@ impl<'g> Follow<'g> {
                 if !spot.tail {
                     self.count(|c| c.loose += 1);
                 }
+                return spot;
+            }
+            if g.repeats {
+                // The rows are named as a whole, whatever the formulas
+                // beside this one name.
                 return spot;
             }
             let known = before.iter().flatten().find_map(|o| goes_along(a, o));
@@ -597,6 +631,14 @@ impl<'g> Follow<'g> {
     pub(super) fn spend(&self, n: u64) -> bool {
         self.work.set(self.work.get().saturating_add(n));
         self.work.get() <= MAX_WORK
+    }
+
+    /// Counts a reference that stays with the first copy of repeated rows.
+    fn stay(&self, f: impl FnOnce(&mut Counts)) {
+        self.count(f);
+        if self.stays.get().is_none() {
+            self.stays.set(self.cell.get());
+        }
     }
 
     fn count(&self, f: impl FnOnce(&mut Counts)) {
@@ -674,6 +716,7 @@ impl<'g> Follow<'g> {
             };
             match a.kind {
                 AreaKind::Cols => return,
+                AreaKind::Rows if print => {}
                 AreaKind::Rows => {
                     if self.touched(sheet, &a) {
                         self.count(|c| c.wide += 1);
@@ -692,11 +735,12 @@ impl<'g> Follow<'g> {
                 let end = here
                     .iter()
                     .map(|g| &self.growths[*g])
-                    .filter(|g| {
+                    .filter_map(|g| {
                         let o = &g.old;
-                        c1 <= o.c1 && c2 >= o.c2 && a.range.r1 <= o.r1 && a.range.r2 >= o.r2
+                        let all =
+                            c1 <= o.c1 && c2 >= o.c2 && a.range.r1 <= o.r1 && a.range.r2 >= o.r2;
+                        g.down_to(&a.range).or(all.then(|| g.bottom()))
                     })
-                    .map(Growth::bottom)
                     .max();
                 if let Some(end) = end.filter(|end| *end > a.range.r2) {
                     let mut a = a;
@@ -709,23 +753,35 @@ impl<'g> Follow<'g> {
                 if c2 < g.old.c1 || c1 > g.old.c2 {
                     continue;
                 }
+                let sums = sums.contains(&std::ptr::from_ref(r));
+                let ends = g.repeats && (g.first..=g.last).contains(&a.range.r2);
+                if ends && a.kind == AreaKind::Cell && !sums {
+                    let spot = spot(g, i, &a);
+                    if spot.one != One::Data || !g.one_row(&a) {
+                        if spot.single {
+                            self.stay(|c| c.first += 1);
+                        }
+                        continue;
+                    }
+                }
                 if !(g.touches(&a) || g.tail(&a)) {
-                    let some = g.repeats
-                        && a.range.r1 >= g.first
-                        && a.range.r2 <= g.last
-                        && (a.kind == AreaKind::Range || sums.contains(&std::ptr::from_ref(r)));
-                    if some && spot(g, i, &a).one != One::Row {
-                        self.count(|c| c.part += 1);
+                    if ends && spot(g, i, &a).one != One::Row {
+                        self.stay(|c| c.part += 1);
                     }
                     continue;
                 }
                 let spot = spot(g, i, &a);
-                let sums = sums.contains(&std::ptr::from_ref(r));
                 let Some((r1, r2)) = g.rows(&a, &spot, sums) else {
                     let free = Spot { free: true, ..spot };
                     if g.one_row(&a) && a.kind == AreaKind::Cell {
                         if sums || spot.one == One::Name {
                             self.count(|c| c.alone += 1);
+                        }
+                    } else if ends {
+                        // A formula of these rows, or a rule for them, means
+                        // the cells beside it.
+                        if spot.one == One::Data {
+                            self.stay(|c| c.part += 1);
                         }
                     } else if spot.say
                         // A range with one end fixed is meant to go along.
@@ -837,12 +893,19 @@ impl<'g> Follow<'g> {
                 }
                 let within = old.c1 >= g.old.c1 && old.c2 <= g.old.c2;
                 let height = g.last - g.first + 1;
-                let part = old.r1 >= g.first && old.r2 <= g.last && old.rows() < height;
+                let top = old.r1.max(g.first);
+                let part = old.r2 >= top && old.r2 <= g.last && old.r2 - top + 1 < height;
                 if g.repeats && part {
                     // It holds for the same of the rows in every copy.
-                    if !only_moves && g.by / height <= MAX_COPIES {
+                    let copies = g.by / height;
+                    let bytes = self.bytes.get() + 24 * copies as usize;
+                    if only_moves {
+                    } else if copies > MAX_COPIES || bytes > super::MAX_NEW_BYTES {
+                        self.count(|c| c.rules += 1);
+                    } else {
+                        self.bytes.set(bytes);
                         more.extend((height..=g.by).step_by(height as usize).map(|down| Range {
-                            r1: old.r1 + down,
+                            r1: top + down,
                             r2: old.r2 + down,
                             ..old
                         }));
@@ -1637,22 +1700,36 @@ impl Work<'_, '_> {
             alone,
             wide,
             part,
+            first,
+            rules,
         } = follow.counts.get();
+        let such = follow.stays.get().map_or_else(String::new, |k| {
+            format!(", such as that in {}", self.place(k))
+        });
+        let grows = if follow.growths.iter().all(|g| g.repeats) {
+            "rows that are repeated"
+        } else {
+            "a table that grows"
+        };
         let (wide_text, loose_text) = if follow.insert.is_some() {
             (
-                "name cells of several sheets, on one of which they have moved; they stay as they are",
-                "name cells that have moved without \"$\" and are used in several rows; not all of those rows mean the same cells as before",
+                "name cells of several sheets, on one of which they have moved; they stay as they are".to_owned(),
+                "name cells that have moved without \"$\" and are used in several rows; not all of those rows mean the same cells as before".to_owned(),
             )
         } else {
             (
-                "name whole rows of a table that grows, or cells of several sheets; they stay as they are",
-                "name the rows of a table that grows without \"$\"; they mean other cells for every cell and stay as they are",
+                format!(
+                    "name whole rows of {grows}, or cells of several sheets; they stay as they are"
+                ),
+                format!(
+                    "name the rows of {grows} without \"$\"; they mean other cells for every cell and stay as they are"
+                ),
             )
         };
         if beside > 0 {
             self.warn(
                 "",
-                format!("{beside} reference(s) name cells of a table that grows together with cells beside it; they stay as they are"),
+                format!("{beside} reference(s) name cells of {grows} together with cells beside it; they stay as they are"),
                 Some("name the table in the formula, such as Sales[Amount]".into()),
             );
         }
@@ -1678,8 +1755,22 @@ impl Work<'_, '_> {
         if part > 0 {
             self.warn(
                 "",
-                format!("{part} reference(s) name some of several rows that are repeated together; they stay with the first of them"),
+                format!("{part} reference(s) name some of several rows that are repeated together{such}; they stay with the first of them"),
                 Some("add up a column over all the rows of the block, such as D5:D6 if rows 5 to 6 are repeated".into()),
+            );
+        }
+        if first > 0 {
+            self.warn(
+                "",
+                format!("{first} reference(s) name one cell of rows that are repeated{such}; they stay with the first copy"),
+                Some("to add up all copies, write SUM(D5) for the cell D5".into()),
+            );
+        }
+        if rules > 0 {
+            self.warn(
+                "",
+                format!("{rules} rule(s) hold for some of the repeated rows; repeated that often, the copies do not get them"),
+                Some("let each rule hold for all the rows that are repeated together".into()),
             );
         }
         if unread > 0 {
@@ -2040,9 +2131,15 @@ impl Work<'_, '_> {
 
     pub(super) fn grow_names(&mut self, follow: &Follow<'_>) -> Result<(), String> {
         let new = |name: &str, refers: &str| {
-            let print = name.eq_ignore_ascii_case("_xlnm.Print_Area");
+            // Titles are the rows they were.
+            if name.eq_ignore_ascii_case("_xlnm.Print_Titles") && follow.insert.is_none() {
+                return None;
+            }
+            let print = name.eq_ignore_ascii_case("_xlnm.Print_Area")
+                || name.eq_ignore_ascii_case("_xlnm._FilterDatabase");
             follow.text(refers, None, print, &|_, _, _| Spot {
                 one: One::Name,
+                single: true,
                 ..Spot::FIXED
             })
         };
@@ -2657,11 +2754,12 @@ fn sheet_writes(
     si: usize,
 ) -> Result<BTreeMap<(u32, u32), Write>, String> {
     let here = follow.at(si);
-    let moves = |c: &CellIx| {
-        here.iter()
-            .map(|g| &follow.growths[*g])
-            .find(|g| g.moves(c.row, c.col))
-    };
+    let with_totals: Vec<&Growth> = here
+        .iter()
+        .map(|g| &follow.growths[*g])
+        .filter(|g| g.totals())
+        .collect();
+    let moves = |c: &CellIx| with_totals.iter().find(|g| g.moves(c.row, c.col)).copied();
     let masters = shared_formulas(sheet);
     // Without a table that grows here, only formulas that name another
     // sheet can change.
@@ -2742,7 +2840,9 @@ fn sheet_writes(
             };
             follow.spot(g, a, (si, c.row, c.col), &mut look)
         };
+        follow.cell.set(Some((si, c.row, c.col)));
         let new = follow.expr(&e, Some(si), false, &spot);
+        follow.cell.set(None);
         if let Some(e) = failed.take() {
             return Err(e);
         }
@@ -2884,6 +2984,19 @@ fn sheet_rules(
                 };
                 match new.filter(|_| own.is_some()) {
                     Some(v) => Change::attr("sqref", v),
+                    None => Change::default(),
+                }
+            }
+            // The cells a filter hides rows of, as the name behind it says.
+            "autoFilter" | "sortState" | "sortCondition" => {
+                let new = attr(at.attrs, "ref").and_then(|v| {
+                    let mut r = Range::parse(&v)?;
+                    let mut here = follow.at(si).iter().map(|g| &follow.growths[*g]);
+                    r.r2 = here.find_map(|g| g.down_to(&r))?;
+                    Some(range_text(r))
+                });
+                match new {
+                    Some(v) => Change::attr("ref", v),
                     None => Change::default(),
                 }
             }

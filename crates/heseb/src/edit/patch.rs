@@ -74,6 +74,11 @@ pub fn number_text(n: f64) -> String {
 /// hold as `_xHHHH_`; a text that looks like that by itself gets its first
 /// `_` written so, or it would be read as the character.
 pub fn cell_text(t: &str) -> String {
+    escape_text(&coded(t)).into_owned()
+}
+
+/// The same before it is written into XML.
+pub fn coded(t: &str) -> std::borrow::Cow<'_, str> {
     let looks_coded = |rest: &str| {
         let b = rest.as_bytes();
         b.len() >= 7 && b[1] == b'x' && b[6] == b'_' && b[2..6].iter().all(u8::is_ascii_hexdigit)
@@ -81,7 +86,7 @@ pub fn cell_text(t: &str) -> String {
     let odd =
         |c: char| (c < ' ' && !matches!(c, '\t' | '\n')) || matches!(c, '\u{fffe}' | '\u{ffff}');
     if !t.contains(odd) && !t.contains("_x") {
-        return escape_text(t).into_owned();
+        return t.into();
     }
     let mut out = String::with_capacity(t.len() + 16);
     for (i, c) in t.char_indices() {
@@ -93,7 +98,7 @@ pub fn cell_text(t: &str) -> String {
             out.push(c);
         }
     }
-    escape_text(&out).into_owned()
+    out.into()
 }
 
 /// The `t` attribute and the `<v>` element for a stored value.
@@ -596,6 +601,29 @@ pub(super) fn map_elements(
     }
     out.push_str(&xml[copied..]);
     Ok(Some(out))
+}
+
+/// Where the last element with a name at a depth ends. `name` is without
+/// prefix. `None` if there is no such element.
+pub fn after_last(xml: &str, depth: usize, name: &str) -> Result<Option<usize>, XmlError> {
+    let mut r = Reader::new(xml);
+    let mut out = None;
+    while let Some((t, span)) = r.next_token()? {
+        match t {
+            Token::Start {
+                name: n,
+                empty: true,
+                ..
+            }
+            | Token::End { name: n }
+                if local(n) == name && r.depth() == depth =>
+            {
+                out = Some(span.end);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// The first start tag with a name at a depth, written again with some

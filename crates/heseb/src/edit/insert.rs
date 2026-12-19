@@ -712,14 +712,13 @@ impl Work<'_, '_> {
     }
 
     /// Puts the copies of rows that are repeated right below them.
-    fn make_room(&mut self, g: &Growth, out: &mut Inserts) -> Result<(), String> {
+    /// `whole` are the cells of the sheet that keep together.
+    fn make_room(&mut self, g: &Growth, whole: &[Range], out: &mut Inserts) -> Result<(), String> {
         let (si, at) = (g.sheet, g.old.r2 + 1);
-        let tables = self.book.tables.iter().filter(|t| t.sheet == si);
-        let mut whole: Vec<Range> = tables.map(|t| t.range).collect();
-        let arrays = self.arrays.iter().filter(|(k, _)| k.0 == si);
-        whole.extend(arrays.map(|(_, r)| *r));
-        whole.extend(self.wide.iter().filter(|w| w.0 == si).map(|w| w.1));
-        whole.extend(self.pivots_on(si)?);
+        self.work = self.work.saturating_add(1 + whole.len() as u64);
+        if self.work > MAX_WORK {
+            return Err("the workbook is too large to repeat its rows".into());
+        }
         if let Some(r) = whole.iter().find(|r| r.r1 < at && r.r2 >= at) {
             let message = format!(
                 "no rows can be put in below: they would cut through {}",
@@ -745,8 +744,23 @@ impl Work<'_, '_> {
         for (i, s) in self.book.sheets.iter().enumerate() {
             out.sheets.entry(s.name.to_lowercase()).or_insert(i);
         }
+        let mut whole: Option<(usize, Vec<Range>)> = None;
         for g in order.iter().filter(|g| g.repeats) {
-            self.make_room(g, &mut out)?;
+            let si = g.sheet;
+            let list = match whole.take().filter(|w| w.0 == si) {
+                Some((_, list)) => list,
+                None => {
+                    let tables = self.book.tables.iter().filter(|t| t.sheet == si);
+                    let mut list: Vec<Range> = tables.map(|t| t.range).collect();
+                    let arrays = self.arrays.iter().filter(|(k, _)| k.0 == si);
+                    list.extend(arrays.map(|(_, r)| *r));
+                    list.extend(self.wide.iter().filter(|w| w.0 == si).map(|w| w.1));
+                    list.extend(self.pivots_on(si)?);
+                    list
+                }
+            };
+            self.make_room(g, &list, &mut out)?;
+            whole = Some((si, list));
         }
         order.retain(|g| !g.repeats);
         let mut before: Option<(usize, Vec<Range>, Vec<Range>)> = None;
@@ -900,7 +914,8 @@ impl Work<'_, '_> {
                 let message = format!(
                     "there is no room for more rows: what stands at the end of the sheet \"{name}\" would move below row {MAX_ROWS}"
                 );
-                self.err("/tables", message, None);
+                let tables = growths.iter().any(|g| g.sheet == si && !g.repeats);
+                self.err(if tables { "/tables" } else { "/rows" }, message, None);
             }
             let part = self.book.sheets[si].part.clone();
             let rels = relationships(&mut self.book.pkg, &part)?;

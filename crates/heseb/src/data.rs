@@ -678,6 +678,25 @@ impl Read for Bounded<'_> {
     }
 }
 
+/// A set of data from a table whose values are known to be plain.
+pub(crate) fn table(
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
+    cx: &mut Cx,
+    room: &Room,
+) -> ReadSet {
+    let values = rows.len() as u64 * (columns.len() as u64 + 1);
+    let set = cx.key("data", |cx| {
+        room.take::<serde_json::Error>(values, cx)
+            .is_ok()
+            .then_some(DataSet { columns, rows })
+    });
+    ReadSet {
+        set,
+        problems: (Vec::new(), 0),
+    }
+}
+
 /// Reads a set of data from a value that is there already.
 pub(crate) fn set(v: &Value, cx: &mut Cx) -> Option<DataSet> {
     let room = Room::new(u64::MAX);

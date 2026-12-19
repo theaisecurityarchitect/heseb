@@ -102,7 +102,7 @@ A row is an array in the order of the columns, or an object by column name.
 Columns left out, or `null`, stay empty. A calculated column fills itself: its
 cells are left out or `null`.
 
-Rows can also come from data, under `data` or from outside with `--data`
+Rows can also come from data, under `data` or from outside with `--data` or `--csv`
 (`edit_with_data` or, from any reader, `edit_with_data_from` in the library):
 
 ```json
@@ -285,13 +285,18 @@ name of a counter that begins at 1.
   tables that grow. Looks, heights, merged cells, fixed content, conditional
   formats and rules for input are those of the repeated rows.
 - What names all the repeated rows takes in the copies: `=SUM(E5:E5)`, also
-  `=SUM(E5)` outside of the rows, defined names, and the data of charts.
+  `=SUM(E5)` outside of the rows, ranges over several columns such as `A5:E5`,
+  defined names, the data of charts, the print area and the filter of the
+  sheet. A formula that reads one cell of them, `=E5`, stays with the first
+  copy, with a warning.
 - The formulas in the rows go along as when they are filled down. A cell
   outside that all copies mean needs a `$`, such as `B$1`; where it is missing,
   a warning says so. The row right above is the one exception, so that a
   balance can go on from the entry before.
 - Of several rows that are repeated together, `=SUM(E5:E6)` takes in all, while
-  `=SUM(E5)` stays with the first, with a warning.
+  `=SUM(E5)` stays with the first, with a warning. A rule for some of these
+  rows needs a range for each copy; beyond 1000 copies they do not get it, and
+  a warning says so.
 - If the list has no entries, the rows stay and are left empty, with a warning.
 - The cells of these rows are filled with or without `"fill": true`, and cannot
   be given content under `cells`.

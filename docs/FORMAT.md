@@ -327,6 +327,20 @@ and is never in memory as a whole, unless the workbook has placeholders, so
 large tables belong there; in the
 library, `parse_with_data_from` takes any reader.
 
+A table in CSV comes with `--csv orders=orders.csv`, as often as there are
+tables, and becomes the list `orders`; it replaces a list of that name in
+`data`. For a table with `from`, the fields carry the names written in the
+first line. Placeholders name them as `--csv` does in Medu, with `_` for what
+cannot stand in a path: `Unit price` is `{{it.Unit_price}}`. Comma, semicolon,
+tab and bar are told apart by the first line, and the text has to be UTF-8.
+A column whose cells with digits are all written like numbers holds numbers;
+`007` is always a text, and so is `=1+1`. Where `1.234` could be read in two
+ways and no other cell settles it, reading stops until `--decimal ,` (or `.`)
+says how the numbers are written. A code such as `1.10` looks like a number
+too: `--csv-text orders.Code` keeps that column as it is written. An empty
+cell stays empty. In the library, `csv::table` reads such a table and `parse_with`
+takes it.
+
 `sort` puts the rows in order when the file is made: numbers, then texts,
 then true and false; empty cells come last either way, and equal rows keep
 their order. Texts are ordered as in a dictionary: signs, digits, letters, and

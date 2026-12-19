@@ -166,6 +166,8 @@ impl Work<'_, '_> {
                 continue;
             }
             let pivots = self.pivots_on(si)?;
+            // Which of the rows are taken, by their first one.
+            let mut taken: BTreeMap<u32, usize> = BTreeMap::new();
             for (i, r) in list.iter().enumerate() {
                 if self.problems.len() >= 100 {
                     return Ok(out);
@@ -184,10 +186,8 @@ impl Work<'_, '_> {
                     self.err(&path, what.0, what.1);
                     continue;
                 }
-                if let Some(o) = out
-                    .iter()
-                    .find(|o| o.sheet == si && o.first <= last && o.last >= first)
-                {
+                let before = taken.range(..=last).next_back().map(|(_, i)| &out[*i]);
+                if let Some(o) = before.filter(|o| o.last >= first) {
                     let message = format!("its rows are those of {} as well", o.path);
                     self.err(&path, message, None);
                     continue;
@@ -220,6 +220,7 @@ impl Work<'_, '_> {
                     self.err(&path, message, None);
                     continue;
                 }
+                taken.insert(first, out.len());
                 out.push(one);
             }
         }
@@ -412,8 +413,8 @@ impl Work<'_, '_> {
             }
             out.push_str(&sheet.text[copied..]);
             if merged > 0 {
-                let tag = format!("</{p}mergeCells>");
-                if let Some(at) = out.rfind(&tag) {
+                let last = patch::after_last(&out, 2, "mergeCell").map_err(|e| e.to_string())?;
+                if let Some(at) = last {
                     out.insert_str(at, &merges);
                     let count = (sheet.merges.len() + merged).to_string();
                     let set = [("count", count.as_str())];
@@ -433,15 +434,19 @@ impl Work<'_, '_> {
         self.index_arrays()
     }
 
-    /// Fills the repeated rows, each copy with its entry.
+    /// Fills the repeated rows, each copy with its entry. `fill` says that
+    /// the rest of the workbook was filled before.
     pub(super) fn fill_rows(
         &mut self,
         repeats: &[Repeat],
         growths: &[Growth],
         filler: &mut Filler,
         styles: &mut StyleBook,
+        fill: bool,
     ) -> Result<(), String> {
         let mut filled = Filled::new(self)?;
+        let mut braces: Vec<Key> = Vec::new();
+        let mut masters = HashMap::new();
         let growths = growths.iter().filter(|g| g.repeats);
         for (r, g) in repeats.iter().zip(growths) {
             let (mut texts, mut formulas, mut others) = (Vec::new(), Vec::new(), Vec::new());
@@ -449,7 +454,9 @@ impl Work<'_, '_> {
                 let Some(sheet) = self.sheets[r.sheet].as_ref() else {
                     continue;
                 };
-                let masters = shared_formulas(sheet);
+                let masters = masters
+                    .entry(r.sheet)
+                    .or_insert_with(|| shared_formulas(sheet));
                 for c in sheet
                     .rows_in(g.old)
                     .iter()
@@ -457,6 +464,9 @@ impl Work<'_, '_> {
                 {
                     let key = (r.sheet, c.row, c.col);
                     if let Some(f) = &c.formula {
+                        if f.text.contains("{{") {
+                            braces.push(key);
+                        }
                         let array = matches!(f.kind, FormulaKind::Array { .. });
                         let more = attr(sheet.slice(c.attrs), "cm")
                             .filter(|_| array)
@@ -466,7 +476,7 @@ impl Work<'_, '_> {
                             array,
                             more,
                         };
-                        formulas.push((key, grow::formula_of(c, &masters), source));
+                        formulas.push((key, grow::formula_of(c, masters), source));
                     } else if let Some(found) = self.found(r.sheet, sheet, c) {
                         texts.push(found);
                     } else if grow::filled(c) {
@@ -505,6 +515,9 @@ impl Work<'_, '_> {
                     self.fill_cell(filler, &names, f, to, &path, &mut filled, styles)?;
                 }
             }
+        }
+        if !fill {
+            self.tell_braces(&braces, "/rows");
         }
         self.finish_filled(filled)
     }

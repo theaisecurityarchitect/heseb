@@ -7,6 +7,8 @@ use heseb::book::{Book, ReadLimits};
 use heseb::{Error, Limits, Problem};
 use serde_json::json;
 
+mod fixture;
+
 fn parts(bytes: &[u8]) -> BTreeMap<String, String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("a zip archive");
     let mut out = BTreeMap::new();
@@ -593,4 +595,300 @@ fn many_rows_are_repeated_in_time() {
     assert_eq!(out["B4002"], "Item 4000 (piece)");
     assert_eq!(out["D4003"], "=SUM(D3:D4002) -> 80020000");
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// A workbook with some of its parts changed by hand.
+fn changed(file: &[u8], change: &dyn Fn(&str, String) -> String) -> Vec<u8> {
+    let parts: Vec<(String, Vec<u8>)> = fixture::unzip(file)
+        .into_iter()
+        .map(|(name, data)| {
+            let text = String::from_utf8(data).expect("text");
+            let text = change(&name, text);
+            (name, text.into_bytes())
+        })
+        .collect();
+    fixture::zip_of(&parts)
+}
+
+fn warned(done: &heseb::edit::Edited, what: &str) -> bool {
+    done.warnings.iter().any(|w| w.message.contains(what))
+}
+
+/// A list in row 5 with the header above it and totals of two kinds below.
+fn bill() -> Vec<u8> {
+    let file = render(&json!({
+        "heseb": 1,
+        "names": { "Block": "S!$A$5:$D$5", "First": "S!$D$5" },
+        "sheets": [
+            { "name": "S", "cells": {
+                "A4": "Item", "B4": "Qty", "C4": "Price", "D4": "Sum", "E4": "Text",
+                "A5": "{{it.text}}", "B5": "{{it.qty}}", "C5": 10, "D5": { "formula": "=B5*C5" }, "E5": { "formula": "=\"{{x}}\"" },
+                "D6": 5, "E7": { "formula": "=SUM(D5:D5)" }, "F7": { "formula": "=SUM(D6:D6)" },
+                "D8": { "formula": "=SUM(D5:D5)" }, "D9": { "formula": "=SUM(D6:D6)" }, "D10": { "formula": "=D8+D9" },
+                "D11": { "formula": "=SUM(B5:C5)" }, "D12": { "formula": "=D5" }
+            } },
+            { "name": "T", "cells": {
+                "A1": { "formula": "=SUM(S!D5:D5)" }, "A2": { "formula": "=SUM(S!D6:D6)" },
+                "A3": { "formula": "=VLOOKUP(\"Item 2\",S!A5:D5,4,FALSE)" }
+            } }
+        ]
+    }));
+    changed(&file, &|name, text| {
+        match name {
+        "xl/workbook.xml" => text.replace(
+            "</definedNames>",
+            "<definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">S!$A$1:$D$5</definedName><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">S!$A$4:$D$5</definedName><definedName name=\"_xlnm.Print_Titles\" localSheetId=\"0\">S!$4:$5</definedName></definedNames>",
+        ),
+        "xl/worksheets/sheet1.xml" => text.replace(
+            "</sheetData>",
+            "</sheetData><autoFilter ref=\"A4:D5\"/>",
+        ),
+        _ => text,
+    }
+    })
+}
+
+#[test]
+fn what_names_the_rows_takes_in_all_copies() {
+    let done = edit(
+        &bill(),
+        &json!({
+            "heseb": 1, "data": { "items": items(3) },
+            "rows": { "S": [{ "at": 5, "in": "items", "as": "it" }] }
+        }),
+    );
+    let s = cells(&done.xlsx, 0);
+    for (at, want) in [
+        ("D7", "=B7*C7 -> 30"),
+        ("E9", "=SUM(D5:D7) -> 60"),
+        ("F9", "=SUM(D8:D8) -> 5"),
+        ("D10", "=SUM(D5:D7) -> 60"),
+        ("D11", "=SUM(D8:D8) -> 5"),
+        ("D12", "=D10+D11 -> 65"),
+        ("D13", "=SUM(B5:C7) -> 36"),
+        ("D14", "=D5 -> 10"),
+    ] {
+        assert_eq!(s[at], want, "{at}");
+    }
+    let t = cells(&done.xlsx, 1);
+    assert_eq!(t["A1"], "=SUM(S!D5:D7) -> 60");
+    assert_eq!(t["A2"], "=SUM(S!D8:D8) -> 5");
+    assert_eq!(t["A3"], "=VLOOKUP(\"Item 2\",S!A5:D7,4,FALSE) -> 20");
+    let all = parts(&done.xlsx);
+    let book = &all["xl/workbook.xml"];
+    for want in [
+        ">S!$A$1:$D$7</definedName>",
+        ">S!$A$4:$D$7</definedName>",
+        ">S!$A$5:$D$7</definedName>",
+        ">S!$4:$5</definedName>",
+    ] {
+        assert!(book.contains(want), "{want}: {book}");
+    }
+    assert!(all["xl/worksheets/sheet1.xml"].contains("<autoFilter ref=\"A4:D7\"/>"));
+    // The name of one cell and the formula that reads one.
+    assert!(
+        warned(
+            &done,
+            "2 reference(s) name one cell of rows that are repeated, such as that in S!D14"
+        ),
+        "{:?}",
+        done.warnings
+    );
+    assert!(warned(&done, "placeholders in formulas are not filled"));
+    assert!(!warned(&done, "whole rows") && !warned(&done, "without"));
+}
+
+#[test]
+fn ranges_that_end_inside_a_block() {
+    let file = render(&json!({
+        "heseb": 1,
+        "sheets": [{ "name": "S", "cells": {
+            "D4": 1, "D5": "{{it.qty}}", "D6": 7,
+            "D7": { "formula": "=SUM(D4:D5)" }, "D8": { "formula": "=SUM(D5:D6)" }
+        }, "conditional": [{ "range": "D4:D5", "when": ">", "value": 2, "bold": true }] }]
+    }));
+    let change = |n: usize| {
+        json!({
+            "heseb": 1, "data": { "items": items(n) },
+            "rows": { "S": [{ "at": "5:6", "in": "items", "as": "it" }] }
+        })
+    };
+    let done = edit(&file, &change(3));
+    let s = cells(&done.xlsx, 0);
+    assert_eq!(s["D12"], "=SUM(D5:D10) -> 27");
+    assert!(warned(
+        &done,
+        "some of several rows that are repeated together, such as that in S!D11"
+    ));
+    let sheet = &parts(&done.xlsx)["xl/worksheets/sheet1.xml"];
+    assert!(sheet.contains("sqref=\"D4:D5 D7 D9\""), "{sheet}");
+    // Too often for a rule with a range for each copy.
+    let done = edit(&file, &change(1003));
+    assert!(warned(
+        &done,
+        "1 rule(s) hold for some of the repeated rows"
+    ));
+}
+
+#[test]
+fn odd_parts_are_written_in_the_right_place() {
+    let file = render(&json!({
+        "heseb": 1,
+        "sheets": [{ "name": "S", "cells": {
+            "A1": { "rich": [{ "text": "{{it.text}}", "bold": true }, " x"] }, "A2": "end"
+        }, "merge": ["B1:C1"] }]
+    }));
+    let file = changed(&file, &|name, text| match name {
+        "xl/sharedStrings.xml" => text.replace(
+            "</sst>",
+            "<extLst><ext uri=\"u\"/></extLst></sst><!-- </bad> -->",
+        ),
+        "xl/worksheets/sheet1.xml" => {
+            format!("{text}<!-- </mergeCells> -->")
+        }
+        _ => text,
+    });
+    let done = edit(
+        &file,
+        &json!({
+            "heseb": 1, "data": { "items": items(2) },
+            "rows": { "S": [{ "at": 1, "in": "items", "as": "it" }] }
+        }),
+    );
+    assert_eq!(cells(&done.xlsx, 0)["A2"], "Item 2 x");
+    let all = parts(&done.xlsx);
+    let texts = &all["xl/sharedStrings.xml"];
+    assert!(texts.contains("</si><extLst>"), "{texts}");
+    assert!(texts.ends_with("</sst><!-- </bad> -->"), "{texts}");
+    let sheet = &all["xl/worksheets/sheet1.xml"];
+    assert!(
+        sheet.contains("<mergeCells count=\"2\"><mergeCell ref=\"B1:C1\"/><mergeCell ref=\"B2:C2\"/></mergeCells>"),
+        "{sheet}"
+    );
+}
+
+#[test]
+fn data_never_becomes_a_code_of_a_header() {
+    let file = render(
+        &json!({ "heseb": 1, "sheets": [{ "name": "S", "rows": [["{{x}}"]], "print": { "header": { "center": "X" } } }] }),
+    );
+    for (code, x, want) in [
+        ("&amp;CPage &amp;P{{x}}", "+5", "&amp;CPage &amp;P +5"),
+        ("&amp;L&amp;{{x}}", "P", "&amp;L&amp;&amp;P"),
+        ("&amp;L{{x}}", "_x0041_&P", "&amp;L_x005F_x0041_&amp;&amp;P"),
+        ("&amp;L&amp;8{{x}}", "7", "&amp;L&amp;8 7"),
+    ] {
+        let file = changed(&file, &|name, text| {
+            if name != "xl/worksheets/sheet1.xml" {
+                return text;
+            }
+            let (from, to) = (
+                text.find("<oddHeader").expect("a header"),
+                text.find("</oddHeader>").expect("its end"),
+            );
+            let from = from + text[from..].find('>').expect("a tag") + 1;
+            format!("{}{code}{}", &text[..from], &text[to..])
+        });
+        let done = edit(
+            &file,
+            &json!({ "heseb": 1, "fill": true, "data": { "x": x } }),
+        );
+        let sheet = &parts(&done.xlsx)["xl/worksheets/sheet1.xml"];
+        assert!(
+            sheet.contains(&format!("<oddHeader>{want}</oddHeader>")),
+            "{want}: {sheet}"
+        );
+    }
+}
+
+#[test]
+fn what_fills_is_not_filled_itself() {
+    let got = edit_refused(
+        &offer(),
+        &json!({ "heseb": 1, "fill": "{{on}}", "data": { "on": true } }),
+    );
+    assert_eq!(got[0].path, "/fill");
+}
+
+#[test]
+fn the_label_of_a_totals_row_is_filled_twice() {
+    let file = render(&json!({ "heseb": 1, "sheets": [{ "name": "S", "tables": [{
+        "name": "T", "at": "A1", "totals": true,
+        "columns": [{ "name": "a", "total_label": "{{h}} total" }, { "name": "b", "total": "sum" }],
+        "rows": [["x", 1]]
+    }] }] }));
+    let done = edit(
+        &file,
+        &json!({ "heseb": 1, "fill": true, "data": { "h": "Head & tail" } }),
+    );
+    assert_eq!(cells(&done.xlsx, 0)["A3"], "Head & tail total");
+    let table = &parts(&done.xlsx)["xl/tables/table1.xml"];
+    assert!(
+        table.contains("totalsRowLabel=\"Head &amp; tail total\""),
+        "{table}"
+    );
+}
+
+#[test]
+fn tables_are_handed_over_beside_the_data() {
+    let table = |text: &str| {
+        heseb::csv::table(text.as_bytes(), heseb::csv::CsvOptions::default()).expect("a table")
+    };
+    let items = "Item text;Unit price\n=1+1;1,5\nChair;\n";
+    let doc = json!({ "heseb": 1, "data": { "items": [{ "Item text": "old" }], "who": "Ada" },
+        "sheets": [{ "name": "S",
+            "tables": [{ "name": "T", "at": "A1", "from": "items", "columns": ["Item text", "Unit price"] }],
+            "cells": { "F1": "{{items.0.Unit_price}}", "F2": "{{who}}", "F3": "{{items.0.Item_text}}" } }] });
+    let read = |doc: &serde_json::Value, limits: &Limits| {
+        let handed = heseb::Handed {
+            json: None,
+            tables: vec![("items".into(), table(items))],
+        };
+        heseb::parse_with(&doc.to_string(), handed, limits)
+            .and_then(|b| heseb::plan_workbook(&b, limits))
+            .and_then(|p| heseb::render_plan(&p))
+    };
+    let all = Limits::default();
+    let out = cells(&read(&doc, &all).unwrap_or_else(|e| panic!("{e}")).xlsx, 0);
+    for (at, want) in [
+        ("A1", "Item text"),
+        ("B1", "Unit price"),
+        ("A2", "=1+1"),
+        ("B2", "1.5"),
+        ("A3", "Chair"),
+        ("F1", "1.5"),
+        ("F2", "Ada"),
+        ("F3", "=1+1"),
+    ] {
+        assert_eq!(out[at], want, "{at}");
+    }
+    // Both limits count the table as well.
+    let small = Limits {
+        template_bytes: doc.to_string().len() + 60,
+        ..Limits::default()
+    };
+    assert!(
+        wrong(read(&doc, &small).expect_err("too long"))[0]
+            .message
+            .contains("bytes together")
+    );
+    let small = Limits {
+        cells: 2,
+        ..Limits::default()
+    };
+    assert!(
+        wrong(read(&doc, &small).expect_err("too many"))[0]
+            .message
+            .contains("more than")
+    );
+
+    let handed = heseb::Handed {
+        json: Some(&mut br#"{ "items": [], "who": "Eve" }"#.as_slice()),
+        tables: vec![("items".into(), table("text;qty\nDesk;2\nLamp;3\n"))],
+    };
+    let change = json!({ "heseb": 1, "rows": { "S": [{ "at": 5, "in": "items", "as": "it" }] } });
+    let done = heseb::edit::edit_with(&bill(), &change.to_string(), handed, &all)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = cells(&done.xlsx, 0);
+    assert_eq!((&*out["A6"], &*out["D6"]), ("Lamp", "=B6*C6 -> 30"));
 }

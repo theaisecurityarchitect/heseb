@@ -7,9 +7,10 @@ const USAGE: &str = "\
 heseb - write Excel workbooks from JSON
 
 Usage:
-  heseb render <input.json> -o <output.xlsx> [--data <data.json>] [--file [name=]<file>]... [--json]
-  heseb check  <input.json> [--data <data.json>] [--file [name=]<file>]... [--json]
-  heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [--data <data.json>] [--json]
+  heseb render <input.json> -o <output.xlsx> [--data <data.json>] [--csv <name>=<table.csv>]...
+               [--decimal <. or ,>] [--csv-text <name>.<column>]... [--file [name=]<file>]... [--json]
+  heseb check  <input.json> [--data <data.json>] [--csv <name>=<table.csv>]... [--file [name=]<file>]... [--json]
+  heseb edit <workbook.xlsx> <changes.json> -o <output.xlsx> [--data <data.json>] [--csv <name>=<table.csv>]... [--json]
   heseb inspect <workbook.xlsx>
   heseb schema [edit]
 
@@ -19,7 +20,11 @@ render, edit and inspect also take --password-file <file>.
 check reads the workbook, checks every formula and calculates it, and
 writes nothing.
 --data lays the data of a JSON file over that of the input, for tables that
-take their rows \"from\" it.
+take their rows \"from\" it and for placeholders.
+--csv hands over a table as data under a name; its first line names the columns.
+--decimal says what stands before the decimal places, where a table leaves it
+open whether 1.234 is a little more than one or more than a thousand.
+--csv-text <name>.<column> keeps a column as it is written, such as article numbers.
 --file hands over a picture the workbook may name, under its file name or
 under the name in front of \"=\". Heseb reads no other files and never uses
 the network.
@@ -115,6 +120,9 @@ struct Args {
     output: Option<String>,
     json: bool,
     data: Option<String>,
+    tables: Vec<String>,
+    texts: Vec<String>,
+    decimal: Option<char>,
     files: Vec<String>,
     password_file: Option<String>,
 }
@@ -129,6 +137,9 @@ fn parse_args() -> Result<Args, String> {
         output: None,
         json: false,
         data: None,
+        tables: Vec::new(),
+        texts: Vec::new(),
+        decimal: None,
         files: Vec::new(),
         password_file: None,
     };
@@ -137,6 +148,19 @@ fn parse_args() -> Result<Args, String> {
             "-o" | "--output" => out.output = Some(args.next().ok_or("-o needs a file name")?),
             "--json" => out.json = true,
             "--data" => out.data = Some(args.next().ok_or("--data needs a file name")?),
+            "--csv" => out
+                .tables
+                .push(args.next().ok_or("--csv needs a name and a file")?),
+            "--csv-text" => out
+                .texts
+                .push(args.next().ok_or("--csv-text needs a table and a column")?),
+            "--decimal" => {
+                out.decimal = match args.next().as_deref() {
+                    Some(".") => Some('.'),
+                    Some(",") => Some(','),
+                    _ => return Err("--decimal needs a point or a comma".into()),
+                }
+            }
             "--file" => out
                 .files
                 .push(args.next().ok_or("--file needs a file name")?),
@@ -181,6 +205,42 @@ fn load_files(specs: &[String]) -> Result<heseb::Files, String> {
         }
     }
     Ok(files)
+}
+
+/// Reads the tables that are handed over, each with its name.
+fn load_tables(args: &Args) -> Result<Vec<(String, heseb::csv::Table)>, String> {
+    let mut texts: Vec<(&str, &str)> = Vec::new();
+    for text in &args.texts {
+        let (table, column) = text
+            .split_once('.')
+            .ok_or_else(|| format!("--csv-text {text} should be written as name.column"))?;
+        let given = |t: &String| t.split_once('=').is_some_and(|(n, _)| n == table);
+        if !args.tables.iter().any(given) {
+            return Err(format!(
+                "--csv-text names the table {table}, but no --csv does"
+            ));
+        }
+        texts.push((table, column));
+    }
+    let mut out: Vec<(String, heseb::csv::Table)> = Vec::new();
+    for table in &args.tables {
+        let (name, path) = table
+            .split_once('=')
+            .filter(|(name, path)| !name.is_empty() && !path.is_empty())
+            .ok_or_else(|| format!("--csv {table} should be written as name=file.csv"))?;
+        if out.iter().any(|(n, _)| n == name) {
+            return Err(format!("two tables are handed over as {name}"));
+        }
+        let of_table = texts.iter().filter(|(t, _)| *t == name);
+        let options = heseb::csv::CsvOptions {
+            decimal: args.decimal,
+            delimiter: None,
+            texts: of_table.map(|(_, column)| (*column).to_owned()).collect(),
+        };
+        let read = heseb::csv::table(&read_bytes(path)?, options);
+        out.push((name.to_owned(), read.map_err(|e| format!("{path}: {e}"))?));
+    }
+    Ok(out)
 }
 
 /// Reads a password from a file, where other users of the computer do not
@@ -254,9 +314,27 @@ fn run() -> Result<ExitCode, String> {
     {
         return Err(format!("{} takes no password", args.command));
     }
-    if args.data.is_some() && !matches!(args.command.as_str(), "render" | "check" | "edit") {
+    if (args.data.is_some() || !args.tables.is_empty() || !args.texts.is_empty())
+        && !matches!(args.command.as_str(), "render" | "check" | "edit")
+    {
         return Err(format!("{} takes no data", args.command));
     }
+    let mut inputs: Vec<&str> = args
+        .tables
+        .iter()
+        .filter_map(|t| t.split_once('='))
+        .map(|(_, p)| p)
+        .collect();
+    inputs.extend(
+        [&args.input, &args.second, &args.data]
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    );
+    if inputs.iter().filter(|i| **i == "-").count() > 1 {
+        return Err("only one of the inputs can be standard input".into());
+    }
+    let tables = load_tables(&args)?;
     let password = read_password(args.password_file.as_ref())?;
     let password = password.as_ref();
     match args.command.as_str() {
@@ -279,17 +357,14 @@ fn run() -> Result<ExitCode, String> {
                 (Some(_), false) => return Err("check writes no file; leave out -o".into()),
                 (None, false) => None,
             };
-            if input == "-" && args.data.as_deref() == Some("-") {
-                return Err("only one of the two inputs can be standard input".into());
-            }
             let json = read_input(&input)?;
             let mut data = args.data.as_deref().map(open_data).transpose()?;
             let files = load_files(&args.files)?;
-            let read = heseb::parse_with_data_from(
-                &json,
-                data.as_mut().map(|d| d as &mut dyn Read),
-                &limits,
-            );
+            let handed = heseb::Handed {
+                json: data.as_mut().map(|d| d as &mut dyn Read),
+                tables,
+            };
+            let read = heseb::parse_with(&json, handed, &limits);
             let result = read
                 .and_then(|wb| {
                     // The text is not needed beside what was read from it.
@@ -327,19 +402,14 @@ fn run() -> Result<ExitCode, String> {
             let workbook = args.input.ok_or("no workbook given")?;
             let changes = args.second.ok_or("no changes given")?;
             let output = args.output.ok_or("edit needs -o <output.xlsx>")?;
-            let inputs = [Some(&workbook), Some(&changes), args.data.as_ref()];
-            if inputs.iter().flatten().filter(|i| **i == "-").count() > 1 {
-                return Err("only one of the inputs can be standard input".into());
-            }
             let xlsx = read_workbook(&workbook, password)?;
             let json = read_input(&changes)?;
             let mut data = args.data.as_deref().map(open_data).transpose()?;
-            match heseb::edit::edit_with_data_from(
-                &xlsx,
-                &json,
-                data.as_mut().map(|d| d as &mut dyn Read),
-                &limits,
-            ) {
+            let handed = heseb::Handed {
+                json: data.as_mut().map(|d| d as &mut dyn Read),
+                tables,
+            };
+            match heseb::edit::edit_with(&xlsx, &json, handed, &limits) {
                 Ok(done) => {
                     write_workbook(&output, &done.xlsx, password)?;
                     if args.json {

@@ -126,12 +126,13 @@ struct Description {
 /// counts. Placeholders are filled.
 fn read_description(
     json: &str,
-    more: Option<&mut dyn std::io::Read>,
+    handed: Handed<'_>,
     limits: &Limits,
     kind: filling::For,
     cx: &mut decode::Cx,
 ) -> Result<Description, Error> {
     use data::Bad;
+    let Handed { json: more, tables } = handed;
     let bad = |message: String| {
         Error::Invalid(vec![Problem {
             path: "/data".into(),
@@ -162,7 +163,8 @@ fn read_description(
             hint: Some("write true or false".into()),
         }]));
     }
-    let given = more.is_some()
+    let beside = more.is_some() || !tables.is_empty();
+    let given = beside
         || !sets.is_empty()
         || ["data", "let", "components"]
             .iter()
@@ -200,6 +202,40 @@ fn read_description(
             )),
         })?;
         sets.extend(more);
+    }
+    // Each table as a list for placeholders, where its columns have the
+    // names that fit into paths.
+    let mut lists: Vec<(String, serde_json::Value)> = Vec::new();
+    if template {
+        let size = |t: &csv::Table| {
+            let names: usize = t.names.iter().map(|n| n.len() + 8).sum();
+            let texts = t
+                .rows
+                .iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str);
+            names * t.rows.len() + texts.map(str::len).sum::<usize>()
+        };
+        let all: usize = tables.iter().map(|(_, t)| size(t)).sum();
+        if all + whole.len() + json.len() > limits.template_bytes {
+            return Err(filling::too_long(limits.template_bytes));
+        }
+        for (name, t) in &tables {
+            let rows = t.rows.iter().map(|row| {
+                let row = t.names.iter().cloned().zip(row.iter().cloned());
+                serde_json::Value::Object(row.collect())
+            });
+            lists.push((name.clone(), rows.collect()));
+        }
+    }
+    for (name, t) in tables {
+        let one = data::table(t.columns, t.rows, cx, &room);
+        if room.full() {
+            return Err(stopped(cx));
+        }
+        sets.insert(name, one);
+    }
+    if beside {
         // Anything else in its place is reported when it is read.
         if let serde_json::Value::Object(map) = &mut value {
             if map.get("data").is_some_and(serde_json::Value::is_null) {
@@ -214,7 +250,7 @@ fn read_description(
             words: None,
         });
     }
-    let (filled, words) = fill_description(json, value, &whole, words, kind, limits)?;
+    let (filled, words) = fill_description(json, value, &whole, lists, words, kind, limits)?;
     let used = filling::used(&filled);
     Ok(Description {
         sets: data::settled(sets, Some(&used), cx),
@@ -228,6 +264,7 @@ fn fill_description(
     json: &str,
     mut value: serde_json::Value,
     more: &str,
+    lists: Vec<(String, serde_json::Value)>,
     words: bool,
     kind: filling::For,
     limits: &Limits,
@@ -247,6 +284,14 @@ fn fill_description(
     let more: Option<Value> = match more {
         "" => None,
         text => Some(serde_json::from_str(data::without_mark(text)).map_err(again)?),
+    };
+    let more = match more {
+        None if !lists.is_empty() => Some(Value::Object(lists.into_iter().collect())),
+        Some(Value::Object(mut map)) => {
+            map.extend(lists);
+            Some(Value::Object(map))
+        }
+        more => more,
     };
     let filled =
         filling::expand(&mut value, more.as_ref(), limits, kind).map_err(Error::Invalid)?;
@@ -296,6 +341,22 @@ pub fn parse_with_data(json: &str, data: Option<&str>, limits: &Limits) -> Resul
     parse_with_data_from(json, data, limits)
 }
 
+/// Tables in CSV as data.
+pub mod csv {
+    pub use medu_template::csv::{CsvOptions, Table, table};
+}
+
+/// Data handed over beside a description or instructions.
+#[derive(Default)]
+pub struct Handed<'a> {
+    /// An object in JSON with data by name. It is read row by row as it
+    /// comes in.
+    pub json: Option<&'a mut dyn std::io::Read>,
+    /// Tables by name, such as those [`csv::table`] reads. Where a name is
+    /// in the JSON as well, the table counts.
+    pub tables: Vec<(String, csv::Table)>,
+}
+
 /// Like [`parse_with_data`]; the data is read row by row as it comes in, so
 /// that its text is never in memory as a whole.
 pub fn parse_with_data_from(
@@ -303,6 +364,13 @@ pub fn parse_with_data_from(
     data: Option<&mut dyn std::io::Read>,
     limits: &Limits,
 ) -> Result<Workbook, Error> {
+    let tables = Vec::new();
+    parse_with(json, Handed { json: data, tables }, limits)
+}
+
+/// Like [`parse`], with all the data that is handed over: it is laid over
+/// the data of the workbook, where both have a name.
+pub fn parse_with(json: &str, data: Handed<'_>, limits: &Limits) -> Result<Workbook, Error> {
     use decode::{Cx, Decode};
     let invalid = |path: &str, message: String, hint: Option<String>| {
         Error::Invalid(vec![Problem {

@@ -19,7 +19,7 @@ use crate::book::{CellIx, CellKind, SharedString, SheetIndex, relationships, une
 use crate::date;
 use crate::filling;
 use crate::formula::Value;
-use crate::xml::{Reader, Token, XmlError, escape_text, local, unescape};
+use crate::xml::{Reader, Token, XmlError, attr, escape_text, local, unescape};
 
 /// The longest header or footer, with its codes.
 const MAX_HEADER: usize = 255;
@@ -341,13 +341,21 @@ fn header(filler: &mut Filler, text: &str, path: &str) -> Result<String, Vec<Wro
         // A number right after a size would be read as a part of it.
         let before = &text[..p.range.start];
         let size = before.trim_end_matches(|c: char| c.is_ascii_digit());
-        if size.len() < before.len() && size.ends_with('&') {
+        let sized = size.len() < before.len() && size.ends_with('&');
+        // So would a sign and a number after a page number.
+        let paged = before.ends_with("&P") || before.ends_with("&p");
+        let open = before.len() - before.trim_end_matches('&').len();
+        if open % 2 == 1 {
+            // One that stands alone is no code, and must not become one.
+            text.insert(p.range.start, '&');
+        } else if sized || paged {
             text.insert(p.range.start, ' ');
         }
     }
     let guard = |at: &Insertion<'_>| -> Result<Cow<'static, str>, String> {
         let clean = |c: char| c < ' ' && c != '\n';
-        Ok(lines(at.text).replace(clean, " ").replace('&', "&&").into())
+        let t = lines(at.text).replace(clean, " ").replace('&', "&&");
+        Ok(patch::coded(&t).into_owned().into())
     };
     let filled = filler.text_guarded(&format!("x{text}"), path, &[], &|at| guard(at))?;
     let filled = filled
@@ -498,17 +506,8 @@ impl Work<'_, '_> {
         styles: &mut StyleBook,
     ) -> Result<usize, String> {
         let (found, formulas) = self.cells_to_fill(growths)?;
-        if let Some(first) = formulas.first() {
-            self.warn(
-                "/fill",
-                format!(
-                    "{} formula(s) hold two braces, such as that in {}; placeholders in formulas are not filled",
-                    formulas.len(),
-                    self.place(*first)
-                ),
-                Some("put the placeholder into a cell of its own and let the formula read it".into()),
-            );
-        }
+        self.tell_braces(&formulas, "/fill");
+        self.fill_labels(filler)?;
         let count = found.len();
         if count == 0 {
             return Ok(0);
@@ -530,6 +529,54 @@ impl Work<'_, '_> {
         }
         self.finish_filled(filled)?;
         Ok(count)
+    }
+
+    /// Says which formulas hold what looks like a placeholder.
+    pub(super) fn tell_braces(&mut self, formulas: &[Key], path: &str) {
+        let Some(first) = formulas.first() else {
+            return;
+        };
+        self.warn(
+            path,
+            format!(
+                "{} formula(s) hold two braces, such as that in {}; placeholders in formulas are not filled",
+                formulas.len(),
+                self.place(*first)
+            ),
+            Some("put the placeholder into a cell of its own and let the formula read it".into()),
+        );
+    }
+
+    /// Fills the texts in totals rows where the tables say them once more.
+    fn fill_labels(&mut self, filler: &mut Filler) -> Result<(), String> {
+        for ti in 0..self.book.tables.len() {
+            let part = self.book.tables[ti].part.clone();
+            let text = self.book.pkg.read_text(&part)?;
+            if !text.contains("totalsRowLabel") || !text.contains("{{") {
+                continue;
+            }
+            let path = format!("/fill/{}", esc(&self.book.tables[ti].name));
+            let out = patch::map_elements(&text, &mut |at| {
+                let label = attr(at.attrs, "totalsRowLabel")
+                    .filter(|l| at.name == "tableColumn" && l.contains("{{"));
+                let Some(label) = label else {
+                    return Change::default();
+                };
+                // What is wrong with it is said of the cell that shows it.
+                match in_text(filler, &unescape_x(&label), &path, &[]) {
+                    Ok(new) => Change::attr(
+                        "totalsRowLabel",
+                        patch::coded(&lines(&new)).replace('\n', "_x000a_"),
+                    ),
+                    Err(_) => Change::default(),
+                }
+            })
+            .map_err(|e| format!("the part {part} cannot be read: {e}"))?;
+            if let Some(out) = out {
+                self.book.pkg.write(&part, out.into_bytes());
+            }
+        }
+        Ok(())
     }
 
     /// Writes the texts that have joined the shared ones, and says what was
@@ -659,10 +706,13 @@ impl Work<'_, '_> {
             return Ok(());
         };
         let bad = |e: String| format!("the part {part} cannot be changed: {e}");
-        let end = text
-            .rfind("</")
-            .ok_or_else(|| bad("it does not end".into()))?;
-        let name = text[end + 2..].trim_end().trim_end_matches('>').trim_end();
+        let end = patch::after_last(text, 1, "si")
+            .map_err(|e| bad(e.to_string()))?
+            .ok_or_else(|| bad("it holds no texts".into()))?;
+        let tag = &text[text[..end].rfind('<').unwrap_or(end)..end];
+        let name = tag
+            .trim_start_matches(['<', '/'])
+            .trim_end_matches(['>', '/', ' ', '\t', '\r', '\n']);
         let prefix = &name[..name.len() - local(name).len()];
         let mut new: Vec<(usize, String)> = added.into_iter().map(|(x, i)| (i, x)).collect();
         new.sort_unstable();
