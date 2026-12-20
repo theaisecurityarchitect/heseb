@@ -242,6 +242,180 @@ fn filters_come_and_go() {
     assert_eq!(names.matches("_FilterDatabase").count(), 2);
 }
 
+/// The rows of a sheet that are hidden, by number.
+fn hidden(xml: &str) -> Vec<u32> {
+    let rows = xml.split("<row ").skip(1);
+    let rows = rows.filter(|r| r[..r.find('>').expect("an end")].contains("hidden=\"1\""));
+    let number = |r: &str| r[3..].split('"').next().and_then(|n| n.parse().ok());
+    rows.map(|r| number(r).expect("a number")).collect()
+}
+
+/// A list with sums of what is seen, and a table.
+fn listed() -> Vec<u8> {
+    let day = |d: &str| json!({ "date": d });
+    let book = json!({ "heseb": 1, "sheets": [
+        { "name": "L", "rows": [["Region", "Net", "Day"],
+            ["East", 1, day("2026-01-05")], ["West", 2, day("2026-01-06")],
+            ["North", 3, day("2026-02-05")], ["East", 4, day("2026-02-07")], [],
+            ["Seen", { "formula": "=SUBTOTAL(109,B2:B5)" }], ["Ten", { "formula": "=B7*10" }]],
+          "filter": { "range": "A1:C5", "columns": { "Region": { "only": ["West"] } } } },
+        { "name": "T", "tables": [{ "name": "Sales", "at": "A1",
+            "columns": ["Item", { "name": "Net", "total": "sum" }],
+            "rows": [["Desk", 5], ["Chair", 6], ["Desk", 7]] }] }
+    ] });
+    heseb::render(&book.to_string(), &Limits::default())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .xlsx
+}
+
+fn changed(xlsx: &[u8], change: Value) -> (Vec<u8>, BTreeMap<String, String>) {
+    let made = heseb::edit::edit(xlsx, &change.to_string(), &Limits::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(made.warnings.is_empty(), "{:?}", made.warnings);
+    let all = parts(&made.xlsx);
+    (made.xlsx, all)
+}
+
+#[test]
+fn filters_hide_what_does_not_pass() {
+    let one = json!({ "heseb": 1, "cells": { "L": { "B2": 100 } },
+        "tables": { "Sales": { "add": [["Desk", 50], ["Sofa", 60]],
+                               "filter": { "Item": { "only": ["Desk"] }, "Net": { "when": ">", "value": 5 } } } },
+        "layout": { "L": { "filter": { "range": "A1:C5", "columns": {
+            "Region": { "only": ["East"] }, "Day": { "when": "<", "value": { "date": "2026-02-01" } } } } } } });
+    let (xlsx, all) = changed(&listed(), one);
+    assert_eq!(hidden(&all[ONE]), [3, 4, 5]);
+    // What counts only what is seen is worked out again, and what reads it.
+    assert!(
+        all[ONE].contains("<v>100</v></c></row><row r=\"8\"") && all[ONE].contains("<v>1000</v>")
+    );
+    assert_eq!(hidden(&all[TWO]), [2, 3, 6]);
+    assert!(all[TWO].contains("<v>57</v>"), "{}", all[TWO]);
+    let table = &all["xl/tables/table1.xml"];
+    assert!(
+        table.contains("ref=\"A1:B6\"><filterColumn colId=\"0\"><filters><filter val=\"Desk\"/>"),
+        "{table}"
+    );
+    // Without the filters everything is seen.
+    let none = json!({ "heseb": 1, "layout": { "L": { "filter": false } }, "tables": { "Sales": { "filter": false } } });
+    let (_, all) = changed(&xlsx, none);
+    assert!(hidden(&all[ONE]).is_empty() && hidden(&all[TWO]).is_empty());
+    assert!(all[ONE].contains("<v>109</v>") && all[ONE].contains("<v>1090</v>"));
+    assert!(all[TWO].contains("<v>128</v>"));
+    assert!(
+        !all["xl/tables/table1.xml"].contains("autoFilter") && !all[ONE].contains("autoFilter")
+    );
+    // Days that are counted from 1904.
+    let early = altered(&listed(), |name, text| match name {
+        "xl/workbook.xml" => text.replacen("<workbookPr ", "<workbookPr date1904=\"1\" ", 1),
+        _ => text,
+    });
+    let day = json!({ "heseb": 1, "layout": { "L": { "filter": { "range": "A1:C5",
+        "columns": { "Day": { "when": ">=", "value": { "date": "2030-02-06" } } } } } } });
+    let (_, all) = changed(&early, day);
+    assert_eq!(hidden(&all[ONE]), [2, 3]);
+    assert!(all[ONE].contains("val=\"46058\""), "{}", all[ONE]);
+}
+
+#[test]
+fn filters_that_cannot_be_are_named_where_they_stand() {
+    let filter = |columns: Value| json!({ "range": "A1:C5", "columns": columns });
+    for (change, path, says) in [
+        (
+            json!({ "layout": { "L": { "filter": filter(json!({ "Regio": { "only": ["x"] } })) } } }),
+            "/layout/L/filter/columns/Regio",
+            "no column",
+        ),
+        (
+            json!({ "layout": { "L": { "filter": "x" } } }),
+            "/layout/L/filter",
+            "not a range",
+        ),
+        (
+            json!({ "tables": { "Sales": { "filter": { "Itm": { "only": ["x"] } } } } }),
+            "/tables/Sales/filter/Itm",
+            "no column",
+        ),
+        (
+            json!({ "tables": { "Sales": { "filter": { "Net": { "when": "about", "value": 1 } } } } }),
+            "/tables/Sales/filter/Net/when",
+            "not a condition",
+        ),
+        (
+            json!({ "tables": { "Sale": { "filter": true } } }),
+            "/tables/Sale",
+            "no table",
+        ),
+        (
+            json!({ "layout": { "L": { "filter": false, "tables": [{ "range": "A1:C5", "filter": { "X": { "only": [1] } } }] } } }),
+            "/layout/L/tables/0/filter/X",
+            "no column",
+        ),
+        (
+            json!({ "layout": { "L": { "filter": false, "tables": [{ "range": "A2:C5", "header": false, "filter": { "X": { "only": [1] } } }] } } }),
+            "/layout/L/tables/0/filter",
+            "without a header",
+        ),
+    ] {
+        let mut change = change;
+        change["heseb"] = 1.into();
+        match heseb::edit::edit(&listed(), &change.to_string(), &Limits::default()) {
+            Err(Error::Invalid(p)) => {
+                assert!(
+                    p[0].path == path && p[0].message.contains(says),
+                    "{path}: {p:?}"
+                );
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn tables_with_totals_and_without_a_header() {
+    let book = json!({ "heseb": 1, "sheets": [{ "name": "A", "rows": [["Item", "Net"], ["Desk", 5], ["Chair", 6],
+        ["Sum", { "formula": "=SUBTOTAL(109,B2:B3)" }], [], ["p", 1], ["q", 2], ["All", 3]] }] });
+    let host = heseb::render(&book.to_string(), &Limits::default())
+        .expect("written")
+        .xlsx;
+    let over = json!({ "heseb": 1, "layout": { "A": { "tables": [
+        { "range": "A1:B4", "name": "With", "totals": true },
+        { "range": "A6:B7", "name": "Bare", "header": false }] } } });
+    let (xlsx, all) = changed(&host, over);
+    let with = &all["xl/tables/table1.xml"];
+    assert!(
+        with.contains("ref=\"A1:B4\" totalsRowCount=\"1\""),
+        "{with}"
+    );
+    assert!(with.contains("<autoFilter ref=\"A1:B3\"/>"), "{with}");
+    assert!(
+        with.contains("totalsRowLabel=\"Sum\"/>")
+            && with.contains("<totalsRowFormula>SUBTOTAL(109,B2:B3)<"),
+        "{with}"
+    );
+    let bare = &all["xl/tables/table2.xml"];
+    assert!(
+        bare.contains("headerRowCount=\"0\"") && bare.contains("name=\"Column2\"/>"),
+        "{bare}"
+    );
+    assert!(!bare.contains("autoFilter"), "{bare}");
+    let (_, all) = changed(
+        &xlsx,
+        json!({ "heseb": 1, "tables": { "With": { "add": [["Sofa", 9]] } } }),
+    );
+    assert!(
+        all[ONE].contains("SUBTOTAL(109,B2:B4)</f><v>20</v>"),
+        "{}",
+        all[ONE]
+    );
+    let number = json!({ "heseb": 1, "layout": { "A": { "tables": [{ "range": "A6:B8", "header": false, "totals": true }] } } });
+    let Err(Error::Invalid(p)) = heseb::edit::edit(&host, &number.to_string(), &Limits::default())
+    else {
+        panic!("a number as a total");
+    };
+    assert!(p[0].message.contains("B8 in the totals row"), "{p:?}");
+}
+
 #[test]
 fn inspect_tells_the_layout() {
     let said = heseb::edit::inspect(&host(), &Limits::default()).expect("a workbook");
@@ -278,7 +452,7 @@ fn damaged_hosts_never_crash() {
     let change = json!({ "heseb": 1, "layout": {
         S: { "merge": ["A1:B1"], "unmerge": "D3", "tables": [{ "range": "A3:B5" }], "split": "B2", "zoom": 50,
              "tab_color": false, "protect": true, "print": { "area": "A1:B2", "header": { "left": "x" }, "fit": {} } },
-        "T": { "filter": "A1:B3", "freeze": false, "unmerge": true } } });
+        "T": { "filter": { "range": "A1:B3", "columns": { "a": { "only": [1] } } }, "freeze": false, "unmerge": true } } });
     let rounds = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok());
     let mut done = 0;
     for _ in 0..rounds.unwrap_or(300) {

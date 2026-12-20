@@ -172,7 +172,7 @@ impl Builder<'_> {
     /// its results are written into the plan.
     fn seen(&mut self, si: usize, row: u32, col: u32) -> Seen {
         let cell = self.sheets[si].cells.get(&(row, col));
-        let mut unknown = false;
+        let mut unknown = self.unknown.contains(&(si, row, col));
         let calculated = match cell.map(|c| &c.content) {
             None | Some(Content::Blank | Content::Formula(_)) => {
                 match self.eng.cell(si as u32, row, col) {

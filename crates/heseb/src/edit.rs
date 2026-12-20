@@ -38,7 +38,7 @@ use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
 use crate::formula::parse::{bound_names, parse_stored, parse_with};
 use crate::formula::settle::settled;
-use crate::model::DataSet;
+use crate::model::{DataSet, TableFilter};
 use crate::object;
 use crate::style::{FormatContext, StyleProps, StyleSheet};
 use crate::{Error, Handed, Limits, Problem, date};
@@ -46,6 +46,7 @@ use crate::{Error, Handed, Limits, Problem, date};
 mod add;
 mod drawn;
 mod fill;
+mod filters;
 mod graft;
 mod grow;
 mod insert;
@@ -182,6 +183,8 @@ object! {
         pub before: Option<RowPick>,
         /// Rows of data to take out, with the whole rows of the sheet: [2, "5:7", { "Item": "Chair" }].
         pub remove: Vec<RowPick>,
+        /// What the filter of the table shows, in place of what it showed: { "Region": { "only": ["East"] } }; true for buttons without conditions, false for none.
+        pub filter: Option<TableFilter>,
     }
 }
 
@@ -409,6 +412,10 @@ struct Work<'a, 'l> {
     rich: HashMap<Key, Rich>,
     /// The sheets that are copies.
     copied: Vec<usize>,
+    /// The rows that filters of sheets hid which are gone.
+    opened: Vec<(usize, Range)>,
+    /// The tables whose filter is set by the same change, in small letters.
+    refiltered: HashSet<String>,
     /// The styles of the instructions.
     named: StyleSheet,
     /// How named formats come out.
@@ -1885,7 +1892,9 @@ pub fn edit_with_files(
 ) -> Result<Edited, Error> {
     let (mut edit, words, named) = read_edit(json, data, limits)?;
     let pivots = pivots::Asked::of(&mut edit);
-    let last = pivots.is_empty();
+    let mut filters = filters::Asked::of(&edit);
+    let rest = pivots.rest();
+    let last = pivots.is_empty() && filters.is_empty();
     let first = run(
         xlsx,
         (edit, words, named),
@@ -1893,29 +1902,42 @@ pub fn edit_with_files(
         limits,
         &Step::First { last },
     )?;
-    let Ran { mut edited, tail } = first;
-    if last {
-        edited.warnings.extend(tail);
-        return Ok(edited);
+    let Ran {
+        mut edited,
+        mut tail,
+        opened,
+    } = first;
+    filters.opened = opened;
+    let mut steps = Vec::new();
+    if !filters.is_empty() {
+        steps.push(Step::Filters(filters));
     }
     // Pivot tables and slicers come last, over the finished cells.
-    let rest = (pivots.rest(), None, StyleSheet::default());
-    let then = run(&edited.xlsx, rest, files, limits, &Step::Pivots(pivots))?;
-    edited.xlsx = then.edited.xlsx;
-    edited.changed += then.edited.changed;
-    edited.recalculated += then.edited.recalculated;
-    edited.kept = then.edited.kept;
-    edited.left_to_excel = then.edited.left_to_excel;
-    edited.warnings.extend(then.edited.warnings);
-    edited.warnings.extend(then.tail);
+    if !pivots.is_empty() {
+        steps.push(Step::Pivots(pivots));
+    }
+    for step in steps {
+        let rest = (rest.clone(), None, StyleSheet::default());
+        let then = run(&edited.xlsx, rest, files, limits, &step)?;
+        edited.xlsx = then.edited.xlsx;
+        edited.changed += then.edited.changed;
+        edited.recalculated += then.edited.recalculated;
+        edited.kept = then.edited.kept;
+        edited.left_to_excel = then.edited.left_to_excel;
+        edited.warnings.extend(then.edited.warnings);
+        tail = then.tail;
+    }
+    edited.warnings.extend(tail);
     Ok(edited)
 }
 
 /// What is done at a time.
 enum Step {
-    /// Everything but pivot tables and slicers, and whether that is all.
+    /// Everything but the following, and whether that is all.
     First { last: bool },
-    /// Those.
+    /// Filters with conditions.
+    Filters(filters::Asked),
+    /// Pivot tables and slicers.
     Pivots(pivots::Asked),
 }
 
@@ -1923,6 +1945,8 @@ enum Step {
 struct Ran {
     edited: Edited,
     tail: Vec<Problem>,
+    /// The rows that filters hid which are gone.
+    opened: Vec<(usize, Range)>,
 }
 
 fn run(
@@ -1938,7 +1962,7 @@ fn run(
         edit.currency.as_deref(),
     );
     let mut bounds = read_limits(limits);
-    if matches!(step, Step::Pivots(_)) {
+    if !matches!(step, Step::First { .. }) {
         // The changes may have made it larger than a file that is given.
         let p = &mut bounds.package;
         p.file_bytes = p.file_bytes.max(xlsx.len());
@@ -1972,6 +1996,11 @@ fn run(
         fresh: BTreeSet::new(),
         rich: HashMap::new(),
         copied: Vec::new(),
+        opened: Vec::new(),
+        refiltered: (edit.tables.iter())
+            .filter(|t| t.1.filter.is_some())
+            .map(|t| t.0.trim().to_lowercase())
+            .collect(),
         named,
         fmt,
     };
@@ -2013,8 +2042,18 @@ fn run(
             }
             made
         }
-        Step::First { .. } => None,
+        _ => None,
     };
+    let mut filtered = (None, HashSet::new(), HashSet::new());
+    if let Step::Filters(asked) = step {
+        // Sums of what is seen are compared with the file as it was.
+        filtered.0 = w.has_formulas().then(|| w.earlier(&[]));
+        let done = w.filter_rows(asked, &edit, &mut style_book);
+        (filtered.1, filtered.2) = done.map_err(Error::Input)?;
+        if !w.problems.is_empty() {
+            return Err(Error::Invalid(w.problems));
+        }
+    }
 
     let mut filler = None;
     if let Some(words) = &words {
@@ -2036,7 +2075,7 @@ fn run(
             w.copied = s.copied;
             (s.earlier, s.stirred, s.broken)
         }
-        None => (None, HashSet::new(), Vec::new()),
+        None => (filtered.0, filtered.1, Vec::new()),
     };
 
     let cleared = w.unpivot(&edit).map_err(Error::Input)?;
@@ -2057,7 +2096,8 @@ fn run(
 
     // ----- looks -----
     w.dress_links(&mut edit);
-    let dressed = (w.dress(&edit, &mut style_book, &mut earlier)).map_err(Error::Input)?;
+    let mut dressed = (w.dress(&edit, &mut style_book, &mut earlier)).map_err(Error::Input)?;
+    dressed.sheets.extend(filtered.2);
     stirred.extend(dressed.stirred.iter().copied());
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
@@ -3070,7 +3110,11 @@ fn run(
         kept,
         left_to_excel: left.len(),
     };
-    Ok(Ran { edited, tail })
+    Ok(Ran {
+        edited,
+        tail,
+        opened: w.opened,
+    })
 }
 
 /// The cells a defined name stands for, if it names some and nothing else.

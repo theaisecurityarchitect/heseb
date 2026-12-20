@@ -1165,6 +1165,12 @@ impl Work<'_, '_> {
     /// The formulas whose result hangs on the sheets as such. `order` says
     /// that there are others now, or in another order.
     fn asking(&self, order: bool) -> HashSet<Key> {
+        self.formulas_with(&ASKING, order)
+    }
+
+    /// The formulas that hold one of some words, and with `order` those over
+    /// several sheets.
+    pub(super) fn formulas_with(&self, words: &[&str], order: bool) -> HashSet<Key> {
         let mut out = HashSet::new();
         for (si, sheet) in self.sheets.iter().enumerate() {
             let Some(sheet) = sheet else {
@@ -1177,7 +1183,7 @@ impl Work<'_, '_> {
                 };
                 let asks = |t: &str| {
                     let up = t.to_ascii_uppercase();
-                    ASKING.iter().any(|a| up.contains(a))
+                    words.iter().any(|a| up.contains(a))
                         || order
                             && t.contains(':')
                             && t.contains('!')

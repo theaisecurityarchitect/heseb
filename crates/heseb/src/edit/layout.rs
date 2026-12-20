@@ -21,7 +21,7 @@ use crate::color::Color;
 use crate::decode::{Cx, Decode, Defs};
 use crate::files::Files;
 use crate::formula::Value;
-use crate::model::{Freeze, Margins, Print, ProtectSpec, Sheet, Workbook};
+use crate::model::{FilterSpec, Freeze, Margins, Print, ProtectSpec, Sheet, TableFilter, Workbook};
 use crate::object;
 use crate::package::{Package, PackageLimits};
 use crate::xml::{XmlError, attr, escape_attr, escape_text};
@@ -94,12 +94,16 @@ impl Decode for EditPrint {
 object! {
     /// A table laid over cells that are there. The cells keep their content and looks.
     pub struct EditTableOver {
-        /// All its cells with the header row, such as "A1:D20". The names of the columns are the texts of the header.
+        /// All its cells with the header row and, if it has one, the totals row, such as "A1:D20". The names of the columns are the texts of the header.
         pub range: String,
         /// The name, used in formulas: Sales[Amount]. By default Table1, Table2 and so on.
         pub name: Option<String>,
         /// The look: "light1" to "light21", "medium1" to "medium28", "dark1" to "dark11", or "none".
         pub style: Option<String>,
+        /// Whether the first row is a header. Without one the columns are called Column1, Column2 and so on, and there are no filter buttons.
+        pub header: bool = true,
+        /// Whether the last row holds totals: texts and formulas such as "=SUBTOTAL(109,B2:B19)".
+        pub totals: bool,
         /// Whether rows are striped.
         pub banded_rows: bool = true,
         /// Whether columns are striped.
@@ -108,8 +112,8 @@ object! {
         pub first_column: bool,
         /// Whether the last column stands out.
         pub last_column: bool,
-        /// Whether the header has filter buttons.
-        pub filter: bool = true,
+        /// Whether the header has filter buttons (it has by default), or what is shown by column: { "Region": { "only": ["East"] } }.
+        pub filter: TableFilter,
     }
     required(range)
 }
@@ -139,8 +143,8 @@ object! {
         pub tab_color: Option<OrNot<Color>>,
         /// The protection of the sheet, or false to take it off.
         pub protect: Option<ProtectSpec>,
-        /// Buttons to filter a range with its header row, such as "A1:F20", or false to take them away.
-        pub filter: Option<OrNot<String>>,
+        /// Buttons to filter a range with its header row, such as "A1:F20", or an object with conditions: { "range": "A1:F20", "columns": { "Region": { "only": ["East"] } } }; false to take them away.
+        pub filter: Option<OrNot<FilterSpec>>,
         /// How the sheet is printed.
         pub print: Option<EditPrint>,
     }
@@ -229,7 +233,7 @@ fn child(xml: &str, parent: &str, name: &str, new: Option<&str>, front: bool) ->
 }
 
 /// Puts an element right under the outermost one in place of the old one.
-fn whole(xml: &str, name: &str, new: Option<&str>) -> Said<String> {
+pub(super) fn whole(xml: &str, name: &str, new: Option<&str>) -> Said<String> {
     let t = tops(xml)?;
     let mut swaps: Vec<_> = (t.all.iter())
         .filter(|c| c.name == name)
@@ -585,7 +589,27 @@ impl Work<'_, '_> {
                 xml = whole(&xml, "sheetProtection", piece).map_err(bad)?;
             }
             if let Some(filter) = &ask.filter {
-                let range = filter.0.as_ref().and_then(|f| Range::parse(f.trim()));
+                let range = filter
+                    .0
+                    .as_ref()
+                    .and_then(|f| Range::parse(f.0.range.trim()));
+                if range.is_none()
+                    && let Some(f) = &filter.0
+                {
+                    let message = format!("\"{}\" is not a range", ellipsis(&f.0.range, 60));
+                    let hint = "write the range with its header row, such as \"A1:F20\"";
+                    self.err(&format!("{path}/filter"), message, Some(hint.into()));
+                    continue;
+                }
+                // What the old one hid is seen again.
+                let old = {
+                    let t = tops(&xml).map_err(bad)?;
+                    let f = t.find("autoFilter");
+                    let f = f.filter(|f| xml[f.all.clone()].contains("filterColumn"));
+                    let r = f.and_then(|f| attr(f.attrs, "ref"));
+                    r.and_then(|r| Range::parse(r.trim()))
+                };
+                self.opened.extend(old.map(|r| (si, r)));
                 let piece = range.map(|r| format!("<autoFilter ref=\"{}\"/>", plain(r)));
                 xml = whole(&xml, "autoFilter", piece.as_deref()).map_err(bad)?;
                 // The order the old filter had brought about.
@@ -986,13 +1010,17 @@ impl Work<'_, '_> {
         for (i, t) in ask.tables.iter().enumerate() {
             let at = format!("{path}/tables/{i}");
             let r = Range::parse(t.range.trim());
-            let Some(r) = r.filter(|r| r.rows() >= 2 && r.rows() < MAX_ROWS && r.cols() < MAX_COLS)
+            let extra = u32::from(t.header) + u32::from(t.totals);
+            let Some(r) =
+                r.filter(|r| r.rows() > extra && r.rows() < MAX_ROWS && r.cols() < MAX_COLS)
             else {
                 self.err(
                     &format!("{at}/range"),
                     format!(
-                        "\"{}\" is not a range with a header row and a row of data",
-                        t.range
+                        "\"{}\" is not a range with {}a row of data{}",
+                        t.range,
+                        if t.header { "a header row and " } else { "" },
+                        if t.totals { " above the totals" } else { "" }
                     ),
                     Some("write all cells of the table, such as \"A1:D20\"".into()),
                 );
@@ -1060,7 +1088,15 @@ impl Work<'_, '_> {
             let mut seen: HashSet<String> = HashSet::new();
             let header = sheet.rows_in(Range { r2: r.r1, ..r }).first();
             let cells = header.map_or(&[][..], |x| sheet.cells_in(x, r.c1, r.c2));
-            for col in r.c1..=r.c2 {
+            if !t.header {
+                if matches!(t.filter, TableFilter::Columns(_)) {
+                    let message = "a table without a header has no buttons to filter with";
+                    self.err(&format!("{at}/filter"), message, None);
+                    continue;
+                }
+                columns.extend((1..=r.cols()).map(|n| format!("Column{n}")));
+            }
+            for col in (r.c1..=r.c2).filter(|_| t.header) {
                 let cell = cells.iter().find(|c| c.col == col);
                 let place = plain(Range::cell(crate::addr::CellRef::new(r.r1, col)));
                 let text = match cell {
@@ -1093,15 +1129,53 @@ impl Work<'_, '_> {
             if !self.problems.is_empty() {
                 continue;
             }
+            // What the totals row says has to stand in the table as well.
+            let mut totals: Vec<String> = vec![String::new(); columns.len()];
+            let last = sheet.rows_in(Range { r1: r.r2, ..r }).first();
+            let last = last.filter(|_| t.totals);
+            for c in last.map_or(&[][..], |x| sheet.cells_in(x, r.c1, r.c2)) {
+                let place = plain(Range::cell(crate::addr::CellRef::new(c.row, c.col)));
+                let said = match &c.formula {
+                    Some(f) => match &f.kind {
+                        FormulaKind::Normal => Some(format!(
+                            " totalsRowFunction=\"custom\"><totalsRowFormula>{}</totalsRowFormula></tableColumn>",
+                            escape_text(&f.text)
+                        )),
+                        _ => None,
+                    },
+                    None => match self.cached(sheet, c) {
+                        Value::Empty => Some(String::new()),
+                        Value::Text(s) if s.encode_utf16().count() <= 255 => {
+                            let s = coded(&s).replace('\n', "_x000a_");
+                            Some(format!(" totalsRowLabel=\"{}\"/>", escape_attr(&s)))
+                        }
+                        _ => None,
+                    },
+                };
+                match said {
+                    Some(s) => totals[(c.col - r.c1) as usize] = s,
+                    None => {
+                        let message = format!(
+                            "{place} in the totals row holds neither a text nor a formula of its own"
+                        );
+                        let hint = "write a formula such as \"=SUBTOTAL(109,B2:B19)\" there, or leave \"totals\" out";
+                        self.err(&format!("{at}/totals"), message, Some(hint.into()));
+                        break;
+                    }
+                }
+            }
+            if !self.problems.is_empty() {
+                continue;
+            }
             id += 1;
-            let part = self.table_part(&name, id, r, t, style.as_deref(), &columns)?;
+            let part = self.table_part(&name, id, r, t, style.as_deref(), &columns, &totals)?;
             links.push((format!("{RELATION}/table"), part.clone(), false));
             self.book.tables.push(crate::book::BookTable {
                 name,
                 sheet: si,
                 range: r,
-                header: true,
-                totals: false,
+                header: t.header,
+                totals: t.totals,
                 columns,
                 calculated: Vec::new(),
                 filter: None,
@@ -1145,6 +1219,7 @@ impl Work<'_, '_> {
         t: &EditTableOver,
         style: Option<&str>,
         columns: &[String],
+        totals: &[String],
     ) -> Result<String, String> {
         let mut n = id;
         let part = loop {
@@ -1157,24 +1232,42 @@ impl Work<'_, '_> {
         };
         let at = plain(r);
         let filter = match t.filter {
-            true => format!("<autoFilter ref=\"{at}\"/>"),
-            false => String::new(),
+            _ if !t.header => String::new(),
+            TableFilter::Off => String::new(),
+            _ => {
+                let data = Range {
+                    r2: r.r2 - u32::from(t.totals),
+                    ..r
+                };
+                format!("<autoFilter ref=\"{}\"/>", plain(data))
+            }
         };
-        let all: String = (columns.iter().enumerate())
-            .map(|(i, c)| {
+        let all: String = (columns.iter().zip(totals).enumerate())
+            .map(|(i, (c, total))| {
                 let c = coded(c).replace('\n', "_x000a_");
                 format!(
-                    "<tableColumn id=\"{}\" name=\"{}\"/>",
+                    "<tableColumn id=\"{}\" name=\"{}\"{}",
                     i + 1,
-                    escape_attr(&c)
+                    escape_attr(&c),
+                    if total.is_empty() { "/>" } else { total }
                 )
             })
             .collect();
         let look = style.map_or(String::new(), |s| format!(" name=\"{}\"", escape_attr(s)));
         let flag = |b: bool| u8::from(b);
+        let head = if t.header {
+            ""
+        } else {
+            " headerRowCount=\"0\""
+        };
+        let foot = if t.totals {
+            "totalsRowCount=\"1\""
+        } else {
+            "totalsRowShown=\"0\""
+        };
         let name = escape_attr(name);
         let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"{MAIN}\" id=\"{id}\" name=\"{name}\" displayName=\"{name}\" ref=\"{at}\" totalsRowShown=\"0\">{filter}<tableColumns count=\"{}\">{all}</tableColumns><tableStyleInfo{look} showFirstColumn=\"{}\" showLastColumn=\"{}\" showRowStripes=\"{}\" showColumnStripes=\"{}\"/></table>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<table xmlns=\"{MAIN}\" id=\"{id}\" name=\"{name}\" displayName=\"{name}\" ref=\"{at}\"{head} {foot}>{filter}<tableColumns count=\"{}\">{all}</tableColumns><tableStyleInfo{look} showFirstColumn=\"{}\" showLastColumn=\"{}\" showRowStripes=\"{}\" showColumnStripes=\"{}\"/></table>",
             columns.len(),
             flag(t.first_column),
             flag(t.last_column),

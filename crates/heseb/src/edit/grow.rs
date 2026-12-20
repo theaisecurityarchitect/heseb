@@ -1457,11 +1457,13 @@ impl Work<'_, '_> {
                     None,
                 );
             }
-            if self.book.tables[g.table].filter.is_some() {
+            if self.book.tables[g.table].filter.is_some()
+                && !self.refiltered.contains(&table.to_lowercase())
+            {
                 self.warn(
                     &g.path,
                     format!("the table \"{table}\" is filtered; the new rows are shown whatever they hold"),
-                    Some("apply the filter again in Excel".into()),
+                    Some("set the filter again with \"filter\" of the table in the same change".into()),
                 );
             }
         }

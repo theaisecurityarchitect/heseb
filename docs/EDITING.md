@@ -215,6 +215,14 @@ The columns of the data go to those of the table with the same name; `fields`
 says where the names differ. A warning names the columns that get nothing.
 Columns the table does not have are left out without a word.
 
+`filter` says what the filter of the table shows, in place of what it showed:
+`{ "Region": { "only": ["East"] } }`, with the conditions
+[FORMAT.md](FORMAT.md#filters) has; `true` stands for buttons without
+conditions, `false` for none. Filters are set once everything else is done, so
+they see the new rows and the new results. Rows that do not pass are hidden,
+the others are shown, and sums of what is seen, such as `SUBTOTAL`, are worked
+out again.
+
 - The rows go below the last row of data. Rows at the end of the table that
   hold nothing but formulas are filled first, so a template may have a table
   with one empty row.
@@ -425,11 +433,11 @@ last, after `add`; the places are those of the finished sheet.
 | Property | Meaning |
 | --- | --- |
 | `merge`, `unmerge` | Cells to merge; merged cells to take apart (`true` for all, or those that touch the cells named). Only the first cell of merged ones may hold something. |
-| `tables` | Tables laid over cells that are there: `range` with its header row, and, if wanted, `name`, `style`, `filter`, `banded_rows`, `banded_columns`, `first_column`, `last_column`. The cells keep their content and looks. The header has a text of its own for every column. A table without a header or with a totals row cannot be made this way. |
+| `tables` | Tables laid over cells that are there: `range` with its header row, and, if wanted, `name`, `style`, `filter`, `banded_rows`, `banded_columns`, `first_column`, `last_column`. The cells keep their content and looks. The header has a text of its own for every column. `totals` says that the last row holds totals, texts or formulas; `"header": false` that there is no header, and the columns are then called `Column1`, `Column2` and so on. `filter` takes conditions as well. |
 | `freeze`, `split` | As in [FORMAT.md](FORMAT.md); `false` for neither. |
 | `zoom`, `gridlines`, `show_zeros`, `right_to_left` | The view. |
 | `tab_color`, `protect` | The colour of the tab and the protection; `false` takes them away. |
-| `filter` | Buttons over a range with its header row, such as `"A3:D20"`, or `false`. Conditions that hide rows are not set here. |
+| `filter` | Buttons over a range with its header row, such as `"A3:D20"`, or `false`; with conditions as for new sheets: `{ "range": "A3:D20", "columns": { "Region": { "only": ["East"] } } }`, see [Filters](FORMAT.md#filters). |
 | `print` | Every word of `print` in FORMAT.md. `false` takes away `area`, `repeat_rows`, `repeat_columns`, `fit`, `scale`, `header` and `footer`. |
 
 Formulas can name a new table from the next change on.

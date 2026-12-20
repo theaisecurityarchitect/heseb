@@ -90,6 +90,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Rows taken out of tables and sheets, and put in between others
 - [x] Looks of cells and columns, widths and heights of an existing XLSX changed
 - [x] Charts, pictures, boxes, shapes, rules, small charts, notes, comments and links added to sheets of an existing XLSX and taken out of them (opened in Excel)
+- [x] Filters with conditions set on sheets and tables of an existing XLSX, with the rows they hide and the sums of what is seen; tables with totals or without a header laid over cells (compared with Excel)
 - [x] Pivot tables and slicers added to sheets of an existing XLSX, slicers also for the pivot tables it has, and both taken out (opened in Excel)
 - [x] Sheets of an existing XLSX laid out anew: merged cells, tables over cells, view, tab colour, protection, filter buttons, print (opened in Excel)
 - [x] What stands below a table moved down when it grows

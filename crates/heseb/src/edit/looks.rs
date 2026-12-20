@@ -367,8 +367,45 @@ fn heights(sheet: &SheetIndex, new: &BTreeMap<u32, f64>) -> Vec<((usize, usize),
     out
 }
 
+/// The rows of a sheet that are hidden from now on, or shown, in rising
+/// order: what stands in place of which bytes.
+pub(super) fn hidden_rows(
+    sheet: &SheetIndex,
+    new: &[(u32, bool)],
+) -> Vec<((usize, usize), String)> {
+    let p = &sheet.prefix;
+    let row = |r: u32| format!("<{p}row r=\"{}\" hidden=\"1\"/>", r + 1);
+    let mut out = Vec::new();
+    let end = match sheet.data {
+        SheetData::Open(_, b) => b as usize,
+        // Without rows there are none to hide.
+        SheetData::Empty(..) => return out,
+    };
+    let mut i = 0;
+    for &(r, hide) in new {
+        while sheet.rows.get(i).is_some_and(|x| x.row < r) {
+            i += 1;
+        }
+        match sheet.rows.get(i) {
+            Some(x) if x.row == r => {
+                let mut tag = String::new();
+                copy_attrs(&mut tag, sheet.slice(x.attrs), &["hidden", "r"]);
+                let says = if hide { " hidden=\"1\"" } else { "" };
+                let tag = format!(" r=\"{}\"{tag}{says}", r + 1);
+                out.push(((x.attrs.0 as usize, x.attrs.1 as usize), tag));
+            }
+            next if hide => {
+                let at = next.map_or(end, |x| x.span.0 as usize);
+                out.push(((at, at), row(r)));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A text with pieces of it exchanged. They stand in rising order.
-fn spliced(text: &str, parts: &[((usize, usize), String)]) -> String {
+pub(super) fn spliced(text: &str, parts: &[((usize, usize), String)]) -> String {
     let more: usize = parts.iter().map(|p| p.1.len()).sum();
     let mut out = String::with_capacity(text.len() + more);
     let mut pos = 0;
@@ -587,7 +624,7 @@ impl Work<'_, '_> {
     }
 
     /// Puts a changed sheet into the workbook and reads it again.
-    fn again(&mut self, si: usize, text: String) -> Result<(), String> {
+    pub(super) fn again(&mut self, si: usize, text: String) -> Result<(), String> {
         let cells = self.sheets[si].as_ref().map_or(0, |s| s.cells.len());
         let part = self.book.sheets[si].part.clone();
         self.book.pkg.write(&part, text.into_bytes());
