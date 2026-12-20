@@ -414,6 +414,8 @@ struct Work<'a, 'l> {
     copied: Vec<usize>,
     /// The rows that filters of sheets hid which are gone.
     opened: Vec<(usize, Range)>,
+    /// The slicers of copied sheets, to be made anew for the copies.
+    slicers_again: Vec<(String, crate::model::Slicer)>,
     /// The tables whose filter is set by the same change, in small letters.
     refiltered: HashSet<String>,
     /// The styles of the instructions.
@@ -1892,6 +1894,10 @@ pub fn edit_with_files(
 ) -> Result<Edited, Error> {
     let (mut edit, words, named) = read_edit(json, data, limits)?;
     let pivots = pivots::Asked::of(&mut edit);
+    let whole = Edit {
+        remove: edit.remove.clone(),
+        ..pivots.rest()
+    };
     let mut filters = filters::Asked::of(&edit);
     let rest = pivots.rest();
     let last = pivots.is_empty() && filters.is_empty();
@@ -1906,9 +1912,18 @@ pub fn edit_with_files(
         mut edited,
         mut tail,
         opened,
+        slicers,
     } = first;
     filters.opened = opened;
     let mut steps = Vec::new();
+    let mut copies = Vec::new();
+    if !slicers.is_empty() {
+        let all = pivots::Asked::copies(&whole, slicers);
+        if !all.is_empty() {
+            copies = all.singly();
+            steps.push(Step::Pivots(all));
+        }
+    }
     if !filters.is_empty() {
         steps.push(Step::Filters(filters));
     }
@@ -1916,9 +1931,40 @@ pub fn edit_with_files(
     if !pivots.is_empty() {
         steps.push(Step::Pivots(pivots));
     }
-    for step in steps {
+    let copied = !copies.is_empty();
+    let mut queue: std::collections::VecDeque<(Step, Option<String>)> =
+        steps.into_iter().map(|s| (s, None)).collect();
+    if copied && let Some(first) = queue.front_mut() {
+        first.1 = Some(String::new());
+    }
+    while let Some((step, copy)) = queue.pop_front() {
         let rest = (rest.clone(), None, StyleSheet::default());
-        let then = run(&edited.xlsx, rest, files, limits, &step)?;
+        let then = match (run(&edited.xlsx, rest, files, limits, &step), copy) {
+            (Err(Error::Invalid(p)), Some(name)) => {
+                if name.is_empty() && copies.len() > 1 {
+                    // One of them cannot be made: the others can.
+                    for c in std::mem::take(&mut copies).into_iter().rev() {
+                        let name = c.named();
+                        queue.push_front((Step::Pivots(c), Some(name)));
+                    }
+                    continue;
+                }
+                let name = match copies.first() {
+                    Some(c) if name.is_empty() => c.named(),
+                    _ => name,
+                };
+                let why = p.first().map_or("", |p| p.message.as_str());
+                edited.warnings.push(Problem {
+                    path: "/sheets".into(),
+                    message: format!(
+                        "the slicer for {name} is not on the copy of its sheet: {why}"
+                    ),
+                    hint: Some("insert it there in Excel".into()),
+                });
+                continue;
+            }
+            (then, _) => then?,
+        };
         edited.xlsx = then.edited.xlsx;
         edited.changed += then.edited.changed;
         edited.recalculated += then.edited.recalculated;
@@ -1947,6 +1993,8 @@ struct Ran {
     tail: Vec<Problem>,
     /// The rows that filters hid which are gone.
     opened: Vec<(usize, Range)>,
+    /// The slicers of copied sheets.
+    slicers: Vec<(String, crate::model::Slicer)>,
 }
 
 fn run(
@@ -1997,6 +2045,7 @@ fn run(
         rich: HashMap::new(),
         copied: Vec::new(),
         opened: Vec::new(),
+        slicers_again: Vec::new(),
         refiltered: (edit.tables.iter())
             .filter(|t| t.1.filter.is_some())
             .map(|t| t.0.trim().to_lowercase())
@@ -3114,6 +3163,7 @@ fn run(
         edited,
         tail,
         opened: w.opened,
+        slicers: w.slicers_again,
     })
 }
 

@@ -524,6 +524,7 @@ struct Copier<'p, 'a> {
     made: BTreeMap<String, String>,
     bytes: &'p mut usize,
     slicers: usize,
+    timelines: usize,
 }
 
 impl Copier<'_, '_> {
@@ -573,6 +574,7 @@ impl Copier<'_, '_> {
             let kind = attr(at.attrs, "Type").unwrap_or_default();
             if matches!(kind_of(&kind), "slicer" | "timeline") {
                 slicers += 1;
+                self.timelines += usize::from(kind_of(&kind) == "timeline");
                 return Change::gone();
             }
             let id = attr(at.attrs, "Id").unwrap_or_default();
@@ -889,7 +891,27 @@ impl Work<'_, '_> {
         let mut bytes = 0usize;
         let mut parts: Vec<String> = Vec::new();
         let mut made: Vec<BTreeMap<String, String>> = Vec::new();
-        let mut slicers = 0usize;
+        let (mut slicers, mut timelines) = (0usize, 0usize);
+        let mut again: Vec<(usize, crate::model::Slicer)> = Vec::new();
+        let copies: Vec<(usize, usize)> = (plan.iter().enumerate())
+            .filter_map(|(i, e)| Some((i, e.from.filter(|_| e.copy)?)))
+            .collect();
+        for (i, from) in copies {
+            let all = self.slicers_said(from)?;
+            for (mut s, on) in all {
+                // The sheet of the pivot tables as it is called afterwards.
+                let on = on.and_then(|o| plan.iter().find(|e| e.from == Some(o) && !e.copy));
+                if let Some(e) = on {
+                    for p in &mut s.pivot.0 {
+                        *p = format!("{}!{p}", crate::addr::quote_sheet(&e.name));
+                    }
+                }
+                again.push((i, s));
+            }
+            if again.len() > super::slicers::MAX_COPIED {
+                return Err("the copies of the sheets would have too many slicers".into());
+            }
+        }
         for e in &plan {
             match e.from {
                 Some(i) if e.copy => {
@@ -900,12 +922,14 @@ impl Work<'_, '_> {
                         made: BTreeMap::new(),
                         bytes: &mut bytes,
                         slicers: 0,
+                        timelines: 0,
                     };
                     let name = &before[i].name;
                     let new = c
                         .copy(&part, 0)
                         .map_err(|e| format!("the sheet \"{name}\" cannot be copied: {e}"))?;
                     slicers += c.slicers;
+                    timelines += c.timelines;
                     made.push(c.made);
                     parts.push(new);
                 }
@@ -926,14 +950,22 @@ impl Work<'_, '_> {
                 }
             }
         }
-        if slicers > 0 {
+        if timelines > 0 {
             self.warn(
                 "/sheets",
-                "slicers and timelines are not copied with their sheet",
-                Some("filter the copy by the buttons of its tables".into()),
+                "timelines are not copied with their sheet",
+                Some("insert them into the copy in Excel".into()),
             );
         }
         let tables = self.new_tables(&plan, &made)?;
+        for (i, mut s) in again {
+            if let Some(t) = &mut s.table
+                && let Some(new) = tables[i].get(&t.to_lowercase())
+            {
+                t.clone_from(new);
+            }
+            self.slicers_again.push((plan[i].name.clone(), s));
+        }
         self.tidy_copies(&plan, &parts, &made, slicers > 0)?;
         let dead = self.drop_slicers(&plan, &gone)?;
 

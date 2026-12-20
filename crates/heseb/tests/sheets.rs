@@ -268,14 +268,33 @@ fn slicers_stay_with_their_sheet() {
         &file,
         &json!({ "heseb": 1, "sheets": [{ "copy": "Data", "as": "D2" }] }),
     );
-    assert_eq!(count(&out.xlsx, "slicerCaches/"), 2);
-    assert_eq!(
-        parts(&out.xlsx)["xl/drawings/drawing3.xml"]
-            .matches("slicer")
-            .count(),
-        0
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(count(&out.xlsx, "slicerCaches/"), 3);
+    let p = parts(&out.xlsx);
+    let caches: String = (p.iter().filter(|(n, _)| n.contains("slicerCaches/")))
+        .map(|(_, t)| t.as_str())
+        .collect();
+    // Each filters the table of its sheet.
+    for id in 1..=2 {
+        let says = format!("tableId=\"{id}\" column=\"1\"");
+        assert_eq!(caches.matches(&says).count(), 1, "{caches}");
+    }
+    // The one of a pivot table on the copied sheet, and on another.
+    let out = done(
+        &file,
+        &json!({ "heseb": 1, "sheets": [{ "copy": "P", "as": "It's" }] }),
     );
-    assert!(out.warnings.iter().any(|w| w.message.contains("slicers")));
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert_eq!(count(&out.xlsx, "slicerCaches/"), 3);
+    let more = json!({ "heseb": 1, "add": { "Other": { "slicers": [{ "pivot": "'It''s'!Piv", "column": "Amount", "at": "B2" }] } } });
+    let again = done(&out.xlsx, &more);
+    assert_eq!(count(&again.xlsx, "slicerCaches/"), 4);
+    // None is wanted on the copy.
+    let out = done(
+        &file,
+        &json!({ "heseb": 1, "sheets": [{ "copy": "P", "as": "P2" }], "remove": { "P2": { "slicers": true } } }),
+    );
+    assert_eq!(count(&out.xlsx, "slicerCaches/"), 2);
 }
 
 #[test]

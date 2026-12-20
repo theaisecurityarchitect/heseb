@@ -26,7 +26,7 @@ use crate::style::StyleProps;
 use crate::xml::{XmlError, attr, attr_local, escape_attr};
 
 /// The pivot tables and slicers to add, by the sheet that gets them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Asked {
     sheets: BTreeMap<String, (Vec<Pivot>, Vec<Slicer>)>,
     lang: Option<String>,
@@ -57,6 +57,45 @@ impl Asked {
         out
     }
 
+    /// The slicers of copied sheets, which are made anew for the copies.
+    pub(super) fn copies(edit: &Edit, all: Vec<(String, Slicer)>) -> Self {
+        let mut out = Self::of(&mut Edit {
+            lang: edit.lang.clone(),
+            region: edit.region.clone(),
+            currency: edit.currency.clone(),
+            now: edit.now.clone(),
+            ..Edit::default()
+        });
+        for (sheet, s) in all {
+            let gone = edit.remove.get(&sheet).map(|r| &r.slicers);
+            if gone != Some(&super::Which::All) {
+                out.sheets.entry(sheet).or_default().1.push(s);
+            }
+        }
+        out
+    }
+
+    /// Each of them by itself.
+    pub(super) fn singly(&self) -> Vec<Self> {
+        let each = self.sheets.iter();
+        let each = each.flat_map(|(n, (_, l))| l.iter().map(move |s| (n, s)));
+        each.map(|(name, s)| Self {
+            sheets: BTreeMap::from([(name.clone(), (Vec::new(), vec![s.clone()]))]),
+            ..self.clone()
+        })
+        .collect()
+    }
+
+    /// What its slicers are for, for a message.
+    pub(super) fn named(&self) -> String {
+        let all = self
+            .sheets
+            .iter()
+            .flat_map(|(n, (_, l))| l.iter().map(move |s| (n, s)));
+        let all = all.map(|(n, s)| format!("\"{}\" on \"{n}\"", s.column));
+        all.collect::<Vec<_>>().join(", ")
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.sheets.is_empty()
     }
@@ -83,19 +122,19 @@ pub(super) struct Made {
 }
 
 /// What the slicers of a workbook remember.
-struct OldCache {
-    name: String,
+pub(super) struct OldCache {
+    pub(super) name: String,
     /// The number of the table and that of its column.
-    table: Option<(u32, u32)>,
+    pub(super) table: Option<(u32, u32)>,
     /// The header of the column, and the pivot tables.
-    column: String,
-    pivots: Vec<(u32, String)>,
+    pub(super) column: String,
+    pub(super) pivots: Vec<(u32, String)>,
 }
 
 /// The number of a table in the file, and those of its columns.
-struct TableIds {
-    id: u32,
-    columns: Vec<u32>,
+pub(super) struct TableIds {
+    pub(super) id: u32,
+    pub(super) columns: Vec<u32>,
     filter: bool,
 }
 
@@ -104,7 +143,7 @@ pub(super) fn number(attrs: &str, name: &str) -> Option<u32> {
 }
 
 impl Work<'_, '_> {
-    fn table_ids(&mut self, part: &str) -> Result<TableIds, String> {
+    pub(super) fn table_ids(&mut self, part: &str) -> Result<TableIds, String> {
         let text = self.book.pkg.read_text(part)?;
         let mut out = TableIds {
             id: 0,
@@ -148,7 +187,7 @@ impl Work<'_, '_> {
     }
 
     /// What slicers of the workbook remember.
-    fn old_caches(&mut self) -> Result<Vec<OldCache>, String> {
+    pub(super) fn old_caches(&mut self) -> Result<Vec<OldCache>, String> {
         let book = self.book.workbook_part.clone();
         let mut out = Vec::new();
         for r in rels(&mut self.book.pkg, &book)? {

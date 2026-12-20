@@ -11,14 +11,14 @@ use super::patch::{self, Change, set_attributes};
 use super::pivots::number;
 use super::styles::StyleBook;
 use super::{Work, esc};
-use crate::addr::Range;
+use crate::addr::{CellRef, Range};
 use crate::build::{Content, PivotLabel, SlicerOf};
 use crate::date::{FROM_1904, parse_iso};
 use crate::decode::suggest;
 use crate::formula::Value;
 use crate::formula::ast::ErrKind;
 use crate::formula::functions::pivot::Label;
-use crate::model::Workbook;
+use crate::model::{Slicer, SlicerTitle, Workbook};
 use crate::numfmt;
 use crate::xml::{XmlError, attr};
 
@@ -36,6 +36,8 @@ pub(super) struct OldPivot {
 
 /// The most labels of a field with a slicer.
 const MAX_LABELS: usize = 100_000;
+/// The most slicers that are copied with their sheets.
+pub(super) const MAX_COPIED: usize = 1000;
 
 /// A label, so that those Excel takes for one are the same.
 fn key(content: &Content) -> Label {
@@ -194,8 +196,17 @@ impl Work<'_, '_> {
                 let mut new = 0;
                 for want in s.pivot.0.iter().take(self.limits.pivots) {
                     let want = lower(want);
-                    let all: Vec<&OldPivot> =
+                    let mut all: Vec<&OldPivot> =
                         old.iter().filter(|p| lower(&p.name) == want).collect();
+                    // With the name of its sheet, as in a formula.
+                    if let (true, Some((on, name))) = (all.is_empty(), want.rsplit_once('!')) {
+                        let bare = on.strip_prefix('\'').and_then(|o| o.strip_suffix('\''));
+                        let on = bare.map_or_else(|| on.to_owned(), |o| o.replace("''", "'"));
+                        all = (old.iter())
+                            .filter(|p| lower(&p.name) == name)
+                            .filter(|p| lower(&self.book.sheets[p.sheet].name) == on)
+                            .collect();
+                    }
                     match all[..] {
                         [] => new += 1,
                         [one] => found.push(one),
@@ -206,7 +217,7 @@ impl Work<'_, '_> {
                                     "several sheets have a pivot table named \"{}\"",
                                     all[0].name
                                 );
-                                let hint = "put the slicer on the sheet of the one that is meant";
+                                let hint = "put the slicer on the sheet of the one that is meant, or name that sheet as well, such as \"Sheet!Name\"";
                                 self.err(&format!("{path}/pivot"), message, Some(hint.into()));
                             }
                         },
@@ -585,5 +596,196 @@ impl Work<'_, '_> {
             self.book.pkg.write(types, new.into_bytes());
         }
         Ok(out.map_err(bad)?.unwrap_or(text))
+    }
+}
+
+/// Where a drawing has a slicer: the cell of its corner, and the cell and the
+/// offsets its other corner lies in, or its size, in EMU.
+#[derive(Default, Clone)]
+struct Spot {
+    name: String,
+    /// Column, offset, row, offset.
+    from: [i64; 4],
+    to: Option<[i64; 4]>,
+    size: Option<(i64, i64)>,
+}
+
+/// EMU in a pixel.
+const EMU: f64 = 9525.0;
+
+impl Work<'_, '_> {
+    /// The slicers of a sheet in the words of the instructions, for a copy of
+    /// it. Tables are called as on the sheet itself. Where the pivot tables
+    /// stand on another sheet, that is given as well.
+    pub(super) fn slicers_said(
+        &mut self,
+        si: usize,
+    ) -> Result<Vec<(Slicer, Option<usize>)>, String> {
+        let part = self.book.sheets[si].part.clone();
+        let parts: Vec<String> = rels(&mut self.book.pkg, &part)?
+            .into_iter()
+            .filter(|r| !r.external && r.kind.ends_with("/slicer"))
+            .map(|r| r.target)
+            .filter(|t| self.book.pkg.has(t))
+            .collect();
+        let mut found: Vec<(String, String, Slicer)> = Vec::new();
+        for part in parts {
+            let text = self.book.pkg.read_text(&part)?;
+            patch::map_elements(&text, &mut |at| {
+                if at.name != "slicer" || found.len() >= MAX_COPIED {
+                    return Change::default();
+                }
+                let get = |k: &str| attr(at.attrs, k).map(|v| crate::book::unescape_x(&v));
+                let style = get("style").and_then(|s| {
+                    let s = s.strip_prefix("SlicerStyle")?.to_ascii_lowercase();
+                    (s.starts_with("light") || s.starts_with("dark")).then_some(s)
+                });
+                let title = match get("showCaption").as_deref() {
+                    Some("0" | "false") => SlicerTitle::None,
+                    _ => get("caption").map_or(SlicerTitle::Column, SlicerTitle::Text),
+                };
+                let one = Slicer {
+                    style,
+                    title,
+                    buttons: f64::from(number(at.attrs, "columnCount").unwrap_or(1)),
+                    button_height: get("rowHeight")
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .map_or(25.0, |h| (h / EMU).clamp(15.0, 400.0).round()),
+                    ..Slicer::default()
+                };
+                let name = get("name").unwrap_or_default();
+                found.push((name, get("cache").unwrap_or_default(), one));
+                Change::default()
+            })
+            .map_err(|e| format!("the part {part} cannot be read: {e}"))?;
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        // What they filter.
+        let caches = self.old_caches()?;
+        let tabs = self.tabs()?;
+        let mut tables: HashMap<u32, (String, Vec<(u32, String)>)> = HashMap::new();
+        for t in self
+            .book
+            .tables
+            .clone()
+            .into_iter()
+            .filter(|t| t.sheet == si)
+        {
+            let ids = self.table_ids(&t.part)?;
+            let columns = ids.columns.into_iter().zip(t.columns).collect();
+            tables.insert(ids.id, (t.name, columns));
+        }
+        let spots = self.spots(&part)?;
+        let sheet = self.sheets[si].as_ref();
+        let sizes = sheet.map(super::looks::sizes).transpose();
+        let sizes = sizes.map_err(|e| format!("a sheet cannot be read: {e}"))?;
+        let mut out = Vec::new();
+        for (name, cache, mut one) in found {
+            let mut elsewhere = None;
+            let Some(c) = caches.iter().find(|c| c.name == cache) else {
+                continue;
+            };
+            match c.table {
+                Some((id, column)) => {
+                    let Some((table, columns)) = tables.get(&id) else {
+                        continue;
+                    };
+                    let Some(column) = columns.iter().find(|c| c.0 == column) else {
+                        continue;
+                    };
+                    one.table = Some(table.clone());
+                    one.column.clone_from(&column.1);
+                }
+                None => {
+                    // The pivot tables of the copy, if the sheet has some of
+                    // them.
+                    let here = c.pivots.iter().filter(|p| Some(&p.0) == tabs.get(si));
+                    let mut names: Vec<String> = here.map(|p| p.1.clone()).collect();
+                    let mut on = None;
+                    if names.is_empty() {
+                        names = c.pivots.iter().map(|p| p.1.clone()).collect();
+                        let tab = c.pivots.first().map(|p| p.0);
+                        on = tabs.iter().position(|t| Some(*t) == tab);
+                    }
+                    one.pivot.0 = names;
+                    elsewhere = on;
+                    one.column.clone_from(&c.column);
+                }
+            }
+            if let Some(s) = spots.iter().find(|s| s.name == name) {
+                let cell = |i: usize| u32::try_from(s.from[i]).unwrap_or(0).min(16_383);
+                one.at =
+                    Some(CellRef::new(s.from[2].clamp(0, 1_048_575) as u32, cell(0)).to_string());
+                let size = s.size.or_else(|| {
+                    let (to, sheet, sizes) = (s.to?, sheet?, sizes.as_ref()?);
+                    // As far as a slicer can reach over usual cells.
+                    let reach = |a: i64, b: i64| a.max(0)..b.min(a.max(0) + 2_000);
+                    let wide = |c: i64| match sizes.column(c as u32) {
+                        Some((_, true)) => 0.0,
+                        Some((w, false)) => (w * 7.0).round(),
+                        None => 64.0,
+                    };
+                    let high = |r: i64| match sizes.row(sheet, r as u32) {
+                        Some((_, true)) => 0.0,
+                        Some((h, false)) => h * 4.0 / 3.0,
+                        None => 20.0,
+                    };
+                    let w: f64 = reach(s.from[0], to[0]).map(wide).sum();
+                    let h: f64 = reach(s.from[2], to[2]).map(high).sum();
+                    let w = (w * EMU) as i64 + to[1] - s.from[1];
+                    Some((w, (h * EMU) as i64 + to[3] - s.from[3]))
+                });
+                if let Some((w, h)) = size {
+                    one.width = (w as f64 / EMU).clamp(20.0, 10_000.0).round();
+                    one.height = (h as f64 / EMU).clamp(20.0, 10_000.0).round();
+                }
+            }
+            out.push((one, elsewhere));
+        }
+        Ok(out)
+    }
+
+    /// Where the drawing of a sheet has its slicers.
+    fn spots(&mut self, sheet: &str) -> Result<Vec<Spot>, String> {
+        let Some(part) = super::graft::drawing_of(&mut self.book.pkg, sheet)? else {
+            return Ok(Vec::new());
+        };
+        let text = self.book.pkg.read_text(&part)?;
+        let mut out: Vec<Spot> = Vec::new();
+        let mut now = Spot::default();
+        patch::map_elements(&text, &mut |at| {
+            if at.depth == 1 {
+                now = Spot::default();
+            }
+            let place = ["col", "colOff", "row", "rowOff"]
+                .iter()
+                .position(|n| *n == at.name);
+            let n = || {
+                at.text
+                    .and_then(|t| t.trim().parse::<i64>().ok())
+                    .unwrap_or(0)
+            };
+            match (at.name, place) {
+                (_, Some(i)) if at.parent == "from" => now.from[i] = n(),
+                (_, Some(i)) if at.parent == "to" => {
+                    now.to.get_or_insert_default()[i] = n();
+                }
+                ("ext", _) if at.depth == 2 => {
+                    let get = |k| attr(at.attrs, k).and_then(|v| v.trim().parse::<i64>().ok());
+                    now.size = get("cx").zip(get("cy"));
+                }
+                ("slicer", _) => {
+                    let name = attr(at.attrs, "name").unwrap_or_default();
+                    now.name = crate::book::unescape_x(&name);
+                    out.push(now.clone());
+                }
+                _ => {}
+            }
+            Change::default()
+        })
+        .map_err(|e| format!("the part {part} cannot be read: {e}"))?;
+        Ok(out)
     }
 }

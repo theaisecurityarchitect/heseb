@@ -161,8 +161,9 @@ them a copy stands behind its sheet and a new one at the end.
   rules, pivot tables and the area to print. What named the sheet itself names
   the copy there. Its tables get names of their own, `Sales2` after `Sales`, and
   a name of the workbook for cells of the sheet gets one of the same name that
-  holds on the copy, as in Excel. Slicers are not copied, with a warning, and a
-  sheet with a table that takes its rows from a query cannot be copied.
+  holds on the copy, as in Excel. Slicers come along and filter the copies of
+  their tables and pivot tables; timelines do not, with a warning. A sheet with
+  a table that takes its rows from a query cannot be copied.
 - A sheet is removed only if nothing that stays reads its cells. Formulas in
   cells that do can be given a new content in the same instructions; rules,
   charts and pivot tables on other sheets have to go as well. Names for its
@@ -408,7 +409,8 @@ free. Where the source holds a formula Heseb has no result for, the numbers
 that need it stay empty until Excel opens the file, with a warning.
 
 A slicer filters a table of its sheet, a pivot table that comes in with it, or
-one the workbook already has. For one that is there, it has to list its values
+one the workbook already has; where several sheets have one of the same name,
+`"May!Revenue"` says which. For one that is there, it has to list its values
 in the file and read them from this workbook: for grouped fields, calculated
 ones and data from outside, insert the slicer in Excel. A sheet has to be
 there already; `sheets` can add one in the same change.
