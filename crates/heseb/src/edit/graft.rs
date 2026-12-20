@@ -899,6 +899,8 @@ pub(super) struct Graft<'w, 'a, 'l, 'm> {
     pub(super) charts: Vec<String>,
     /// The parts there were, if something may be left without use.
     pub(super) before: Option<HashSet<String>>,
+    /// The marks of people the workbook knows by the same name.
+    people: Option<HashMap<String, String>>,
     block: u32,
 }
 
@@ -958,6 +960,7 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
             used: false,
             charts: Vec::new(),
             before: None,
+            people: None,
             block: 0,
         })
     }
@@ -1589,6 +1592,9 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
                 n += 1;
             }
         }
+        if talk.is_some() {
+            said = self.same_people(said)?;
+        }
         let own = part_of(&here, "/comments").filter(|p| self.w.book.pkg.has(&p.1));
         match own {
             None => {
@@ -1680,6 +1686,63 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
         self.join_people()
     }
 
+    /// Comments in which the people the workbook knows are those: whoever has
+    /// the name of one of them, and of one only, is that one.
+    fn same_people(&mut self, said: String) -> Result<String, String> {
+        let bad = |e: XmlError| format!("the people of the workbook cannot be read: {e}");
+        if self.people.is_none() {
+            let mut names: HashMap<String, Option<String>> = HashMap::new();
+            let mut same = HashMap::new();
+            let home = self.w.book.workbook_part.clone();
+            let own = rels(&mut self.w.book.pkg, &home)?.into_iter();
+            let own = own.filter(|r| r.kind.ends_with("/person") && !r.external);
+            let own = own.map(|r| r.target).find(|t| self.w.book.pkg.has(t));
+            let there = rels(self.from()?, "xl/workbook.xml")?;
+            let there = there.into_iter().find(|r| r.kind.ends_with("/person"));
+            if let (Some(own), Some(there)) = (own, there) {
+                let who = |attrs: &str| {
+                    let name = attr(attrs, "displayName")?.trim().to_lowercase();
+                    Some((name, attr(attrs, "id")?.into_owned()))
+                };
+                let text = self.w.book.pkg.read_text(&own)?;
+                for p in tops(&text).map_err(bad)?.all {
+                    if let Some((name, id)) = who(p.attrs) {
+                        let one = names.entry(name).or_insert_with(|| Some(id.clone()));
+                        if one.as_ref() != Some(&id) {
+                            *one = None;
+                        }
+                    }
+                }
+                let text = self.from()?.read_text(&there.target)?;
+                for p in tops(&text).map_err(bad)?.all {
+                    let Some((name, id)) = who(p.attrs) else {
+                        continue;
+                    };
+                    if let Some(Some(old)) = names.get(&name)
+                        && *old != id
+                    {
+                        same.insert(id, old.clone());
+                    }
+                }
+            }
+            self.people = Some(same);
+        }
+        let same = self.people.as_ref().filter(|s| !s.is_empty());
+        let Some(same) = same else {
+            return Ok(said);
+        };
+        let new = patch::map_elements(&said, &mut |at| {
+            let key = match at.name {
+                "threadedComment" => "personId",
+                "mention" => "mentionpersonId",
+                _ => return Change::default(),
+            };
+            let old = attr(at.attrs, key).and_then(|id| same.get(id.as_ref()));
+            old.map_or_else(Change::default, |id| Change::attr(key, id.clone()))
+        });
+        Ok(new.map_err(bad)?.unwrap_or(said))
+    }
+
     /// The people who have said something.
     fn join_people(&mut self) -> Result<(), String> {
         let bad = |e: XmlError| format!("the people of the workbook cannot be read: {e}");
@@ -1708,10 +1771,13 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
         let known: HashSet<String> = (root.all.iter())
             .filter_map(|p| Some(attr(p.attrs, "id")?.to_uppercase()))
             .collect();
-        let fresh = t
-            .all
-            .iter()
-            .filter(|p| !attr(p.attrs, "id").is_some_and(|id| known.contains(&id.to_uppercase())));
+        let same = self.people.as_ref();
+        let fresh = t.all.iter().filter(|p| {
+            !attr(p.attrs, "id").is_some_and(|id| {
+                known.contains(&id.to_uppercase())
+                    || same.is_some_and(|s| s.contains_key(id.as_ref()))
+            })
+        });
         let more: String = fresh.map(|p| with(&new[p.all.clone()], &says)).collect();
         let out = replace(&text, 0..text.len(), &[(root.end..root.end, more)]);
         self.w.book.pkg.write(&to, out.into_bytes());

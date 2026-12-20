@@ -263,7 +263,7 @@ fn changes(part: &str) -> Value {
         }
         let kept = ["heseb", "add", "remove", "cells"];
         props("Edit", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
-        let kept = ["value", "formula", "link", "note", "comment"];
+        let kept = ["link", "note", "comment"];
         props("EditCell", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
         props("Conditional", &|p| {
             p.retain(|k, _| !RARE_LOOKS.contains(&k.as_str()));

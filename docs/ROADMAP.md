@@ -77,7 +77,7 @@ An item is ticked when it works, is tested and is documented.
 ## 6. Printing and protection
 - [x] Page setup, print areas, repeated titles, headers and footers, page breaks
 - [x] Notes, protected sheets and cells
-- [x] Comments with authors, dates, answers and "resolved"
+- [x] Comments with authors, dates, answers and "resolved", and people named with `@` (kept as such when Excel saves the file)
 - [x] Encryption with a password (AES-256, opened again by an independent script; opened in Excel by hand)
 - [x] Defined names, document properties
 

@@ -170,8 +170,21 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
                 } else if c.resolved {
                     more.push_str(" done=\"1\"");
                 }
+                let mut named = String::new();
+                for (k, m) in said.mentions.iter().enumerate() {
+                    named.push_str(&format!(
+                        "<mention mentionpersonId=\"{}\" mentionId=\"{}\" startIndex=\"{}\" length=\"{}\"/>",
+                        person_id(&m.name),
+                        id(&["mention", &i.to_string(), &at.to_string(), &n.to_string(), &k.to_string()]),
+                        m.start,
+                        m.length
+                    ));
+                }
+                if !named.is_empty() {
+                    named = format!("<mentions>{named}</mentions>");
+                }
                 body.push_str(&format!(
-                    "<threadedComment ref=\"{at}\"{when} personId=\"{who}\" id=\"{}\"{more}><text>{}</text></threadedComment>",
+                    "<threadedComment ref=\"{at}\"{when} personId=\"{who}\" id=\"{}\"{more}><text>{}</text>{named}</threadedComment>",
                     comment_id(i, at, n),
                     escape_text(&said.text)
                 ));
@@ -181,9 +194,11 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
                 put(r, n + 1);
             }
             for said in std::iter::once(&c.said).chain(&c.replies) {
-                people
-                    .entry(&said.author)
-                    .or_insert_with(|| person_id(&said.author));
+                for name in
+                    std::iter::once(&said.author).chain(said.mentions.iter().map(|m| &m.name))
+                {
+                    people.entry(name).or_insert_with(|| person_id(name));
+                }
             }
             ids.insert(at.to_string(), root);
         }

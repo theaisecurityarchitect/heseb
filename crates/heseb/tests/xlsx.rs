@@ -1774,6 +1774,66 @@ fn shapes_that_are_turned_down() {
 }
 
 #[test]
+fn comments_name_people() {
+    let book = |comment: &str| {
+        format!(
+            r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [[{{ "value": 1, "comment": {comment} }}]] }}] }}"#
+        )
+    };
+    let p = render(&book(
+        r#"{ "comment": "😀 @Ann and @Ann Lee, not @Anna: see @Ann.", "author": "Bob", "mentions": ["Ann", "@Ann Lee"],
+             "replies": [{ "comment": "@Bob yes", "author": "Ann", "mentions": ["Bob"] }] }"#,
+    ));
+    let t = &p["xl/threadedComments/threadedComment1.xml"];
+    for place in [
+        "startIndex=\"3\" length=\"4\"",
+        "startIndex=\"12\" length=\"8\"",
+        "startIndex=\"37\" length=\"4\"",
+        "startIndex=\"0\" length=\"4\"",
+    ] {
+        assert_eq!(t.matches(place).count(), 1, "{place}: {t}");
+    }
+    assert_eq!(t.matches("<mention ").count(), 4, "{t}");
+    assert_eq!(t.matches("<mentions>").count(), 2, "{t}");
+    let people = &p["xl/persons/person.xml"];
+    assert_eq!(people.matches("<person ").count(), 3, "{people}");
+    let signs = format!(
+        r#"{{ "comment": "{} @Ann", "mentions": ["Ann"] }}"#,
+        "@".repeat(1_000)
+    );
+    let places = format!(
+        r#"{{ "comment": "{}", "mentions": ["A"] }}"#,
+        "@A ".repeat(101)
+    );
+    let names = format!(
+        r#"{{ "comment": "@A", "mentions": [{}"A"] }}"#,
+        "\"A\",".repeat(100)
+    );
+    for (comment, message) in [
+        (
+            r#"{ "comment": "Ann, see", "mentions": ["Ann"] }"#,
+            "does not hold \"@Ann\"",
+        ),
+        (
+            r#"{ "comment": "@Anna", "mentions": ["Ann"] }"#,
+            "does not hold \"@Ann\"",
+        ),
+        (
+            r#"{ "comment": "@", "mentions": ["@"] }"#,
+            "1 to 255 characters",
+        ),
+        (&signs, "up to 1000 @"),
+        (&places, "up to 100 places"),
+        (&names, "up to 100 people"),
+    ] {
+        match heseb::render(&book(comment), &Limits::default()) {
+            Ok(_) => panic!("accepted: {comment}"),
+            Err(e) => assert!(e.to_string().contains(message), "{comment}: {e}"),
+        }
+    }
+}
+
+#[test]
 fn comments_with_answers() {
     let json = r#"{ "heseb": 1, "info": { "author": "Ada <L>", "date": "2026-12-18" }, "sheets": [
         { "name": "Notes", "rows": [[{ "value": 1, "note": "Plain" }]] },

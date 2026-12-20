@@ -1507,7 +1507,9 @@ impl Builder<'_> {
             };
             if let Some(c) = &e.comment {
                 let said = std::iter::once(&c.said).chain(&c.replies);
-                bytes += said.map(|s| s.text.len() + s.author.len()).sum::<usize>();
+                bytes += said
+                    .map(|s| s.text.len() + s.author.len() + s.mentions.len() * 200)
+                    .sum::<usize>();
             }
         }
         self.text = self.text.saturating_add(bytes as u64);

@@ -158,6 +158,8 @@ object! {
         pub author: Option<String>,
         /// When it was said: "2026-01-31" or "2026-01-31T12:00:00Z". By default the date of the workbook.
         pub date: Option<String>,
+        /// People named in the text: "Ada" for "@Ada".
+        pub mentions: Vec<String>,
     }
     required(comment)
 }
@@ -171,6 +173,8 @@ object! {
         pub author: Option<String>,
         /// When it was said: "2026-01-31" or "2026-01-31T12:00:00Z". By default the date of the workbook.
         pub date: Option<String>,
+        /// People named in the text: "Ada" for "@Ada".
+        pub mentions: Vec<String>,
         /// Whether the matter is settled.
         pub resolved: bool,
         /// Answers, in their order.

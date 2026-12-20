@@ -167,11 +167,14 @@ one people can answer. It is a text, or an object:
 | `author` | Who says it, 1 to 255 characters on one line. By default the first `author` of `info`, and "Author" if there is none. People are told apart by their name. |
 | `date` | `"2026-01-31"` or `"2026-01-31T12:00:00Z"`, in universal time. By default the `date` of `info`; without any, none is stored. |
 | `resolved` | `true` marks the matter as settled. |
-| `replies` | Answers in order, each with `comment`, `author`, `date`. Up to 100. |
+| `replies` | Answers in order, each with `comment`, `author`, `date`, `mentions`. Up to 100. |
+| `mentions` | People the text names with `@`: `["Ada Lovelace"]` for a text with `@Ada Lovelace` in it. Up to 100. |
 
 A cell has a note or a comment, not both, and a workbook up to 20 000 comments
 and answers. An Excel that does not know such comments shows them as a note.
-People cannot be named with `@` yet.
+Excel marks people named with `@`. It sends them no message: that
+only happens when somebody types the comment in Excel. In an existing
+workbook, a name the workbook already knows is that person.
 
 Under `cells`, a range puts the same cell into each of its cells. A formula is
 moved along as when it is filled down or across in Excel: `"D2:D20":

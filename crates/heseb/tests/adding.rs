@@ -276,6 +276,44 @@ fn things_are_added_to_sheets_that_exist() {
 }
 
 #[test]
+fn people_the_workbook_knows_are_named() {
+    let book = json!({ "heseb": 1, "sheets": [{ "name": "S", "rows": [
+        [{ "value": 1, "comment": { "comment": "Hi", "author": "Ann Lee" } }], [2]] }] });
+    let host = heseb::render(&book.to_string(), &Limits::default())
+        .expect("a workbook")
+        .xlsx;
+    // As Excel writes somebody with an account.
+    let host = altered(&host, |name, text| match name {
+        "xl/persons/person.xml" | "xl/threadedComments/threadedComment1.xml" => {
+            let from = text
+                .find("ersonId=\"")
+                .map_or_else(|| text.find(" id=\"").map(|i| i + 5), |i| Some(i + 9));
+            let from = from.expect("a person");
+            text.replace(
+                &text[from..from + 38],
+                "{11111111-2222-4333-8444-555555555555}",
+            )
+        }
+        _ => text,
+    });
+    let change = json!({ "heseb": 1, "cells": { "S": { "A2": { "comment": {
+        "comment": "@ann lee and @Bob", "author": "Cleo", "mentions": ["ann lee", "Bob"] } } } } });
+    let out = edit(&host, &change);
+    if let Ok(to) = std::env::var("KEEP_NAMED") {
+        std::fs::write(to, &out).expect("a file");
+    }
+    let all = whole(&out);
+    let people = &all["xl/persons/person.xml"];
+    assert_eq!(people.matches("<person ").count(), 3, "{people}");
+    let talk = &all["xl/threadedComments/threadedComment1.xml"];
+    assert!(
+        talk.contains("mentionpersonId=\"{11111111-2222-4333-8444-555555555555}\""),
+        "{talk}"
+    );
+    assert_eq!(talk.matches("<mention ").count(), 2, "{talk}");
+}
+
+#[test]
 fn authors_of_comments_that_went_point_to_nothing() {
     // Excel refuses a workbook with the author "tc={id}" of a comment that is
     // not there.
