@@ -406,9 +406,11 @@ A workbook made by hand in Excel can hold placeholders in its texts, such as
 ```
 
 Filled are the texts of cells and those inside formulas, headers and footers,
-notes and comments, text boxes, shapes and diagrams (SmartArt), the titles in
-charts, the messages of rules for input, the addresses and tips of links, and
-the properties of the document such as its title. The words are those of [new
+notes and comments, text boxes, shapes, buttons and diagrams (SmartArt), what
+stands for a picture where it cannot be seen, the titles in charts and the
+names of their series, defined names, conditional formats, rules for input with
+their choices and messages, the addresses and tips of links, and the
+properties of the document such as its title. The words are those of [new
 workbooks](FORMAT.md#placeholders-and-repetition), without `each`, `if` and
 `components`, which belong to the JSON; the instructions themselves may use
 all of them, whether `fill` is given or not.
@@ -420,7 +422,10 @@ all of them, whether `fill` is given or not.
 - In a formula, placeholders stand in its texts: `="Offer for {{customer.name}}"`.
   A text there that is nothing but one placeholder takes the kind of the value,
   so `="{{net}}"*1.19` becomes `=1250.5*1.19`. What the data gives cannot end
-  the text it stands in. Formulas in names, rules and charts are not filled.
+  the text it stands in. The same holds for the formulas of defined names,
+  conditional formats and rules for input.
+- The choices a list for input holds itself are one text with commas. A comma
+  in a value begins another choice there.
 - In the address of a link, such as `https://example.org/offers/{{no}}`, a value
   is written so that it stays one part of the address. Only an address that
   begins with a placeholder leads where the data says, and it has to begin with
@@ -433,7 +438,8 @@ all of them, whether `fill` is given or not.
   header or another placeholder.
 - A placeholder without a value is an error that names the place, such as
   `/fill/Offer/B3`, `/fill/Offer/header`, `/fill/Offer/notes`,
-  `/fill/Offer/drawings`, `/fill/Offer/charts`, `/fill/sheets` or
+  `/fill/Offer/drawings`, `/fill/Offer/charts`, `/fill/Offer/rules`,
+  `/fill/Offer/buttons`, `/fill/names/Greeting`, `/fill/sheets` or
   `/fill/properties`. Nothing is written then.
 - A header or footer holds 255 characters with its codes.
 - The header of a column of a table cannot be a placeholder, as Heseb does not
@@ -527,8 +533,6 @@ call themselves, before or after Heseb.
 
 - Conditional formats, rules for input, links, notes, charts and pictures cannot
   be added or changed by the instructions; they follow what is done to the cells.
-- Placeholders in the formulas of names, rules and charts, and on buttons and
-  fields, are not filled.
 - Charts of the newer kinds, such as waterfall and treemap, and charts whose cells
   a formula works out, such as `OFFSET` in a name, keep their copy of the numbers
   until Excel opens the file and reads the cells again.

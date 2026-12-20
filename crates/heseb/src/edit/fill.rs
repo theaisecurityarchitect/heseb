@@ -1,6 +1,7 @@
 //! Data filled into the texts a workbook has: its cells and the texts in its
-//! formulas, its headers and footers, notes, text boxes, diagrams, the titles
-//! of its charts, its links and what the file says of itself.
+//! formulas, its headers and footers, notes, text boxes, buttons, diagrams,
+//! the titles of its charts, its names and rules, its links and what the file
+//! says of itself.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -10,11 +11,13 @@ use std::sync::Arc;
 use medu_template::{Filler, Insertion, Problem as Wrong, placeholders};
 use serde_json::Value as Json;
 
-use super::grow::Growth;
+use super::grow::{Growth, printed};
 use super::patch::{self, Change, cell_text};
 use super::repeat::Added;
 use super::styles::{Shows, StyleBook};
-use super::{Body, Key, MAX_TEXT, MAX_WORK, SetOp, Source, Work, esc, shared_formulas, utf16_len};
+use super::{
+    Body, Earlier, Key, MAX_TEXT, MAX_WORK, SetOp, Source, Work, esc, shared_formulas, utf16_len,
+};
 use crate::addr::CellRef;
 use crate::book::{
     CellIx, CellKind, FormulaKind, SharedString, SheetIndex, relationships, unescape_x,
@@ -22,7 +25,8 @@ use crate::book::{
 use crate::date;
 use crate::filling;
 use crate::formula::Value;
-use crate::formula::ast::Expr;
+use crate::formula::ast::{BinOp, Expr};
+use crate::formula::parse::parse_stored;
 use crate::xml::{Reader, Token, XmlError, attr, escape_text, local, unescape};
 
 /// The longest header or footer, with its codes.
@@ -377,12 +381,13 @@ fn filled_part(
 
 /// A formula with the placeholders in its texts filled; `None` if it has none
 /// there. A text that is nothing but one placeholder takes the kind of the
-/// value, as a cell does.
+/// value, as a cell does, unless only texts fit there.
 fn in_formula(
     filler: &mut Filler,
     e: &Expr,
     path: &str,
     names: Names<'_>,
+    only_texts: bool,
 ) -> Result<Option<Expr>, Vec<Wrong>> {
     let mut any = false;
     e.walk(|e| any |= matches!(e, Expr::Str(s) if s.contains("{{")));
@@ -405,7 +410,12 @@ fn in_formula(
                 hint: None,
             });
         };
-        match filler.text_with(s, path, names) {
+        let filled = if only_texts {
+            in_text(filler, s, path, names).map(Json::String)
+        } else {
+            filler.text_with(s, path, names)
+        };
+        match filled {
             Ok(Json::Null) => s.clear(),
             Ok(Json::Bool(b)) => *e = Expr::Bool(b),
             Ok(Json::Number(n)) => match n.as_f64().filter(|n| n.is_finite()) {
@@ -431,6 +441,229 @@ fn in_formula(
     } else {
         Err(wrong)
     }
+}
+
+/// What a formula written as a text becomes.
+enum Formula {
+    Filled(String),
+    /// It holds two braces, but none in a text that Heseb can read.
+    Left,
+}
+
+/// What a rule asks of the texts in its formulas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    Nothing,
+    /// The choices of a list, as one text.
+    Choices,
+    /// A text that cells begin with, end with or hold.
+    Part,
+}
+
+/// Fills the texts in a formula of a name, a rule or a chart.
+fn formula_filled(
+    filler: &mut Filler,
+    text: &str,
+    path: &str,
+    asks: Asks,
+) -> Result<Formula, Vec<Wrong>> {
+    let body = text.trim();
+    let body = body.strip_prefix('=').unwrap_or(body);
+    if body.len() > crate::formula::parse::MAX_FORMULA_LEN {
+        return Ok(Formula::Left);
+    }
+    let Ok(e) = parse_stored(body) else {
+        return Ok(Formula::Left);
+    };
+    let Some(mut new) = in_formula(filler, &e, path, &[], asks != Asks::Nothing)? else {
+        return Ok(Formula::Left);
+    };
+    let wrong = |message: String| {
+        vec![Wrong {
+            path: path.to_owned(),
+            message,
+            hint: None,
+        }]
+    };
+    if asks == Asks::Choices && matches!(&new, Expr::Str(s) if s.trim().is_empty()) {
+        return Err(wrong("filled, the list of choices is empty".into()));
+    }
+    // LEFT(A1,8)="{{name}}" counts the characters of the text beside it.
+    if let Expr::Binary(BinOp::Eq, cut, beside) = &mut new {
+        if let (Asks::Part, Expr::Call(name, args), Expr::Str(t)) = (asks, &mut **cut, &**beside) {
+            let cuts = name.eq_ignore_ascii_case("LEFT") || name.eq_ignore_ascii_case("RIGHT");
+            if let (true, Some(Expr::Num(n))) = (cuts, args.get_mut(1)) {
+                *n = utf16_len(t) as f64;
+            }
+        }
+    }
+    let new = printed(&new);
+    let long = utf16_len(&new);
+    let most = crate::formula::parse::MAX_FORMULA_LEN;
+    if long > most {
+        return Err(wrong(format!(
+            "filled, the formula has {long} characters; it holds {most}"
+        )));
+    }
+    Ok(Formula::Filled(new))
+}
+
+/// What a chart says in its own words beside its titles, and what stands for a
+/// picture or a shape where it cannot be seen.
+fn filled_words(
+    filler: &mut Filler,
+    xml: &str,
+    path: &str,
+    wrong: &mut Vec<Wrong>,
+) -> Result<Option<(String, usize)>, XmlError> {
+    let mut count = 0usize;
+    // Whether the words of a newer chart are a copy of a cell.
+    let mut copy = false;
+    let out = patch::map_elements(xml, &mut |at| {
+        let mut c = Change::default();
+        let mut fill = |old: &str| match in_text(filler, old, path, &[]) {
+            Ok(new) => {
+                count += 1;
+                let odd = |c: char| c < ' ' && c != '\n' && c != '\t';
+                Some(lines(&new).replace(odd, " "))
+            }
+            Err(e) => {
+                wrong.extend(e);
+                None
+            }
+        };
+        match at.name {
+            "cNvPr" => {
+                for key in ["descr", "title"] {
+                    if let Some(old) = attr(at.attrs, key).filter(|t| t.contains("{{")) {
+                        c.attrs.extend(fill(&old).map(|new| (key, new)));
+                    }
+                }
+            }
+            "txData" => copy = false,
+            "f" if at.parent == "txData" => copy = true,
+            "v" => {
+                let own = match at.parent {
+                    "tx" => true,
+                    "txData" => !copy,
+                    "pt" => at.path.contains(&"strLit"),
+                    _ => false,
+                };
+                let old = at.text.filter(|t| own && t.contains("{{"));
+                c.text = old.and_then(|t| fill(&unescape(t)));
+            }
+            _ => {}
+        }
+        c
+    })?;
+    Ok(out.filter(|_| count > 0).map(|o| (o, count)))
+}
+
+/// The choices of the lists on a sheet that stand in the list itself.
+fn filled_items(
+    filler: &mut Filler,
+    xml: &str,
+    path: &str,
+    wrong: &mut Vec<Wrong>,
+) -> Result<Option<(String, usize)>, XmlError> {
+    let mut count = 0usize;
+    let out = patch::map_elements(xml, &mut |at| {
+        let old = attr(at.attrs, "val").filter(|t| at.name == "item" && t.contains("{{"));
+        let Some(old) = old else {
+            return Change::default();
+        };
+        match in_text(filler, &old, path, &[]) {
+            Ok(new) => {
+                count += 1;
+                Change::attr("val", new.replace(|c: char| c < ' ', " "))
+            }
+            Err(e) => {
+                wrong.extend(e);
+                Change::default()
+            }
+        }
+    })?;
+    Ok(out.map(|o| (o, count)))
+}
+
+/// The texts on buttons and fields, filled. They stand in an old form that is
+/// not always good XML, so it is read by its tags alone. Gives the part if
+/// something changed, how many texts were filled, and whether two braces stand
+/// elsewhere.
+fn filled_buttons(
+    filler: &mut Filler,
+    xml: &str,
+    path: &str,
+    wrong: &mut Vec<Wrong>,
+) -> (Option<String>, usize, bool) {
+    let mut new: Vec<(Span<usize>, String)> = Vec::new();
+    let (mut count, mut elsewhere) = (0usize, false);
+    let mut inside = false;
+    let mut now: Vec<Piece> = Vec::new();
+    let mut paragraphs: Vec<Vec<Piece>> = Vec::new();
+    let mut at = 0usize;
+    while at < xml.len() {
+        let open = xml[at..].find('<').map_or(xml.len(), |i| at + i);
+        let text = &xml[at..open];
+        if inside && !text.is_empty() {
+            now.push(Piece {
+                at: at..open,
+                name: String::new(),
+                open: at..at,
+                text: unescape(text).into_owned(),
+            });
+        } else if text.contains("{{") {
+            elsewhere = true;
+        }
+        let Some(end) = xml[open..].find('>').map(|i| open + i + 1) else {
+            break;
+        };
+        let tag = &xml[open + 1..end - 1];
+        elsewhere |= tag.contains("{{");
+        let name = tag.trim_start_matches('/');
+        let name = name
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default();
+        match local(name) {
+            "textbox" => {
+                inside = !tag.starts_with('/') && !tag.ends_with('/');
+                paragraphs.push(std::mem::take(&mut now));
+            }
+            "div" | "br" => paragraphs.push(std::mem::take(&mut now)),
+            _ => {}
+        }
+        at = end;
+    }
+    paragraphs.push(now);
+    for pieces in paragraphs {
+        let whole: String = pieces.iter().map(|p| p.text.as_str()).collect();
+        if !whole.contains("{{") {
+            continue;
+        }
+        let filled = match in_pieces(filler, &pieces, path, &[]) {
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => in_text(filler, &whole, path, &[]).map(|t| {
+                std::iter::once(t)
+                    .chain(std::iter::repeat_n(String::new(), pieces.len() - 1))
+                    .collect()
+            }),
+            Err(e) => Err(e),
+        };
+        match filled {
+            Ok(filled) => {
+                count += 1;
+                for (p, t) in pieces.iter().zip(filled).filter(|(p, t)| *t != p.text) {
+                    let t = lines(&t);
+                    let t: Vec<String> = t.split('\n').map(|l| plain(l).into_owned()).collect();
+                    new.push((p.at.clone(), t.join("<br/>")));
+                }
+            }
+            Err(e) => wrong.extend(e),
+        }
+    }
+    let out = (!new.is_empty()).then(|| replace(xml, 0..xml.len(), &new));
+    (out, count, elsewhere)
 }
 
 /// The address of a link, filled. What the data gives is a part of the
@@ -607,9 +840,10 @@ impl Work<'_, '_> {
         filler: &mut Filler,
         growths: &[Growth],
         styles: &mut StyleBook,
+        in_names: usize,
     ) -> Result<usize, String> {
         let cells = self.fill_cells(filler, growths, styles)?;
-        let mut others = 0usize;
+        let mut others = in_names;
         let mut notes = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
         let mut bytes = 0usize;
@@ -627,8 +861,8 @@ impl Work<'_, '_> {
         if notes > 0 {
             self.warn(
                 "/fill",
-                format!("{notes} part(s) with buttons and fields hold placeholders, which are not filled there"),
-                Some("move them into cells, text boxes, notes, headers or the titles of charts".into()),
+                format!("{notes} part(s) with buttons and fields hold placeholders beside their texts, which are not filled there"),
+                Some("move them into the texts on the buttons, or into cells, text boxes or notes".into()),
             );
         }
         if cells + others == 0 && self.problems.is_empty() {
@@ -639,6 +873,136 @@ impl Work<'_, '_> {
             );
         }
         Ok(others)
+    }
+
+    /// Fills the texts in the formulas of names. Gives how many, and the cells
+    /// whose formulas use these names.
+    pub(super) fn fill_names(
+        &mut self,
+        filler: &mut Filler,
+        earlier: &mut Option<Earlier>,
+    ) -> Result<(usize, HashSet<Key>), String> {
+        let mut new: HashMap<usize, String> = HashMap::new();
+        let mut left: Vec<String> = Vec::new();
+        for i in 0..self.book.names.len() {
+            if self.problems.len() >= 100 {
+                break;
+            }
+            let n = &self.book.names[i];
+            if !n.refers.contains("{{") {
+                continue;
+            }
+            let path = format!("/fill/names/{}", esc(&n.name));
+            match formula_filled(filler, &n.refers, &path, Asks::Nothing) {
+                Ok(Formula::Filled(t)) => {
+                    new.insert(i, t);
+                }
+                Ok(Formula::Left) => left.push(n.name.clone()),
+                Err(e) => self.wrong(e),
+            }
+        }
+        if let Some(first) = left.first() {
+            self.warn(
+                "/fill/names",
+                format!(
+                    "{} name(s) hold two braces that Heseb does not fill, such as {first}",
+                    left.len()
+                ),
+                Some(
+                    "in a formula placeholders are filled in texts, such as \"Dear {{name}}\""
+                        .into(),
+                ),
+            );
+        }
+        if new.is_empty() || !self.problems.is_empty() {
+            return Ok((0, HashSet::new()));
+        }
+        if earlier.is_none() && self.has_formulas() {
+            *earlier = Some(self.earlier(&[]));
+        }
+        let part = self.book.workbook_part.clone();
+        let text = self.book.pkg.read_text(&part)?;
+        let by_text: HashMap<(String, String), &String> = (new.iter())
+            .map(|(i, t)| {
+                let n = &self.book.names[*i];
+                ((n.name.to_lowercase(), n.refers.clone()), t)
+            })
+            .collect();
+        let out = patch::map_elements(&text, &mut |at| {
+            let name = (at.name == "definedName")
+                .then(|| attr(at.attrs, "name"))
+                .flatten();
+            let (Some(name), Some(t)) = (name, at.text) else {
+                return Change::default();
+            };
+            let key = (name.to_lowercase(), unescape(t).into_owned());
+            Change::text(by_text.get(&key).map(|t| (*t).clone()))
+        })
+        .map_err(|e| format!("the part {part} cannot be read: {e}"))?;
+        if let Some(out) = out {
+            self.book.pkg.write(&part, out.into_bytes());
+        }
+        let count = new.len();
+        let mut used: HashSet<String> = HashSet::new();
+        for (i, t) in new {
+            used.insert(self.book.names[i].name.to_lowercase());
+            self.book.names[i].refers = t;
+        }
+        Ok((count, self.users_of(used)))
+    }
+
+    /// The cells whose formulas may use some names, also through other names.
+    /// In doubt a cell is one of them.
+    fn users_of(&self, mut used: HashSet<String>) -> HashSet<Key> {
+        const MANY: usize = 64;
+        let mut todo: Vec<(String, String)> = (self.book.names.iter())
+            .map(|n| (n.name.to_lowercase(), n.refers.to_lowercase()))
+            .collect();
+        while used.len() <= MANY {
+            let before = todo.len();
+            todo.retain(|(name, refers)| {
+                let uses = used.len() <= MANY && used.iter().any(|u| refers.contains(u));
+                if uses {
+                    used.insert(name.clone());
+                }
+                !uses
+            });
+            if todo.len() == before {
+                break;
+            }
+        }
+        let asks = |text: &str| {
+            let text = text.to_lowercase();
+            used.len() > MANY || used.iter().any(|u| text.contains(u))
+        };
+        let mut out = HashSet::new();
+        for (si, sheet) in self.sheets.iter().enumerate() {
+            let Some(sheet) = sheet else {
+                continue;
+            };
+            let formulas = || {
+                let all = sheet.cells.iter();
+                all.filter_map(|c| c.formula.as_ref().map(|f| (c, f)))
+            };
+            let groups: HashSet<u32> = formulas()
+                .filter_map(|(_, f)| match f.kind {
+                    FormulaKind::SharedMaster { group, .. } => asks(&f.text).then_some(group),
+                    _ => None,
+                })
+                .collect();
+            for (c, f) in formulas() {
+                let one = match f.kind {
+                    FormulaKind::SharedMaster { group, .. } | FormulaKind::SharedUse { group } => {
+                        groups.contains(&group)
+                    }
+                    _ => asks(&f.text),
+                };
+                if one {
+                    out.insert((si, c.row, c.col));
+                }
+            }
+        }
+        out
     }
 
     /// Whether the text of a cell holds placeholders.
@@ -794,7 +1158,7 @@ impl Work<'_, '_> {
                 esc(&self.book.sheets[si].name),
                 CellRef::new(was, col)
             );
-            match read.map(|e| in_formula(filler, &e, &path, &[])) {
+            match read.map(|e| in_formula(filler, &e, &path, &[], false)) {
                 Some(Ok(Some(e))) => self.set_filled(key, e, source, &path),
                 Some(Err(e)) => self.wrong(e),
                 _ => left.push(key),
@@ -825,7 +1189,7 @@ impl Work<'_, '_> {
         (key, source): (Key, Source),
         path: &str,
     ) -> bool {
-        match in_formula(filler, e, path, names) {
+        match in_formula(filler, e, path, names, false) {
             Ok(Some(e)) => self.set_filled(key, e, source, path),
             Ok(None) => return false,
             Err(e) => self.wrong(e),
@@ -1182,7 +1546,7 @@ impl Work<'_, '_> {
     }
 
     /// Fills what a sheet says when somebody types into a cell, or points at a
-    /// link.
+    /// link, and the formulas of its rules.
     fn fill_messages(
         &mut self,
         filler: &mut Filler,
@@ -1200,15 +1564,65 @@ impl Work<'_, '_> {
             return Ok(0);
         };
         let part = self.book.sheets[si].part.clone();
+        let rules = format!("{path}/rules");
         let path = format!("{path}/messages");
         let mut wrong = Vec::new();
         let mut count = 0usize;
+        let mut left = 0usize;
+        let mut asks = Asks::Nothing;
         let new =
             patch::map_elements(&sheet.text, &mut |at| {
                 if at.name == "sheetData" {
                     return Change::skip();
                 }
                 let mut c = Change::default();
+                match at.name {
+                    "dataValidation" => {
+                        let list = attr(at.attrs, "type").as_deref() == Some("list");
+                        asks = if list { Asks::Choices } else { Asks::Nothing };
+                    }
+                    "cfRule" => {
+                        asks = match attr(at.attrs, "type").as_deref() {
+                            Some(
+                                "containsText" | "notContainsText" | "beginsWith" | "endsWith",
+                            ) => Asks::Part,
+                            _ => Asks::Nothing,
+                        };
+                        if let Some(old) = attr(at.attrs, "text").filter(|t| t.contains("{{")) {
+                            match in_text(filler, &old, &rules, &[]) {
+                                Ok(new) => c.attrs.push(("text", lines(&new).into_owned())),
+                                // Said of its formula as well.
+                                Err(e) => wrong.extend(e),
+                            }
+                        }
+                    }
+                    "formula" | "formula1" | "formula2" | "f" => {
+                        let old = at.text.filter(|t| t.contains("{{"));
+                        if let Some(old) = old.filter(|_| wrong.len() < 100) {
+                            match formula_filled(filler, &unescape(old), &rules, asks) {
+                                Ok(Formula::Filled(new)) => {
+                                    count += 1;
+                                    c.text = Some(new);
+                                }
+                                Ok(Formula::Left) => left += 1,
+                                Err(e) => wrong.extend(e),
+                            }
+                        }
+                    }
+                    "cfvo" => {
+                        if let Some(old) = attr(at.attrs, "val").filter(|t| t.contains("{{")) {
+                            match formula_filled(filler, &old, &rules, Asks::Nothing) {
+                                Ok(Formula::Filled(new)) => {
+                                    count += 1;
+                                    c.attrs.push(("val", new));
+                                }
+                                Ok(Formula::Left) => left += 1,
+                                Err(e) => wrong.extend(e),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 for (of, key, most) in TEXTS.iter().filter(|t| t.0 == at.name) {
                     let Some(old) = attr(at.attrs, key).filter(|t| t.contains("{{")) else {
                         continue;
@@ -1235,6 +1649,13 @@ impl Work<'_, '_> {
             })
             .map_err(|e| format!("the part {part} cannot be read: {e}"))?;
         self.wrong(wrong);
+        if left > 0 {
+            self.warn(
+                &rules,
+                format!("{left} formula(s) of rules hold two braces that Heseb does not fill"),
+                Some("in a formula placeholders are filled in texts, such as \"{{name}}\"".into()),
+            );
+        }
         if let Some(new) = new {
             let cells = sheet_cells(self.sheets[si].as_ref());
             self.book.pkg.write(&part, new.into_bytes());
@@ -1363,7 +1784,7 @@ impl Work<'_, '_> {
                 let fills = match kind {
                     "drawing" | "chartUserShapes" | "comments" | "threadedComment" => true,
                     "chart" | "chartEx" | "diagramData" | "diagramDrawing" => drawing,
-                    "vmlDrawing" => false,
+                    "vmlDrawing" | "ctrlProp" => !drawing,
                     _ => continue,
                 };
                 if !self.book.pkg.has(&target) || !seen.insert(target.clone()) {
@@ -1375,7 +1796,6 @@ impl Work<'_, '_> {
                     return Err("the drawings of the workbook are too large to fill".into());
                 }
                 if !fills {
-                    *notes += usize::from(text.contains("{{"));
                     continue;
                 }
                 let mut wrong = Vec::new();
@@ -1383,17 +1803,37 @@ impl Work<'_, '_> {
                     "chart" | "chartEx" => "charts",
                     "comments" | "threadedComment" => "notes",
                     "diagramData" | "diagramDrawing" => "diagrams",
+                    "vmlDrawing" | "ctrlProp" => "buttons",
                     _ => "drawings",
                 };
                 let path = format!("{path}/{place}");
-                let new = if kind == "threadedComment" {
-                    filled_threads(filler, &text, &path, &mut wrong)
-                } else {
-                    filled_part(filler, &text, &path, kind == "comments", &mut wrong)
+                // The braces may stand in two pieces.
+                if !text.contains('{') {
+                    todo.push((target, true));
+                    continue;
                 }
-                .map_err(|e| format!("the part {target} cannot be read: {e}"))?;
+                let bad = |e: XmlError| format!("the part {target} cannot be read: {e}");
+                let new = match kind {
+                    "threadedComment" => filled_threads(filler, &text, &path, &mut wrong),
+                    "ctrlProp" => filled_items(filler, &text, &path, &mut wrong),
+                    "vmlDrawing" => {
+                        let (new, n, elsewhere) = filled_buttons(filler, &text, &path, &mut wrong);
+                        *notes += usize::from(elsewhere);
+                        Ok(new.map(|new| (new, n)))
+                    }
+                    _ => filled_part(filler, &text, &path, kind == "comments", &mut wrong),
+                }
+                .map_err(bad)?;
+                let mut now = new;
+                if matches!(kind, "drawing" | "chart" | "chartEx" | "chartUserShapes") {
+                    let of = now.as_ref().map_or(&text, |n| &n.0);
+                    let more = filled_words(filler, of, &path, &mut wrong).map_err(bad)?;
+                    if let Some((new, n)) = more {
+                        now = Some((new, n + now.map_or(0, |n| n.1)));
+                    }
+                }
                 self.wrong(wrong);
-                if let Some((new, n)) = new {
+                if let Some((new, n)) = now {
                     count += n;
                     self.book.pkg.write(&target, new.into_bytes());
                 }

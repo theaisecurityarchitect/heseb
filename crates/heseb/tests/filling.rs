@@ -1264,3 +1264,131 @@ fn data_brings_no_parts_of_the_document() {
         heseb::edit::edit(&file, &changes.to_string(), &Limits::default()).expect_err("an object"),
     );
 }
+
+/// A template with placeholders where only formulas and buttons hold them.
+fn rules_and_names() -> Vec<u8> {
+    let file = render(&json!({
+        "heseb": 1,
+        "names": { "Greeting": "=\"Dear {{name}}\"", "Rate": "=\"{{rate}}\"/100", "Twice": "=Rate*2", "Other": "=5" },
+        "sheets": [{ "name": "S", "rows": [
+            [{ "formula": "=Greeting" }, { "formula": "=Twice*10" }, { "formula": "=Other" }, { "value": "x", "note": "n" }],
+            [1, 2, 3], [{ "formula": "=B1+1" }]
+        ],
+        "conditional": [
+            { "range": "A1:A9", "when": "begins-with", "value": "{{name}}", "bold": true },
+            { "range": "B1:B9", "when": "contains", "value": "{{rate}}", "bold": true },
+            { "range": "C1:C9", "when": ">", "value": "=\"{{rate}}\"*1", "bold": true },
+            { "range": "D1:D9", "formula": "=$D1=\"{{name}}\"", "bold": true }
+        ],
+        "validations": [{ "range": "E1", "allow": "list", "values": ["none", "{{name}}"] }],
+        "charts": [{ "type": "column", "at": "H2", "series": [{ "name": "Of {{name}}", "values": "A2:C2" }] }]
+        }]
+    }));
+    changed(&file, &|name, text| {
+        if !name.contains("vmlDrawing") {
+            return text;
+        }
+        let button = "<v:shapetype id=\"_x0000_t201\" coordsize=\"21600,21600\" o:spt=\"201\" path=\"m,l,21600r21600,l21600,xe\"><v:stroke joinstyle=\"miter\"/><v:path shadowok=\"f\" o:extrusionok=\"f\" strokeok=\"f\" fillok=\"f\" o:connecttype=\"rect\"/><o:lock v:ext=\"edit\" shapetype=\"t\"/></v:shapetype><v:shape id=\"_x0000_s1030\" type=\"#_x0000_t201\" style=\"position:absolute;margin-left:50pt;margin-top:80pt;width:140pt;height:40pt;z-index:9;mso-wrap-style:tight\" o:button=\"t\" fillcolor=\"buttonFace [67]\" strokecolor=\"windowText [64]\" o:insetmode=\"auto\"><v:fill color2=\"buttonFace [67]\" o:detectmouseclick=\"t\"/><o:lock v:ext=\"edit\" rotation=\"t\"/><v:textbox style=\"mso-direction-alt:auto\" o:singleclick=\"f\"><div style=\"text-align:center\"><font face=\"Calibri\" size=\"220\" color=\"#000000\">Send to {{na</font><font face=\"Calibri\" size=\"220\" color=\"#FF0000\">me}} now</font></div></v:textbox><x:ClientData ObjectType=\"Button\"><x:Anchor>0, 20, 5, 10, 3, 20, 8, 10</x:Anchor><x:PrintObject>False</x:PrintObject><x:AutoFill>False</x:AutoFill><x:TextHAlign>Center</x:TextHAlign><x:TextVAlign>Center</x:TextVAlign></x:ClientData></v:shape></xml>";
+        text.replace("</xml>", button)
+    })
+}
+
+#[test]
+fn names_rules_and_buttons_are_filled() {
+    let file = rules_and_names();
+    let data = json!({ "heseb": 1, "fill": true, "data": { "name": "A&B \"C\"\nLtd", "rate": 7 } });
+    let done = edit(&file, &data);
+    assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+    let all = parts(&done.xlsx);
+    for (part, text) in &all {
+        assert!(!text.contains("{{"), "{part}: {text}");
+    }
+    if let Ok(to) = std::env::var("KEEP_FILLED") {
+        std::fs::write(to, &done.xlsx).expect("written");
+    }
+    let book = &all["xl/workbook.xml"];
+    assert!(book.contains(">\"Dear A&amp;B \"\"C\"\"\nLtd\"<"), "{book}");
+    assert!(book.contains(">7/100<"), "{book}");
+    // What uses the names is calculated again, also through another name.
+    let out = cells(&done.xlsx, 0);
+    assert!(
+        out["A1"].ends_with("Dear A&amp;B \"C\"\nLtd"),
+        "{}",
+        out["A1"]
+    );
+    assert!(
+        out["B1"].ends_with("-> 1.4000000000000001"),
+        "{}",
+        out["B1"]
+    );
+    assert!(
+        out["A3"].ends_with("-> 2.4000000000000004"),
+        "{}",
+        out["A3"]
+    );
+    assert!(out["C1"].ends_with("-> 5"), "{}", out["C1"]);
+    let sheet = &all["xl/worksheets/sheet1.xml"];
+    // As many characters are compared as the text has now.
+    assert!(
+        sheet.contains("LEFT(A1,11)=\"A&amp;B \"\"C\"\"\nLtd\""),
+        "{sheet}"
+    );
+    assert!(sheet.contains("SEARCH(\"7\",B1)"), "{sheet}");
+    assert!(sheet.contains("<formula>7*1</formula>"), "{sheet}");
+    assert!(
+        sheet.contains("<formula1>\"none,A&amp;B \"\"C\"\"\nLtd\"</formula1>"),
+        "{sheet}"
+    );
+    let chart = &all["xl/charts/chart1.xml"];
+    assert!(chart.contains(">Of A&amp;B \"C\"\nLtd<"), "{chart}");
+    let vml = all
+        .iter()
+        .find(|p| p.0.contains("vmlDrawing"))
+        .expect("vml")
+        .1;
+    assert!(
+        vml.contains("color=\"#000000\">Send to A&amp;B \"C\"<br/>Ltd</font>"),
+        "{vml}"
+    );
+    assert!(vml.contains("color=\"#FF0000\"> now</font>"), "{vml}");
+}
+
+#[test]
+fn what_is_wrong_in_names_and_rules_is_said() {
+    let file = rules_and_names();
+    let found = edit_refused(
+        &file,
+        &json!({ "heseb": 1, "fill": true, "data": { "name": "x" } }),
+    );
+    assert!(
+        found.iter().any(|p| p.path == "/fill/names/Rate"),
+        "{found:?}"
+    );
+    let long = json!({ "heseb": 1, "fill": true, "data": { "name": "x".repeat(300), "rate": 1 } });
+    let found = edit_refused(&file, &long);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.path == "/fill/names/Greeting" && p.message.contains("255")),
+        "{found:?}"
+    );
+    let data = json!({ "heseb": 1, "fill": true, "data": { "name": "x", "rate": 1 } });
+    let odd = changed(&file, &|name, text| {
+        if name == "xl/workbook.xml" {
+            text.replace(">5<", ">5+{{rate}}<")
+        } else {
+            text
+        }
+    });
+    let done = edit(&odd, &data);
+    assert!(warned(&done, "Other"), "{:?}", done.warnings);
+    let empty = json!({ "heseb": 1, "fill": true, "data": { "name": "", "rate": 1 } });
+    let only = changed(&file, &|_, text| text.replace("none,{{name}}", "{{name}}"));
+    let found = edit_refused(&only, &empty);
+    assert!(
+        found
+            .iter()
+            .any(|p| p.path == "/fill/S/rules" && p.message.contains("choices")),
+        "{found:?}"
+    );
+}

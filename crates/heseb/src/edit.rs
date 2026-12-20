@@ -1924,6 +1924,17 @@ pub fn edit_with(
         None => (None, HashSet::new(), Vec::new()),
     };
 
+    // ----- names -----
+    let mut in_names = 0usize;
+    if let Some(f) = filler.as_mut().filter(|_| edit.fill) {
+        let (count, users) = w.fill_names(f, &mut earlier).map_err(Error::Input)?;
+        in_names = count;
+        stirred.extend(users);
+        if !w.problems.is_empty() {
+            return Err(Error::Invalid(w.problems));
+        }
+    }
+
     // ----- looks -----
     let mut style_book = styles::StyleBook::new();
     let dressed = (w.dress(&edit, &mut style_book, &mut earlier)).map_err(Error::Input)?;
@@ -2190,7 +2201,7 @@ pub fn edit_with(
     w.set_rows(&edit.rows, &plan, &growths);
     let places = match &mut filler {
         Some(f) if edit.fill => w
-            .fill_texts(f, &growths, &mut style_book)
+            .fill_texts(f, &growths, &mut style_book, in_names)
             .map_err(Error::Input)?,
         _ => {
             w.fill_labels(None, &growths).map_err(Error::Input)?;
