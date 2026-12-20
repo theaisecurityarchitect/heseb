@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use serde_json::{Value as Json, json};
 
-use crate::addr::{CellRef, Range};
+use crate::addr::{CellRef, Range, quote_sheet};
 use crate::book::{
     Book, BookKind, BookPivot, CellIx, CellKind, FormulaKind, ReadLimits, SheetIndex,
 };
@@ -28,7 +28,7 @@ use crate::build::shift;
 use crate::decode::{Cx, Decode, Defs, OneOrMany, decode_object, segment as esc, suggest};
 use crate::files::Files;
 use crate::formula::Value;
-use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
+use crate::formula::ast::{Area, AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
 use crate::formula::check::{
     NameGraph, NameIn, calls_unknown, check, first_way_out, name_key, note_copy, note_text,
     outside_warning, sound,
@@ -2656,6 +2656,7 @@ fn run(
                 .is_some_and(|(s, r)| counts_new(&w, s, r))
         });
     }
+    let mut loaded: Option<Loaded> = None;
     if calculates {
         let Earlier {
             distrust,
@@ -2973,6 +2974,11 @@ fn run(
                 }
             }
         }
+        loaded = Some(after);
+    }
+    // Names may work out the cells of charts.
+    if loaded.is_none() && w.book.names.iter().any(|n| n.refers.contains('(')) {
+        loaded = Some(w.load(true, &HashSet::new()));
     }
 
     // ----- the new content itself -----
@@ -3070,7 +3076,20 @@ fn run(
         let touched = |si: usize, row: u32, col: u32| {
             dressed.sheets.contains(&si) || writes[si].contains_key(&(row, col))
         };
-        w.draw(&written, &touched, &mut style_book)
+        let names: Vec<String> = w.book.sheets.iter().map(|s| s.name.clone()).collect();
+        let worked = |name: &str, sheet: Option<usize>| {
+            let a = loaded
+                .as_ref()?
+                .eng
+                .cells_of_name(name, sheet.unwrap_or(0) as u32)?;
+            let mut area = Area::cell(0, 0);
+            area.kind = AreaKind::Range;
+            area.range = a.range;
+            area.abs = [true; 4];
+            let sheet = quote_sheet(names.get(a.sheet as usize)?);
+            Some(format!("{sheet}!{area}"))
+        };
+        w.draw(&written, &touched, &worked, &mut style_book)
             .map_err(Error::Input)?;
     }
     let rules = if joins {

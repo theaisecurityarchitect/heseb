@@ -516,7 +516,9 @@ Charts hold a copy of the numbers and labels they draw, and shapes that show a
 cell a copy of its text. Where the cells say something else now, the copies are
 written anew as Excel writes them, so that previews and other programs draw
 the right picture: what is hidden is left out unless the chart shows it, and
-a result that is left to Excel is missing. Charts nothing has changed for stay
+a result that is left to Excel is missing. Where a name works the cells out,
+as with `OFFSET` and `COUNTA` for a list that grows, the chart has those it
+gives now. Charts nothing has changed for stay
 byte for byte. Pivot tables over cells that change are filled anew by Excel
 when it opens the file; a warning names them, as other programs show the old
 numbers, and formulas that read them are left to Excel.
@@ -665,8 +667,6 @@ call themselves, before or after Heseb.
 
 - Slicers for pivot tables that are already there, where the field is grouped or
   calculated or the data come from outside the workbook.
-- Charts whose cells a formula works out, such as `OFFSET` in a name, keep their
-  copy of the numbers until Excel opens the file and reads the cells again.
 
 ## Limits
 

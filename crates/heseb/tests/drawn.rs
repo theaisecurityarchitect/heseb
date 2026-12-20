@@ -254,3 +254,23 @@ fn pivot_tables_over_changed_cells_are_filled_anew() {
     );
     assert!(!asked(&d.xlsx));
 }
+
+#[test]
+fn charts_whose_cells_a_name_works_out() {
+    for calculates in [true, false] {
+        let more = match calculates {
+            true => json!({ "formula": "=SUM(B2:B9)" }),
+            false => json!(0),
+        };
+        let doc = json!({ "heseb": 1,
+            "names": { "Vals": "=OFFSET(S!$B$1,1,0,COUNTA(S!$A:$A)-1,1)" },
+            "sheets": [{ "name": "S", "rows": [["k", "v"], ["a", 1], ["b", 2]], "cells": { "H1": more },
+            "charts": [{ "type": "column", "at": "F2", "series": [{ "values": "B2:B3", "categories": "A2:A3" }] }] }] });
+        let mut all = parts(&render(&doc));
+        let chart = all.get_mut("xl/charts/chart1.xml").expect("a chart");
+        *chart = chart.replace("<c:f>S!$B$2:$B$3</c:f>", "<c:f>[0]!Vals</c:f>");
+        let change = json!({ "heseb": 1, "cells": { "S": { "A4": "c", "B4": 5 } } });
+        let d = done(&again(&all), &change);
+        assert_eq!(copy(&d.xlsx, 1, "[0]!Vals"), "numRef 3 0=1 1=2 2=5");
+    }
+}

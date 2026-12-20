@@ -762,6 +762,18 @@ impl Engine {
         self.names.get(&local).or_else(|| self.names.get(&lower))
     }
 
+    /// The cells a name works out, such as `OFFSET($A$1,0,0,COUNTA($A:$A))`,
+    /// after the calculation. `None` if it names none or nobody knows which.
+    pub fn cells_of_name(&self, name: &str, sheet: u32) -> Option<AreaRef> {
+        let def = self.name(name, sheet).filter(|d| d.known)?;
+        let home = def.scope.unwrap_or(sheet);
+        let mut cx = Cx::new(self, home, CellRef::new(0, 0), None);
+        match cx.eval(&def.expr).ok()? {
+            Value::Ref(a) => Some(a),
+            _ => None,
+        }
+    }
+
     /// Whether what a name stands for, as `sheet` sees it, may fill several
     /// cells. Remembered, as a formula may use a name thousands of times.
     pub fn name_spills(&self, name: &str, def: &NameDef, sheet: u32) -> bool {

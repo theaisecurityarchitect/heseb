@@ -23,6 +23,8 @@ struct Now<'w, 'a, 'l> {
     hidden: HashMap<usize, HashSet<u32>>,
     changed: &'w HashSet<usize>,
     touched: &'w dyn Fn(usize, u32, u32) -> bool,
+    /// The cells a name works out.
+    worked: &'w dyn Fn(&str, Option<usize>) -> Option<String>,
 }
 
 impl Now<'_, '_, '_> {
@@ -56,7 +58,11 @@ impl Cells for Now<'_, '_, '_> {
         let hits: Vec<_> = all.filter(|n| n.name.to_lowercase() == name).collect();
         let own = hits.iter().find(|n| n.scope.is_some() && n.scope == sheet);
         let pick = own.or_else(|| hits.iter().find(|n| n.scope.is_none()))?;
-        Some(pick.refers.clone())
+        // Behind a function stands a formula that works the cells out.
+        match pick.refers.contains('(') && !pick.refers.starts_with('(') {
+            true => (self.worked)(&name, sheet),
+            false => Some(pick.refers.clone()),
+        }
     }
 
     fn cell(&mut self, sheet: usize, row: u32, col: u32) -> Result<Shown, String> {
@@ -140,6 +146,7 @@ impl Work<'_, '_> {
             hidden: HashMap::new(),
             changed,
             touched: &|_, _, _| true,
+            worked: &|_, _| None,
         };
         let cells = cells.iter();
         cells.map(|c| Ok(now.cell(c.0, c.1, c.2)?.code)).collect()
@@ -159,6 +166,7 @@ impl Work<'_, '_> {
             hidden: HashMap::new(),
             changed,
             touched: &|_, _, _| true,
+            worked: &|_, _| None,
         };
         let cells = cells.iter();
         cells.map(|c| now.cell(c.0, c.1, c.2)).collect()
@@ -184,6 +192,7 @@ impl Work<'_, '_> {
             hidden: HashMap::new(),
             changed,
             touched: &|_, _, _| true,
+            worked: &|_, _| None,
         };
         let mut caches = Caches::new(&mut now, &locale, true);
         caches.from_1904 = from_1904;
@@ -233,11 +242,13 @@ impl Work<'_, '_> {
     }
 
     /// Writes what charts and shapes keep of cells anew, where the cells say
-    /// something else now. `changed` are the sheets that were written.
+    /// something else now. `changed` are the sheets that were written,
+    /// `worked` says which cells a name works out.
     pub(super) fn draw(
         &mut self,
         changed: &HashSet<usize>,
         touched: &dyn Fn(usize, u32, u32) -> bool,
+        worked: &dyn Fn(&str, Option<usize>) -> Option<String>,
         looks: &mut StyleBook,
     ) -> Result<(), String> {
         let mut parts: Vec<String> = Vec::new();
@@ -269,6 +280,7 @@ impl Work<'_, '_> {
             hidden: HashMap::new(),
             changed,
             touched,
+            worked,
         };
         let mut caches = Caches::new(&mut now, &locale, false);
         caches.from_1904 = from_1904;
