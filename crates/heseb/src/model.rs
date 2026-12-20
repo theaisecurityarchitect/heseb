@@ -1146,7 +1146,7 @@ object! {
         pub columns: Vec<String>,
         /// The fields that filter the whole table, shown above it.
         pub filters: Vec<String>,
-        /// The labels that count, by field, such as { "Region": { "only": ["East"] } }. The field stands in the table or has a slicer.
+        /// The labels that count, by field, such as { "Region": { "only": ["East"] } } or { "Region": { "when": "top", "value": 5 } }. The field stands in the table or has a slicer.
         pub filter: BTreeMap<String, FilterColumn>,
         /// The fields summed up: headers, or objects with "field", "function", "name" and "format".
         pub values: Vec<PivotValueSpec>,
@@ -1175,6 +1175,8 @@ object! {
         pub min: Option<Value>,
         /// The upper bound of "between" and "not-between".
         pub max: Option<Value>,
+        /// For pivot tables: the heading of a value. The condition is then about that number of each label; also "top" and "bottom", with how many as "value".
+        pub by: Option<String>,
     }
 }
 

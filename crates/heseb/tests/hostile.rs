@@ -1471,7 +1471,7 @@ fn pivot_tables_of_many_fields_and_formulas_around_them() {
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 
     // Running totals that all read each other and, at the end, the pivot.
-    let rows: Vec<String> = (2..4000)
+    let rows: Vec<String> = (2..1000)
         .map(|r| format!(r#"[{{ "formula": "=SUM(A$1:A{})" }}]"#, r - 1))
         .collect();
     let json = format!(
@@ -1481,13 +1481,12 @@ fn pivot_tables_of_many_fields_and_formulas_around_them() {
         rows.join(",")
     );
     let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        p.warnings.iter().any(|w| w
-            .message
-            .contains("3999 formula(s) read cells of a pivot table")),
-        "{:?}",
-        p.warnings
-    );
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let last = &p.sheets[2].cells[&(998, 0)].content;
+    let heseb::build::Content::Formula(f) = last else {
+        panic!("{last:?}");
+    };
+    assert_eq!(f.result, Some(heseb::formula::Value::Num(2f64.powi(997))));
 }
 
 #[test]

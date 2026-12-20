@@ -2686,8 +2686,9 @@ fn run(
             let places: Vec<(u32, Range)> = (pivots.iter().map(|p| (p.sheet as u32, p.place)))
                 .chain(rooms.map(|r| (r.0 as u32, r.1)))
                 .collect();
-            after.eng.forget_readers(
-                &places,
+            let readers = after.eng.readers_of(&places);
+            after.eng.forget(
+                &readers,
                 "it reads a pivot table that Excel fills anew when it opens the file",
             );
         }

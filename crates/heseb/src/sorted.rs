@@ -112,6 +112,17 @@ impl<K: Ord + Copy, V> Sorted<K, V> {
         None
     }
 
+    /// Takes a value out.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let (block, at) = self.find(key);
+        let (_, value) = self.blocks.get_mut(block)?.remove(at.ok()?);
+        if self.blocks[block].is_empty() {
+            self.blocks.remove(block);
+        }
+        self.len -= 1;
+        Some(value)
+    }
+
     /// All entries in the order of the keys.
     pub fn iter(&self) -> Iter<'_, K, V> {
         self.blocks.iter().flatten().map(|(k, v)| (k, v))
@@ -203,6 +214,10 @@ mod tests {
                     *b.get_mut(&key).expect("the same") += 1;
                 }
             }
+            for key in (0..100_100).step_by(3) {
+                assert_eq!(a.remove(&key), b.remove(&key));
+            }
+            assert!(a.iter().eq(b.iter()) && a.len() == b.len());
             a.retain(|k, v| (k + v) % 3 == 0);
             b.retain(|k, v| (*k + *v) % 3 == 0);
             assert!(a.iter().eq(b.iter()) && a.len() == b.len());

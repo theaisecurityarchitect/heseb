@@ -40,6 +40,7 @@ mod filter;
 pub(crate) mod newer;
 mod pivot;
 mod pivot_fill;
+mod pivot_settle;
 mod slicers;
 pub use comments::{MAX_COMMENTS, MAX_NOTE, PlanComment, Said};
 pub use drawings::{DEGREE, Dash, PlanImage, PlanShape, PlanTextBox};
@@ -626,7 +627,12 @@ struct Builder<'a> {
     pivot_work: u64,
     /// The checked pivot tables of each sheet, until they are placed.
     planned: Option<Vec<Vec<(usize, PlanPivot)>>>,
-    /// The formulas that read a pivot table.
+    /// Those that were worked out while formulas were calculated, by name.
+    pivot_fills: BTreeMap<String, pivot_settle::Filled>,
+    /// Those that read another one that is not worked out: where they
+    /// start, and what is wrong with them if it never is.
+    pivot_waits: Vec<pivot_settle::Waiting>,
+    /// The formulas that read a pivot table that is not worked out.
     pivot_readers: HashSet<u32>,
     /// The labels filters of pivot tables ask for in vain.
     pivot_lacks: Vec<pivot::Missing>,
@@ -760,6 +766,8 @@ pub(crate) fn build_on(
         pivot_text: 0,
         pivot_work: 0,
         planned: None,
+        pivot_fills: BTreeMap::new(),
+        pivot_waits: Vec::new(),
         pivot_readers: HashSet::new(),
         pivot_lacks: Vec::new(),
         pivots: 0,
@@ -3570,16 +3578,9 @@ impl Builder<'_> {
             self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
         }
 
-        // What reads a pivot table is not known, and no filter may take it
-        // for the empty cells it was calculated with.
-        self.plan_pivots();
-        // Now that they are known they can be asked.
-        if self.cx.count() == 0 && self.eng.asks_pivots() {
-            self.eng.recalculate();
-            // A pivot table may count what asks it.
-            self.report_circles();
-            self.settle_pivots();
-        }
+        // Pivot tables sum up the results, and formulas may read or ask
+        // them.
+        self.settle_pivots();
 
         // Filters hide rows by what the cells give. Subtotals leave hidden
         // rows out, so they are calculated again.
@@ -3601,11 +3602,11 @@ impl Builder<'_> {
                     self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
                 }
                 // What the pivot tables sum up may have changed.
-                if self.pivots > 0 {
-                    self.settle_pivots();
-                }
+                self.settle_pivots();
             }
         }
+
+        self.end_pivots();
 
         // Results.
         let mut left_out = 0u64;

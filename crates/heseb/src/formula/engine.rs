@@ -456,6 +456,21 @@ impl Engine {
         );
     }
 
+    /// Takes a value out of a cell that [`Self::set_value`] put there.
+    pub fn clear_value(&mut self, sheet: u32, cell: CellRef) {
+        if let Some(rows) = self.sheets[sheet as usize].cols.get_mut(&cell.col) {
+            if rows.get(&cell.row).is_some_and(|s| s.formula.is_none()) {
+                rows.remove(&cell.row);
+            }
+        }
+    }
+
+    /// Whether nothing stands in a range, be it a value or a formula.
+    pub fn is_free(&self, sheet: u32, range: &Range) -> bool {
+        let mut columns = self.sheets[sheet as usize].cols.range(range.c1..=range.c2);
+        columns.all(|(_, rows)| rows.range(range.r1..=range.r2).next().is_none())
+    }
+
     /// Puts a formula into a cell and gives its index.
     pub fn set_formula(
         &mut self,
@@ -1051,6 +1066,10 @@ impl Engine {
                 self.note_unsized(f, None);
             }
         }
+        self.run_all();
+    }
+
+    fn run_all(&mut self) {
         for f in 0..self.formulas.len() as u32 {
             if self.formulas[f as usize].state == State::Done {
                 continue;
@@ -1435,19 +1454,38 @@ impl Engine {
         self.calculate();
     }
 
-    /// Makes unknown every formula that reads any of these cells, directly or
-    /// through other formulas, and keeps it so. Returns them in rising
-    /// order. In doubt a formula is among them.
-    pub fn forget_readers(&mut self, cells: &[(u32, Range)], why: &str) -> Vec<u32> {
-        let readers = self.readers_of(cells);
-        for &f in &readers {
+    /// Calculates some formulas anew, also those made unknown by
+    /// [`Self::forget`]. Nothing else may read them, and what one of them
+    /// fills may be read by any formula: then all are calculated, as with
+    /// `all`.
+    pub fn calculate_again(&mut self, some: &[u32], all: bool) {
+        for &f in some {
+            self.formulas[f as usize].opaque = false;
+        }
+        let spills = |f: &u32| self.formulas[*f as usize].may_spill;
+        if all || self.out_of_budget || some.iter().any(spills) {
+            self.recalculate();
+            return;
+        }
+        for &f in some {
+            let f = &mut self.formulas[f as usize];
+            f.outcome = Outcome::Pending;
+            f.circular = false;
+            f.state = State::New;
+        }
+        self.run_all();
+    }
+
+    /// Makes formulas unknown, until they are calculated again.
+    pub fn forget(&mut self, readers: &[u32], why: &str) {
+        for &f in readers {
             let fm = &mut self.formulas[f as usize];
             fm.outcome = Outcome::Unknown(why.into());
             fm.state = State::Done;
             fm.opaque = true;
             fm.spill = None;
         }
-        for &f in &readers {
+        for &f in readers {
             self.note_unsized(f, None);
         }
         if !readers.is_empty() {
@@ -1460,10 +1498,11 @@ impl Engine {
                 }
             }
         }
-        readers
     }
 
-    fn readers_of(&self, cells: &[(u32, Range)]) -> Vec<u32> {
+    /// Every formula that reads any of these cells, directly or through
+    /// other formulas, in rising order. In doubt a formula is among them.
+    pub fn readers_of(&self, cells: &[(u32, Range)]) -> Vec<u32> {
         let all = || (0..self.formulas.len() as u32).collect();
         self.steps.set(0);
         let mut found: Vec<bool> = vec![false; self.formulas.len()];

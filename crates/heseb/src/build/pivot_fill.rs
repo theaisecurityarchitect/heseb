@@ -4,6 +4,7 @@
 //! programs that never do, the cells show what is put here.
 
 use super::pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape};
+use super::pivot_settle::Fill;
 use super::*;
 pub(super) use crate::formula::functions::pivot::Label;
 use crate::formula::functions::pivot::Tally;
@@ -322,7 +323,9 @@ impl Builder<'_> {
                 mine.push(i);
             }
             let mut order: Vec<u32> = (0..list.len() as u32).collect();
-            order.sort_by(|a, b| list[*a as usize].0.order(&list[*b as usize].0));
+            let names: Vec<Label> = list.iter().map(|l| l.0.clone()).collect();
+            let arranged = Label::arrange(&names);
+            order.sort_by(|a, b| arranged(&names[*a as usize], &names[*b as usize]));
             let mut place = vec![0u32; list.len()];
             for (to, from) in order.iter().enumerate() {
                 place[*from as usize] = to as u32;
@@ -381,9 +384,8 @@ impl Builder<'_> {
         }
     }
 
-    /// Works out a pivot table and puts it into its cells. Says why if it
-    /// cannot.
-    pub(super) fn fill_pivot(&mut self, si: usize, p: &mut PlanPivot) -> Result<(), String> {
+    /// Works out a pivot table. Says why if it cannot.
+    pub(super) fn fill_pivot(&mut self, si: usize, p: &PlanPivot) -> Result<Fill, String> {
         let words = words(self.fmt.locale.lang);
         let r = p.source.range;
         let last = r.r2.min(self.filled_rows(p.source.sheet) - 1).max(r.r1);
@@ -646,11 +648,9 @@ impl Builder<'_> {
         if out.full {
             return Err("its labels are too long".into());
         }
-        self.text = self.limits.text_bytes - out.left;
+        let text = (self.limits.text_bytes - out.left) - self.text;
+        let mut cells = Vec::with_capacity(out.list.len());
         for (row, col, content, format, label) in out.list {
-            if !self.count_cell("") {
-                return Ok(());
-            }
             let mut style = self.context(si, row, col);
             let props = StyleProps {
                 format,
@@ -671,15 +671,14 @@ impl Builder<'_> {
                 style,
                 extra: None,
             };
-            self.sheets[si].cells.insert((row, col), cell);
+            cells.push(((row, col), cell));
         }
-        let end = (body.r2 + 1, (body.c2 + 1).max(left + 2));
-        let s = &mut self.sheets[si];
-        s.used_rows = s.used_rows.max(end.0);
-        s.used_cols = s.used_cols.max(end.1);
-        p.body = Some(body);
-        p.shape = Some(Box::new(shape));
-        Ok(())
+        Ok(Fill {
+            cells,
+            text,
+            body,
+            shape: Box::new(shape),
+        })
     }
 
     /// The labels of a field as the file describes them.
@@ -721,27 +720,6 @@ impl Builder<'_> {
         match l.1 {
             Some(at) if l.0 != Label::Blank => self.shown(p.source.sheet, at.row, at.col),
             _ => words(self.fmt.locale.lang).blank.to_owned(),
-        }
-    }
-
-    /// The formulas that read cells of pivot tables. They were calculated
-    /// while those cells were empty, so their results go.
-    pub(super) fn forget_pivot_readers(&mut self, rooms: &[(u32, Range)]) {
-        let mut readers = self.eng.forget_readers(rooms, "it reads a pivot table");
-        // They may have been told already.
-        readers.retain(|f| self.pivot_readers.insert(*f));
-        if let Some(first) = readers.first() {
-            let p = &self.pending[*first as usize];
-            let path = Arc::clone(&p.path);
-            let place = format!("{}!{}", quote_sheet(&self.sheets[p.sheet].name), p.cell);
-            self.warn(
-                &path,
-                format!(
-                    "{} formula(s) read cells of a pivot table, such as {place}; Excel calculates them when the file is opened",
-                    readers.len()
-                ),
-                Some("to have the result in the file, ask with GETPIVOTDATA, or read the source with SUMIFS and the like".into()),
-            );
         }
     }
 }

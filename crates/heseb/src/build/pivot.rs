@@ -7,7 +7,7 @@
 
 use super::pivot_fill::Label;
 use super::*;
-use crate::formula::functions::pivot::PivotInfo;
+use crate::formula::functions::pivot::{PivotInfo, Tally};
 use crate::formula::value::AreaRef;
 use crate::model::{FilterColumn, Pivot, PivotFunction, PivotLayout};
 
@@ -189,7 +189,7 @@ impl Builder<'_> {
         found
     }
 
-    fn pivot(
+    pub(super) fn pivot(
         &mut self,
         si: usize,
         p: &Pivot,
@@ -224,18 +224,10 @@ impl Builder<'_> {
                 r.r1 + 1
             );
             if text.trim().is_empty() {
-                let other = self.wb.sheets[source.sheet].pivots.iter().any(|o| {
-                    let at =
-                        o.at.as_deref()
-                            .map_or(Some(CellRef::new(0, 0)), |a| CellRef::parse(a.trim()));
-                    at.is_some_and(|at| at.row <= r.r1 && at.col <= col)
-                });
                 self.err(
                     &sp,
                     format!("the header cell {place} is empty; every column of the source of a pivot table needs a header"),
-                    other.then(|| {
-                        "the cells of another pivot table cannot be summed up; name the source of that one".into()
-                    }),
+                    None,
                 );
                 return None;
             }
@@ -501,11 +493,25 @@ impl Builder<'_> {
         }
         let mut chosen = Vec::new();
         let mut missing = Vec::new();
+        // What is decided by the numbers comes last.
+        filtered.sort_by_key(|(_, rule, _)| rule.by.is_some() || ranks(rule));
         for (f, rule, fp) in filtered {
-            let choice = self.pivot_choice(&source, (f, &fields[f]), rule, last, &fp)?;
+            let field = (f, fields[f].as_str());
+            let choice = match (&rule.only, rule.by.is_some() || ranks(rule)) {
+                (_, true) => {
+                    let values = values
+                        .iter()
+                        .filter_map(|v| Some((v, *headers.get(&v.field.trim().to_lowercase())?)))
+                        .collect::<Vec<_>>();
+                    self.pivot_by_number(&source, field, rule, &values, &chosen, last, &fp)?
+                }
+                (Some(_), false) => self.pivot_choice(&source, field, rule, last, &fp)?,
+                (None, false) => self.pivot_condition(&source, field, rule, last, &fp)?,
+            };
             chosen.push((f, choice.labels));
             missing.extend(choice.missing);
         }
+        chosen.sort_by_key(|c| c.0);
         let mut pivot = PlanPivot {
             name,
             at,
@@ -534,6 +540,166 @@ impl Builder<'_> {
         Some((pivot, missing))
     }
 
+    /// The labels of a field for which a condition holds.
+    fn pivot_condition(
+        &mut self,
+        source: &ChartRange,
+        (field, name): (usize, &str),
+        rule: &FilterColumn,
+        last: u32,
+        path: &str,
+    ) -> Option<Choice> {
+        let col = source.range.c1 + field as u32;
+        let rule = self.filter_rule(source.sheet, source.range, col, rule, path)?;
+        let list = filter::list_set(&rule);
+        let mut labels = HashSet::new();
+        // The empty rows below count as one.
+        let end = last + u32::from(source.range.r2 > last);
+        for row in source.range.r1 + 1..=end {
+            let seen = self.seen(source.sheet, row, col);
+            if seen.unknown || filter::passes(&rule, &list, &seen) {
+                labels.extend(self.label(source.sheet, row, col));
+            }
+        }
+        Some(Choice::of(labels, name, path))
+    }
+
+    /// The labels of a field whose numbers meet a condition, or are the
+    /// highest or the lowest.
+    #[allow(clippy::too_many_arguments)]
+    fn pivot_by_number(
+        &mut self,
+        source: &ChartRange,
+        (field, name): (usize, &str),
+        rule: &FilterColumn,
+        values: &[(&PlanPivotValue, usize)],
+        chosen: &[(usize, HashSet<Label>)],
+        last: u32,
+        path: &str,
+    ) -> Option<Choice> {
+        let r = source.range;
+        let by = match &rule.by {
+            None => values.first(),
+            Some(by) => {
+                let key = name_key(by);
+                let heading = |v: &PlanPivotValue| name_key(v.name.as_deref().unwrap_or(""));
+                let found = (values.iter().find(|v| heading(v.0) == key))
+                    .or_else(|| values.iter().find(|v| name_key(&v.0.field) == key));
+                if found.is_none() {
+                    let names: Vec<&str> = (values.iter())
+                        .filter_map(|v| v.0.name.as_deref())
+                        .collect();
+                    self.err(
+                        &format!("{path}/by"),
+                        format!("the pivot table has no value \"{by}\""),
+                        suggest(by, &names)
+                            .or_else(|| Some(format!("it has {}", names.join(", ")))),
+                    );
+                }
+                found
+            }
+        };
+        let &(value, at) = by?;
+        // ----- the condition -----
+        let rank = match ranks(rule) {
+            false => None,
+            true => {
+                let many = rule.value.as_ref().and_then(Json::as_f64);
+                let many = many.filter(|n| n.fract() == 0.0 && (1.0..=10_000.0).contains(n));
+                if many.is_none() || rule.min.is_some() || rule.max.is_some() || rule.only.is_some()
+                {
+                    self.err(
+                        path,
+                        "\"top\" and \"bottom\" take how many labels to show as \"value\", from 1 to 10000",
+                        Some("such as { \"when\": \"top\", \"value\": 5 }".into()),
+                    );
+                }
+                Some(many? as usize)
+            }
+        };
+        let condition = match rank {
+            Some(_) => None,
+            None => {
+                let plain = FilterColumn {
+                    by: None,
+                    ..rule.clone()
+                };
+                let found = self.filter_rule(source.sheet, r, r.c1 + at as u32, &plain, path)?;
+                let number = |v: &(_, FilterValue)| matches!(v.1, FilterValue::Number(_));
+                let fits = matches!(&found, FilterRule::Custom { first, second, .. }
+                    if number(first) && second.as_ref().is_none_or(number));
+                if !fits {
+                    self.err(
+                        path,
+                        "with \"by\" a condition compares with numbers",
+                        Some(
+                            "such as { \"when\": \">=\", \"value\": 100, \"by\": \"Total\" }"
+                                .into(),
+                        ),
+                    );
+                    return None;
+                }
+                Some(found)
+            }
+        };
+        // ----- the numbers -----
+        let work = u64::from(last - r.r1 + 1) * (chosen.len() as u64 + 2);
+        if !self.spend_rows(work, path) {
+            return None;
+        }
+        let mut all: HashMap<Label, Tally> = HashMap::new();
+        let mut known = true;
+        for row in r.r1 + 1..=last {
+            let label = |f: usize| self.label(source.sheet, row, r.c1 + f as u32);
+            let counts =
+                (chosen.iter()).all(|(f, labels)| label(*f).is_none_or(|l| labels.contains(&l)));
+            let (Some(l), Some(v)) = (
+                label(field),
+                self.plan_value(source.sheet, row, r.c1 + at as u32),
+            ) else {
+                known = false;
+                continue;
+            };
+            let tally = all.entry(l).or_insert(Tally::NEW);
+            if counts {
+                tally.add(&v);
+            }
+        }
+        if !known {
+            // It is asked again when the source is known.
+            return Some(Choice {
+                labels: all.into_keys().collect(),
+                missing: None,
+            });
+        }
+        let mut found: Vec<(f64, Label)> = (all.into_iter())
+            .filter_map(|(l, t)| match t.result(value.function)? {
+                Value::Num(n) => Some((n, l)),
+                _ => None,
+            })
+            .collect();
+        match (rank, condition) {
+            (Some(many), _) => {
+                let top = is_top(rule);
+                found.sort_by(|a, b| match top {
+                    true => b.0.total_cmp(&a.0),
+                    false => a.0.total_cmp(&b.0),
+                });
+                // Those equal to the last one count as well.
+                if let Some(edge) = found.get(many - 1).map(|f| f.0) {
+                    found.retain(|f| if top { f.0 >= edge } else { f.0 <= edge });
+                }
+            }
+            (None, Some(rule)) => {
+                let list = filter::list_set(&rule);
+                found.retain(|f| filter::passes(&rule, &list, &filter::Seen::number(f.0)));
+            }
+            (None, None) => {}
+        }
+        let labels = found.into_iter().map(|f| f.1).collect();
+        Some(Choice::of(labels, name, path))
+    }
+
     /// The labels of a field that a filter lets through.
     fn pivot_choice(
         &mut self,
@@ -551,8 +717,8 @@ impl Builder<'_> {
         else {
             self.err(
                 path,
-                "a field of a pivot table is filtered by the labels to show",
-                Some("such as { \"only\": [\"East\", \"West\"] }".into()),
+                "a field of a pivot table is filtered by \"only\" or by \"when\", one of the two",
+                Some("such as { \"only\": [\"East\", \"West\"] } or { \"when\": \"top\", \"value\": 5 }".into()),
             );
             return None;
         };
@@ -668,6 +834,30 @@ struct Choice {
     missing: Option<Missing>,
 }
 
+impl Choice {
+    /// A pivot table shows at least one label of each field.
+    fn of(labels: HashSet<Label>, name: &str, path: &str) -> Self {
+        let missing = labels.is_empty().then(|| {
+            (
+                path.to_owned(),
+                format!("no label of \"{name}\" meets the condition"),
+                "a pivot table shows at least one label of each field".to_owned(),
+            )
+        });
+        Self { labels, missing }
+    }
+}
+
+/// Whether a filter takes the highest.
+fn is_top(rule: &FilterColumn) -> bool {
+    (rule.when.as_ref()).is_some_and(|w| w.trim().eq_ignore_ascii_case("top"))
+}
+
+/// Whether a filter takes the highest or the lowest.
+fn ranks(rule: &FilterColumn) -> bool {
+    is_top(rule) || (rule.when.as_ref()).is_some_and(|w| w.trim().eq_ignore_ascii_case("bottom"))
+}
+
 pub(super) type Missing = (String, String, String);
 
 /// A name of a pivot table, alike for all that mean the same.
@@ -676,10 +866,10 @@ pub(super) fn name_key(name: &str) -> String {
 }
 
 /// The columns slicers ask for, by the names of the pivot tables.
-type Asked = HashMap<String, BTreeSet<String>>;
+pub(super) type Asked = HashMap<String, BTreeSet<String>>;
 
 /// What the function `GETPIVOTDATA` has to know of a pivot table.
-fn pivot_info(si: usize, p: &PlanPivot) -> PivotInfo {
+pub(super) fn pivot_info(si: usize, p: &PlanPivot, waits: bool) -> PivotInfo {
     let place = |name: &String| p.fields.iter().position(|f| f == name);
     let places = |names: &[String]| names.iter().filter_map(place).collect();
     let filters = p.filters.len() as u32;
@@ -708,11 +898,9 @@ fn pivot_info(si: usize, p: &PlanPivot) -> PivotInfo {
         chosen: p.chosen.clone(),
         all_rows: p.column_totals,
         all_columns: p.row_totals,
+        waits,
     }
 }
-
-/// A pivot table and its place in the list of its sheet.
-type Planned = Vec<(usize, PlanPivot)>;
 
 impl Builder<'_> {
     /// The cells a pivot table may come to fill, at the most.
@@ -761,113 +949,6 @@ impl Builder<'_> {
             c1: p.at.col,
             r2: (u64::from(p.at.row) + height - 1).min(u64::from(MAX_ROWS - 1)) as u32,
             c2: (u64::from(p.at.col) + width - 1).min(u64::from(MAX_COLS - 1)) as u32,
-        }
-    }
-
-    /// Checks all the pivot tables, after the calculation and before
-    /// anything is decided by its results. It is done again when filters
-    /// have changed the results.
-    pub(super) fn plan_pivots(&mut self) {
-        let wb = self.wb;
-        self.pivots = 0;
-        self.pivot_text = 0;
-        let mut all: Vec<Planned> = Vec::new();
-        let mut asked = Asked::new();
-        let mut lacking = Vec::new();
-        for s in wb.sheets.iter().flat_map(|s| &s.slicers) {
-            // A slicer with more names is refused later.
-            for name in s.pivot.0.iter().take(self.limits.pivots) {
-                let columns = asked.entry(name_key(name)).or_default();
-                columns.insert(s.column.trim().to_lowercase());
-            }
-        }
-        'sheets: for (si, s) in wb.sheets.iter().enumerate() {
-            let mut here = Vec::new();
-            for (i, p) in s.pivots.iter().enumerate() {
-                let path = format!("/sheets/{si}/pivots/{i}");
-                self.pivots += 1;
-                if self.pivots > self.limits.pivots {
-                    self.err(
-                        &path,
-                        format!("a workbook has up to {} pivot tables", self.limits.pivots),
-                        None,
-                    );
-                    break 'sheets;
-                }
-                let number = self.pivots;
-                if let Some((pivot, missing)) = self.pivot(si, p, &path, number, &asked) {
-                    lacking.extend(missing);
-                    here.push((i, pivot));
-                }
-            }
-            all.push(here);
-        }
-        all.resize_with(wb.sheets.len(), Vec::new);
-        // None may sum up what another shows.
-        let mut rooms: Vec<(u32, Range)> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        let mut keys: HashSet<String> = HashSet::new();
-        for (si, here) in all.iter().enumerate() {
-            for (i, p) in here {
-                if !keys.insert(name_key(&p.name)) {
-                    self.err(
-                        &format!("/sheets/{si}/pivots/{i}/name"),
-                        format!("two pivot tables are named \"{}\"", p.name),
-                        Some("those without a name are PivotTable1, PivotTable2 and so on".into()),
-                    );
-                }
-                rooms.push((si as u32, p.room));
-                names.push(p.name.clone());
-            }
-        }
-        for (si, here) in all.iter().enumerate() {
-            for (i, p) in here {
-                let hit = rooms.iter().zip(&names).find(|((s, room), name)| {
-                    *s as usize == p.source.sheet
-                        && **name != p.name
-                        && room.overlaps(&p.source.range)
-                });
-                if let Some((_, name)) = hit {
-                    self.err(
-                        &format!("/sheets/{si}/pivots/{i}/source"),
-                        format!("the source takes in cells the pivot table \"{name}\" may come to fill"),
-                        Some("the cells of another pivot table cannot be summed up; name the source of that one".into()),
-                    );
-                }
-            }
-        }
-        let infos = all
-            .iter()
-            .enumerate()
-            .flat_map(|(si, here)| here.iter().map(move |(_, p)| pivot_info(si, p)));
-        self.eng.pivots = Some(infos.collect());
-        self.planned = Some(all);
-        self.pivot_lacks = lacking;
-        if !rooms.is_empty() && self.cx.count() == 0 {
-            self.forget_pivot_readers(&rooms);
-        }
-    }
-
-    /// Checks the pivot tables, and calculates again as long as what their
-    /// filters let through changes with the results.
-    pub(super) fn settle_pivots(&mut self) {
-        let choices = |b: &Self| -> Vec<Vec<(usize, HashSet<Label>)>> {
-            let all = b.planned.iter().flatten().flatten();
-            all.map(|(_, p)| p.chosen.clone()).collect()
-        };
-        for _ in 0..4 {
-            let before = choices(self);
-            self.plan_pivots();
-            if self.cx.count() > 0 || !self.eng.asks_pivots() || choices(self) == before {
-                return;
-            }
-            self.eng.recalculate();
-        }
-        // They go round in a circle, or too deep.
-        self.plan_pivots();
-        if self.cx.count() == 0 {
-            self.eng.pivots = None;
-            self.eng.recalculate();
         }
     }
 
@@ -941,36 +1022,6 @@ impl Builder<'_> {
                 );
             }
             self.sheets[si].pivots.push(pivot);
-        }
-    }
-
-    /// Puts the numbers of all pivot tables into their cells.
-    pub(super) fn fill_pivots(&mut self) {
-        if self.cx.count() > 0 {
-            return;
-        }
-        for si in 0..self.sheets.len() {
-            for i in 0..self.sheets[si].pivots.len() {
-                let mut p = self.sheets[si].pivots[i].clone();
-                let filtered = !p.chosen.is_empty() || !p.slicers.is_empty();
-                if let Err(why) = self.fill_pivot(si, &mut p) {
-                    if filtered {
-                        // The file has to say what the labels are.
-                        self.err(
-                            &format!("/sheets/{si}/pivots/{i}"),
-                            format!("a pivot table with a filter or a slicer has to be worked out here: {why}"),
-                            None,
-                        );
-                        return;
-                    }
-                    self.warn(
-                        &format!("/sheets/{si}/pivots/{i}"),
-                        format!("the pivot table is empty until Excel opens the file: {why}"),
-                        None,
-                    );
-                }
-                self.sheets[si].pivots[i] = p;
-            }
         }
     }
 }

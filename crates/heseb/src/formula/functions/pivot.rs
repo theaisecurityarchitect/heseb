@@ -12,6 +12,66 @@ use crate::formula::eval::Cx;
 use crate::formula::value::{AreaRef, Value, length, num_eq, parse_number, text_cmp};
 use crate::model::PivotFunction;
 
+/// The lists by which Excel orders names of months and weekdays, in lower
+/// case; a name may be written in several ways.
+const CALENDARS: [&[&str]; 8] = [
+    &[
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep/sept", "oct", "nov", "dec",
+    ],
+    &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ],
+    &[
+        "jan/jän", "feb", "mrz/mär", "apr", "mai", "jun", "jul", "aug", "sep/sept", "okt", "nov",
+        "dez",
+    ],
+    &[
+        "januar/jänner",
+        "februar",
+        "märz",
+        "april",
+        "mai",
+        "juni",
+        "juli",
+        "august",
+        "september",
+        "oktober",
+        "november",
+        "dezember",
+    ],
+    &["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+    &[
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+    ],
+    &["mo", "di", "mi", "do", "fr", "sa", "so"],
+    &[
+        "montag",
+        "dienstag",
+        "mittwoch",
+        "donnerstag",
+        "freitag",
+        "samstag/sonnabend",
+        "sonntag",
+    ],
+];
+
 /// A pivot table of the workbook, as far as `GETPIVOTDATA` minds.
 #[derive(Debug, Clone)]
 pub struct PivotInfo {
@@ -38,6 +98,8 @@ pub struct PivotInfo {
     pub all_rows: bool,
     /// Whether the total of all columns is shown, at the end of each row.
     pub all_columns: bool,
+    /// Whether what it sums up is not known yet.
+    pub waits: bool,
 }
 
 /// A label, such that two cells with the same label have the same.
@@ -75,6 +137,29 @@ impl Label {
             Self::Bool(_) => 2,
             Self::Error(_) => 3,
             Self::Blank => 4,
+        }
+    }
+
+    /// Puts labels in their order: names of months or of weekdays in that
+    /// of the calendar, if there are no other texts.
+    pub fn arrange<'l>(list: &'l [Self]) -> impl Fn(&Self, &Self) -> Ordering + use<'l> {
+        let texts = || {
+            list.iter().filter_map(|l| match l {
+                Self::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+        };
+        let place =
+            |names: &[&str], t: &str| names.iter().position(|n| n.split('/').any(|n| n == t));
+        let calendar = CALENDARS
+            .iter()
+            .find(|names| texts().take(100).all(|t| place(names, t).is_some()))
+            .filter(|names| texts().all(|t| place(names, t).is_some()));
+        move |a, b| match (a, b, calendar) {
+            (Self::Text(x), Self::Text(y), Some(names)) => place(names, x)
+                .cmp(&place(names, y))
+                .then_with(|| a.order(b)),
+            _ => a.order(b),
         }
     }
 
@@ -191,6 +276,11 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
     else {
         return Err(ErrKind::Ref.into());
     };
+    if p.waits {
+        return Err(Stop::Unknown(
+            "the pivot table it asks is not calculated here".into(),
+        ));
+    }
     if place.range.area() != 1 || (place.range.r1, place.range.c1) != (p.corner.row, p.corner.col) {
         return Err(Stop::Unknown(
             "GETPIVOTDATA is calculated here if its second argument is the top left corner of the pivot table, below its filters".into(),

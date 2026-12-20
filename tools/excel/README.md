@@ -22,3 +22,7 @@ hangs at `MUNIT(1E+10)`.
 
 They write to `target/excel-probe`, open only the workbooks they made, and close
 them again.
+
+Excel sometimes does not refresh the pivot tables of the first file of a run:
+words such as `Row Labels` then stay in English on an Excel of another
+language. Open that file once more.

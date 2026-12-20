@@ -794,22 +794,25 @@ Heseb works out the numbers and puts them into the cells, so that programs
 that do not calculate pivot tables show them too. **Excel works them out again
 when it opens the file** and may lay out details its own way; it then asks to
 save the file on closing. Labels stand in order: numbers, texts, then
-`(blank)` for empty cells. Texts are in the order of the alphabet; Excel puts
-names of months and weekdays in the order of the year and the week. The words around them, such as `Grand Total` and
+`(blank)` for empty cells. Texts are in the order of the alphabet, names of
+months and weekdays in that of the year and the week if a field has nothing
+else. The words around them, such as `Grand Total` and
 `Sum of Volume`, are English, or German with `"lang": "de"`. If a column of
 the source is headed `Sum of Volume` already, the heading is numbered, as
 `Sum of Volume2`.
 
-Formulas that read cells of a pivot table have no result in the file; Excel
-calculates them, and a warning says so. In a workbook with pivot tables the
-same holds for those that find their cells only while they are calculated, with
-`INDIRECT`, `OFFSET` or a range such as `INDEX(…):C9`. A filter that asks for such a result
-shows the row. One pivot table cannot sum up the cells of another. To have the number in the file, ask
-for it with `GETPIVOTDATA("Amount",Sum!$A$3,"Region","North")`, or read the
-source with `SUMIFS` and the like. The second argument is the top left corner
-of the table, below its filters; what the table does not show gives `#REF!`. A pivot table stays empty until Excel
-opens the file, also with a warning, if its source holds formulas Heseb does
-not calculate.
+Formulas may read the cells of a pivot table, and have their result in the
+file. A pivot table may also sum up the cells of another one: with the layout
+`tabular` the headings of that one are the names of its fields. What is in a
+circle, such as a source with a formula that reads its own pivot table, stays
+without numbers until Excel opens the file, and a warning says so. Formulas
+that look for the words around the labels, such as `Grand Total`, find nothing
+once Excel has put them into its own language. Surer are
+`GETPIVOTDATA("Amount",Sum!$A$3,"Region","North")` and reading the source with
+`SUMIFS` and the like. The second argument of `GETPIVOTDATA` is the top left
+corner of the table, below its filters; what the table does not show gives
+`#REF!`. A pivot table stays empty until Excel opens the file, also with a
+warning, if its source holds formulas Heseb does not calculate.
 
 The file also lists the labels of each field and says of each line whether it
 is a group, its total or the grand total, so that programs that read the table
@@ -824,8 +827,21 @@ table out again; it keeps the numbers of the file, and Heseb warns.
 `filters`, or that a slicer filters by. The other labels are left out of the
 table and of its totals, and of what `GETPIVOTDATA` gives; in Excel they can be
 ticked again. Upper and lower case count as the same, and a number may be given
-as the cell shows it. A label the source does not hold is an error. Conditions with
-`when` are for tables and ranges only. A pivot table with a filter or a slicer
+as the cell shows it. A label the source does not hold is an error. Instead
+of `only`, a condition picks the labels, with the words filters of tables have:
+
+| Filter | What is shown |
+| --- | --- |
+| `{ "when": "begins-with", "value": "North" }` | The labels that begin with it. |
+| `{ "when": ">=", "value": { "date": "2026-02-01" } }` | The dates from then on. |
+| `{ "when": "top", "value": 5, "by": "Total" }` | The five labels with the highest `Total`, and those equal to the last of them. `bottom` takes the lowest. |
+| `{ "when": ">", "value": 1000, "by": "Total" }` | The labels whose `Total` is greater. |
+
+`by` is the heading or the field of one of the `values`; `top` and `bottom`
+take the first one if it is left out. The numbers compared are those of a label in the whole table, after
+the filters of other fields. Which labels these are is settled when the file
+is made, as if somebody had ticked them: labels that come into the source
+later are shown. A pivot table with a filter or a slicer
 has to be worked out by Heseb, so a source with formulas Heseb does not
 calculate is an error there.
 

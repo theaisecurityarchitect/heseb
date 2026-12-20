@@ -2173,7 +2173,7 @@ fn pivot_tables_hold_their_numbers() {
 }
 
 #[test]
-fn what_reads_a_pivot_table_is_left_to_excel() {
+fn what_reads_a_pivot_table_has_a_result() {
     let json = r#"{ "heseb": 1, "sheets": [
         { "name": "Data", "rows": [["k", "v"], ["a", 1], ["b", 2]] },
         { "name": "P", "pivots": [{ "source": "Data!A1:B3", "rows": ["k"], "values": ["v"] }],
@@ -2183,15 +2183,10 @@ fn what_reads_a_pivot_table_is_left_to_excel() {
         heseb::build::Content::Formula(f) => f.result.clone(),
         other => panic!("{other:?}"),
     };
-    assert_eq!((result(0), result(1)), (None, None));
-    assert_eq!(result(2), Some(heseb::formula::Value::Num(3.0)));
-    assert!(
-        p.warnings.iter().any(|w| w
-            .message
-            .contains("2 formula(s) read cells of a pivot table")),
-        "{:?}",
-        p.warnings
-    );
+    let number = |n: f64| Some(heseb::formula::Value::Num(n));
+    assert_eq!((result(0), result(1)), (number(6.0), number(7.0)));
+    assert_eq!(result(2), number(3.0));
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
     // A source that is not known leaves the table to Excel.
     let json = json.replace(r#"["b", 2]"#, r#"["b", { "formula": "=P!B2" }]"#);
     let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
@@ -2207,7 +2202,7 @@ fn what_reads_a_pivot_table_is_left_to_excel() {
 
 #[test]
 fn pivot_tables_and_what_filters_see_of_them() {
-    // A formula that reads a pivot table is not known when a filter asks.
+    // A filter asks for what formulas read in a pivot table.
     let json = r#"{ "heseb": 1, "sheets": [
         { "name": "Data", "rows": [["k", "v"], ["a", 1], ["b", 2]] },
         { "name": "P", "pivots": [{ "source": "Data!A1:B3", "rows": ["k"], "values": ["v"] }] },
@@ -2218,13 +2213,19 @@ fn pivot_tables_and_what_filters_see_of_them() {
     let p = render(json);
     let sheet = &p["xl/worksheets/sheet3.xml"];
     assert_eq!(hidden_rows(sheet, 6), [5]);
-    // What is not known has no value in the file.
+    for (at, v) in [("B2", 1), ("B3", 3), ("E1", 9), ("E2", 5)] {
+        assert!(cell(sheet, at).contains(&format!("<v>{v}</v>")), "{at}");
+    }
+    // Nor is a row taken away for a result nobody knows.
+    let json = json.replace(r#"["b", 2]"#, r#"["b", { "formula": "=P!B2" }]"#);
+    let p = render(&json);
+    let sheet = &p["xl/worksheets/sheet3.xml"];
+    assert_eq!(hidden_rows(sheet, 6), [5]);
     for at in ["B2", "B3", "E1"] {
         let c = cell(sheet, at);
         assert!(c.contains("<f>") && !c.contains("<v>"), "{c}");
         assert!(!c.contains(" t="), "{c}");
     }
-    assert!(cell(sheet, "E2").contains("<v>5</v>"));
 }
 
 #[test]
@@ -2253,13 +2254,14 @@ fn headings_of_pivot_tables_that_are_taken() {
 }
 
 #[test]
-fn pivot_tables_do_not_sum_up_each_other() {
+fn pivot_tables_sum_up_each_other() {
     let json = |source: &str| {
         format!(
             r#"{{ "heseb": 1, "sheets": [
             {{ "name": "Data", "rows": [["k", "v"], ["a", 1], ["b", 2]] }},
             {{ "name": "P", "cells": {{ "A20": "k", "B20": "v", "A21": "a", "B21": 2 }},
-               "pivots": [{{ "source": "Data!A1:B3", "rows": ["k"], "values": ["v"] }}] }},
+               "pivots": [{{ "source": "Data!A1:B3", "rows": ["k"], "layout": "tabular",
+                            "values": [{{ "field": "v", "name": "sum" }}] }}] }},
             {{ "name": "Q", "pivots": [{{ "source": "{source}", "rows": ["k"], "values": ["v"] }}] }}] }}"#
         )
     };
@@ -2269,9 +2271,19 @@ fn pivot_tables_do_not_sum_up_each_other() {
     };
     assert_eq!(problem("P!A20:B21"), "");
     let p = problem("P!A2:B5");
-    assert!(p.contains("another pivot table cannot be summed up"), "{p}");
-    let p = problem("P!A1:B5").replace('\n', " ");
-    assert!(p.contains("pivot table"), "{p}");
+    assert!(p.contains("has no column \"k\""), "{p}");
+    let json = json("P!A1:B3").replace(r#""source": "P!A1:B3", "rows": ["k"], "values": ["v"]"#,
+        r#""name": "Over", "source": "P!A1:B3", "rows": ["k"], "values": [{ "field": "sum", "function": "max" }]"#);
+    let p = heseb::plan(&json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        block(&p, 2, "A1:B4"),
+        ["Row Labels|Max of sum", "a|1", "b|2", "Grand Total|2"]
+    );
+    // Where the first is not worked out, nobody knows what to sum up.
+    let json = json.replace(r#"["b", 2]"#, r#"["b", { "formula": "=Q!B2" }]"#);
+    let e = heseb::plan(&json, &Limits::default()).map(|_| ());
+    let e = e.expect_err("a circle").to_string();
+    assert!(e.contains("whose numbers are not known here"), "{e}");
 }
 
 #[test]
@@ -2409,16 +2421,12 @@ fn formulas_that_reach_a_pivot_table_in_other_ways() {
             other => panic!("{other:?}"),
         }
     };
-    for f in [
-        "=INDIRECT(\"P!B2\")",
-        "=OFFSET(Data!A1,0,0)",
-        "=SUMIF(Data!A1:A3,\"a\",Data!B1)",
-        "=SUM(INDEX(Data!A1:B3,1,1):Data!B3)",
-        "=ROW(INDIRECT(\"A\"&P!B2))",
-    ] {
-        assert_eq!(result(f), None, "{f}");
-    }
     for (f, v) in [
+        ("=INDIRECT(\"P!B2\")", 1.0),
+        ("=SUM(OFFSET(P!A1,1,0,3,2))", 6.0),
+        ("=SUMIF(P!A1:A4,\"b\",P!B1)", 2.0),
+        ("=SUM(INDEX(P!A1:B3,1,1):P!B3)", 3.0),
+        ("=ROW(INDIRECT(\"A\"&P!B2))", 1.0),
         ("=SUMIF(Data!A1:A3,\"b\",Data!B1:B3)", 2.0),
         ("=ROW(Data!B3)", 3.0),
         ("=ROWS(Data!A1:A3)+SUM(Data!B2:B3)", 6.0),
@@ -2955,8 +2963,8 @@ fn what_is_wrong_with_slicers_of_pivot_tables() {
         ),
         (
             "/sheets/0/pivots/0/filter",
-            json!({ "Region": { "when": "blank" } }),
-            "by the labels to show",
+            json!({ "Region": { "when": "=", "value": "nowhere" } }),
+            "no label of",
         ),
         (
             "/sheets/0/pivots/0/filter",
@@ -3132,5 +3140,74 @@ fn any_shade_of_the_theme() {
         ),
     ] {
         assert!(xml.contains(want), "{want}\n{xml}");
+    }
+}
+
+#[test]
+fn conditions_filter_pivot_tables() {
+    let book = |rows: &str, filter: &str| {
+        format!(
+            r#"{{ "heseb": 1, "sheets": [
+            {{ "name": "Data", "rows": [["k", "m", "v"], ["North", "Mar", 5], ["East", "Jan", 1],
+                ["Northwest", "Feb", 3], ["West", "Jan", 3], ["East", "Mar", 1], ["West", "Feb", 1]] }},
+            {{ "name": "P", "pivots": [{{ "source": "Data!A1:C7", "rows": ["{rows}"],
+                "values": [{{ "field": "v", "name": "Total" }}], "filter": {{ {filter} }} }}] }}] }}"#
+        )
+    };
+    let shown = |rows: &str, filter: &str| {
+        let p = heseb::plan(&book(rows, filter), &Limits::default())
+            .unwrap_or_else(|e| panic!("{filter}: {e}"));
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        let end = p.sheets[1].pivots[0].body.expect("worked out").last();
+        block(&p, 1, &format!("A2:{end}"))
+    };
+    for (filter, want) in [
+        (
+            r#""k": { "when": "begins-with", "value": "north" }"#,
+            &["North|5", "Northwest|3", "Grand Total|8"][..],
+        ),
+        // Two labels come to 4 or more, and two share the second place.
+        (
+            r#""k": { "when": ">=", "value": 4, "by": "total" }"#,
+            &["North|5", "West|4", "Grand Total|9"],
+        ),
+        (
+            r#""k": { "when": "top", "value": 1 }"#,
+            &["North|5", "Grand Total|5"],
+        ),
+        (
+            r#""k": { "when": "bottom", "value": 2, "by": "v" }"#,
+            &["East|2", "Northwest|3", "Grand Total|5"],
+        ),
+    ] {
+        assert_eq!(shown("k", filter), want, "{filter}");
+    }
+    // Months are in the order of the year.
+    assert_eq!(
+        shown("m", r#""m": { "when": "not-blank" }"#),
+        ["Jan|4", "Feb|4", "Mar|6", "Grand Total|14"]
+    );
+    for (filter, want) in [
+        (r#""k": { "when": "=", "value": "South" }"#, "no label of"),
+        (
+            r#""k": { "when": "top", "value": 0 }"#,
+            "how many labels to show",
+        ),
+        (
+            r#""k": { "when": ">", "value": 1, "by": "x" }"#,
+            "has no value",
+        ),
+        (
+            r#""k": { "when": ">", "value": "a", "by": "v" }"#,
+            "compares with numbers",
+        ),
+        (
+            r#""k": { "only": ["East"], "when": "blank" }"#,
+            "one of the two",
+        ),
+    ] {
+        let e = heseb::plan(&book("k", filter), &Limits::default()).map(|_| ());
+        let e = e.expect_err(filter).to_string();
+        assert!(e.contains(want), "{filter}: {e}");
     }
 }

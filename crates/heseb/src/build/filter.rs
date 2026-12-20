@@ -5,6 +5,7 @@
 //! the rows itself.
 
 use super::*;
+use crate::formula::value::general;
 use crate::formula::value::text_cmp;
 use crate::model::{FilterColumn, TableFilter};
 
@@ -79,15 +80,27 @@ pub struct PlanFilter {
 }
 
 /// What a filter sees of a cell.
-struct Seen {
+pub(super) struct Seen {
     /// The number, if the cell holds one.
-    number: Option<f64>,
+    pub number: Option<f64>,
     /// The text it shows, trimmed.
     shown: String,
     /// The same in lower case.
     text: String,
     /// Whether nobody here knows what the cell gives.
-    unknown: bool,
+    pub unknown: bool,
+}
+
+impl Seen {
+    /// A number that stands in no cell.
+    pub(super) fn number(n: f64) -> Self {
+        Self {
+            number: Some(n),
+            shown: String::new(),
+            text: general(n).to_lowercase(),
+            unknown: false,
+        }
+    }
 }
 
 /// The most entries of an "only" list.
@@ -137,14 +150,14 @@ fn compare(op: FilterOp, value: &FilterValue, cell: &Seen) -> bool {
 }
 
 /// The texts of a list, as they are compared.
-fn list_set(rule: &FilterRule) -> HashSet<String> {
+pub(super) fn list_set(rule: &FilterRule) -> HashSet<String> {
     match rule {
         FilterRule::List { values, .. } => values.iter().map(|v| v.trim().to_lowercase()).collect(),
         _ => HashSet::new(),
     }
 }
 
-fn passes(rule: &FilterRule, list: &HashSet<String>, cell: &Seen) -> bool {
+pub(super) fn passes(rule: &FilterRule, list: &HashSet<String>, cell: &Seen) -> bool {
     match rule {
         FilterRule::List { blanks, .. } => {
             if cell.text.is_empty() {
@@ -170,7 +183,7 @@ fn passes(rule: &FilterRule, list: &HashSet<String>, cell: &Seen) -> bool {
 impl Builder<'_> {
     /// What a filter sees of a cell. Called after the calculation and before
     /// its results are written into the plan.
-    fn seen(&mut self, si: usize, row: u32, col: u32) -> Seen {
+    pub(super) fn seen(&mut self, si: usize, row: u32, col: u32) -> Seen {
         let cell = self.sheets[si].cells.get(&(row, col));
         let mut unknown = self.unknown.contains(&(si, row, col));
         let calculated = match cell.map(|c| &c.content) {
@@ -267,7 +280,7 @@ impl Builder<'_> {
         }
     }
 
-    fn filter_rule(
+    pub(super) fn filter_rule(
         &mut self,
         si: usize,
         range: Range,
@@ -275,6 +288,14 @@ impl Builder<'_> {
         c: &FilterColumn,
         path: &str,
     ) -> Option<FilterRule> {
+        if c.by.is_some() {
+            self.err(
+                &format!("{path}/by"),
+                "\"by\" belongs to filters of pivot tables",
+                None,
+            );
+            return None;
+        }
         match (&c.only, &c.when) {
             (Some(_), Some(_)) | (None, None) => {
                 self.err(
@@ -353,7 +374,7 @@ impl Builder<'_> {
                                 .cloned()
                                 .unwrap_or_default();
                             if shown.is_empty() {
-                                shown.push(crate::formula::value::general(n));
+                                shown.push(general(n));
                             }
                             values.extend(shown);
                         }
