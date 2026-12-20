@@ -239,12 +239,11 @@ impl Cells {
 }
 
 /// The numbers of groups of rows in groups of columns.
-type Tallies = HashMap<(u32, u32), Vec<Tally>>;
+type Tallies = HashMap<(u32, u32), Vec<Option<Value>>>;
 
 /// A value that is shown as something else than its number.
 struct ShownAs<'a> {
     kind: PivotShow,
-    function: PivotFunction,
     /// Its place among the values.
     value: usize,
     /// Down the side, and across the top.
@@ -262,7 +261,6 @@ impl<'a> ShownAs<'a> {
     fn new(
         p: &PlanPivot,
         show: &'a PlanShow,
-        function: PivotFunction,
         value: usize,
         axes: [&'a Axis; 2],
         tallies: &'a Tallies,
@@ -286,7 +284,6 @@ impl<'a> ShownAs<'a> {
         };
         Self {
             kind: show.kind,
-            function,
             value,
             axes,
             tallies,
@@ -327,7 +324,7 @@ impl<'a> ShownAs<'a> {
     fn number(&self, labels: [&[u32]; 2]) -> Option<Value> {
         let at = (self.group(0, labels[0])?, self.group(1, labels[1])?);
         let t = self.tallies.get(&at)?;
-        t[self.value].result(self.function)
+        t[self.value].clone()
     }
 
     /// What a place in the table shows.
@@ -756,12 +753,25 @@ impl Builder<'_> {
         };
 
         // The numbers of every group of rows in every group of columns.
-        let at: Vec<u32> = p
-            .values
-            .iter()
-            .filter_map(|v| p.fields.iter().position(|f| *f == v.field))
-            .map(|i| r.c1 + i as u32)
-            .collect();
+        // A calculated field adds up the fields it reads.
+        let mut at: Vec<u32> = Vec::new();
+        let mut slots: Vec<std::ops::Range<usize>> = Vec::new();
+        for v in &p.values {
+            let start = at.len();
+            match &v.calc {
+                Some(c) => at.extend(c.reads.iter().map(|r| p.source.range.c1 + r.1 as u32)),
+                None => {
+                    let f = p.fields.iter().position(|f| *f == v.field);
+                    at.extend(f.map(|f| r.c1 + f as u32));
+                }
+            }
+            slots.push(start..at.len());
+        }
+        let n_sums = at.len();
+        // The sums calculated fields read come on top of those counted.
+        let places = (p.rows.len() as u64 + 1) * (p.columns.len() as u64 + 1);
+        let more = n_sums.saturating_sub(n) as u64;
+        self.add_up(u64::from(last - r.r1 + 1) * places * more)?;
         let mut tallies: HashMap<(u32, u32), Vec<Tally>> = HashMap::new();
         for (i, (down, across)) in rows.paths.iter().zip(&cols.paths).enumerate() {
             let row = r.r1 + 1 + i as u32;
@@ -775,13 +785,34 @@ impl Builder<'_> {
                 .ok_or_else(unknown)?;
             for &a in down {
                 for &b in across {
-                    let t = tallies.entry((a, b)).or_insert_with(|| vec![Tally::NEW; n]);
+                    let t = tallies
+                        .entry((a, b))
+                        .or_insert_with(|| vec![Tally::NEW; n_sums]);
                     for (t, v) in t.iter_mut().zip(&values) {
                         t.add(v);
                     }
                 }
             }
         }
+        let calcs: u64 = p
+            .values
+            .iter()
+            .filter_map(|v| v.calc.as_ref())
+            .map(Self::calc_steps)
+            .sum();
+        self.add_up((tallies.len() as u64).saturating_mul(calcs * 16))?;
+        let mut done: Tallies = HashMap::with_capacity(tallies.len());
+        for (key, t) in tallies {
+            let results = (p.values.iter().zip(&slots))
+                .map(|(v, slot)| match &v.calc {
+                    Some(c) => self.calc_value(c, &t[slot.clone()]).map(Some).ok_or(()),
+                    None => Ok(t.get(slot.start).and_then(|t| t.result(v.function))),
+                })
+                .collect::<Result<Vec<_>, ()>>()
+                .map_err(|()| "a calculated field gives what Heseb cannot tell".to_owned())?;
+            done.insert(key, results);
+        }
+        let tallies = done;
 
         // ----- its cells -----
         let mut out = Cells {
@@ -891,14 +922,7 @@ impl Builder<'_> {
         let shows: Vec<Option<ShownAs>> = (p.values.iter().enumerate())
             .map(|(j, v)| {
                 let show = v.show.as_ref()?;
-                Some(ShownAs::new(
-                    p,
-                    show,
-                    v.function,
-                    j,
-                    [&rows, &cols],
-                    &tallies,
-                ))
+                Some(ShownAs::new(p, show, j, [&rows, &cols], &tallies))
             })
             .collect();
         // Those that go along a field look at all its labels.
@@ -932,7 +956,7 @@ impl Builder<'_> {
                 for (j, v) in p.values.iter().enumerate() {
                     let number = match &shows[j] {
                         Some(s) => s.shown([l, &columns[c]]),
-                        None => t.and_then(|t| t[j].result(v.function)),
+                        None => t.and_then(|t| t[j].clone()),
                     };
                     if let Some(number) = number {
                         let content = match number {

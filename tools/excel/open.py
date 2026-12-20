@@ -55,7 +55,15 @@ def main():
         path = OUT + name
         shutil.copy(source, path)
         ours = sheets(path)
-        subprocess.run(["open", "-g", "-b", "com.microsoft.Excel", path])
+        # "open" does nothing while the screen is locked; Excel's own word
+        # works then too, for paths Excel may read already. A new path, or a
+        # file it wants to repair, shows a message that keeps it waiting.
+        try:
+            subprocess.run(["osascript", "-e", 'tell application id "com.microsoft.Excel" to '
+                            f'open workbook workbook file name (POSIX file "{path}" as text)'],
+                           capture_output=True, timeout=int(os.environ.get("WAIT", "90")))
+        except subprocess.TimeoutExpired:
+            pass
         for _ in range(int(os.environ.get("WAIT", "90"))):
             time.sleep(1)
             if name in excel("return name of every workbook").stdout:

@@ -5,6 +5,7 @@
 //! it can before: the fields exist, and the place the table will need is
 //! free.
 
+use super::pivot_calc::PlanCalc;
 use super::pivot_fill::Label;
 use super::pivot_group::{FieldOf, PlanGroup};
 use super::*;
@@ -25,6 +26,8 @@ pub struct PlanPivotValue {
     pub format: Option<String>,
     /// What is shown instead of the number itself.
     pub show: Option<PlanShow>,
+    /// The formula, if it is a calculated field.
+    pub calc: Option<PlanCalc>,
 }
 
 /// What a value of a pivot table is shown as.
@@ -64,6 +67,8 @@ pub struct PlanPivot {
     pub fields: Vec<String>,
     /// The fields whose values are put together.
     pub groups: Vec<PlanGroup>,
+    /// The fields worked out from others.
+    pub calcs: Vec<PlanCalc>,
     /// The fields by all the names they go by, in lower case: the headers,
     /// and the names of fields made from dates in English and in the
     /// language of the workbook.
@@ -167,6 +172,12 @@ fn pivot_style(s: &str) -> Option<Option<(char, u8)>> {
 }
 
 impl PlanPivot {
+    /// Whether it has fields that are not columns of its source: groups or
+    /// calculated fields. The file then gives it a source of its own.
+    pub(crate) fn own_fields(&self) -> bool {
+        !self.groups.is_empty() || !self.calcs.is_empty()
+    }
+
     /// The column of the source a field comes from.
     pub(super) fn column(&self, field: usize) -> usize {
         let group = self.groups.iter().find(|g| g.field == field);
@@ -320,6 +331,8 @@ impl Builder<'_> {
         let last = r.r2.min(self.filled_rows(source.sheet) - 1);
         let mut names = headers.clone();
         let (groups, unfit) = self.pivot_groups(p, &source, last, &mut fields, &mut names, path)?;
+        let calcs = self.pivot_calcs(p, sources, &mut fields, &mut names, path)?;
+        let is_calc = |f: usize| calcs.iter().any(|c| c.field == f);
         // A field stands in one place only.
         let mut used: HashMap<usize, &str> = HashMap::new();
         let mut placed: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -339,6 +352,15 @@ impl Builder<'_> {
                     ok = false;
                     continue;
                 };
+                if is_calc(f) {
+                    let message = format!(
+                        "\"{}\" is a calculated field, which is only summed up",
+                        fields[f]
+                    );
+                    self.err(&fp, message, Some("name it in \"values\"".into()));
+                    ok = false;
+                    continue;
+                }
                 let made = |g: &&PlanGroup| g.base == f && spec.by.is_some_and(|by| g.is(by));
                 let f = groups.iter().find(made).map_or(f, |g| g.field);
                 if let Some(other) = used.insert(f, key) {
@@ -364,10 +386,26 @@ impl Builder<'_> {
             let v = &v.0;
             let vp = format!("{path}/values/{i}");
             let vf = format!("{vp}/field");
-            let Some(f) = self.pivot_field(&v.field, &fields[..sources], &headers, &vf) else {
+            let mut summed = headers.clone();
+            summed.extend(
+                calcs
+                    .iter()
+                    .map(|c| (fields[c.field].to_lowercase(), c.field)),
+            );
+            let Some(f) = self.pivot_field(&v.field, &fields, &summed, &vf) else {
                 ok = false;
                 continue;
             };
+            let calc = calcs.iter().find(|c| c.field == f).cloned();
+            if calc.is_some() && v.function != PivotFunction::Sum {
+                self.err(
+                    &format!("{vp}/function"),
+                    "a calculated field is summed up with \"sum\"",
+                    Some("Excel works it out from the sums of the fields it reads".into()),
+                );
+                ok = false;
+                continue;
+            }
             let name = match &v.name {
                 Some(n) => {
                     let np = format!("{vp}/name");
@@ -462,6 +500,7 @@ impl Builder<'_> {
                 name: Some(caption),
                 format,
                 show,
+                calc,
             });
         }
         let style = match &p.style {
@@ -504,7 +543,10 @@ impl Builder<'_> {
             }
         };
         let asked = asked.get(&name_key(&name)).into_iter().flatten();
-        let slicers: BTreeSet<usize> = asked.filter_map(|c| names.get(c).copied()).collect();
+        let slicers: BTreeSet<usize> = asked
+            .filter_map(|c| names.get(c).copied())
+            .filter(|f| !is_calc(*f))
+            .collect();
         let mut filtered: Vec<(usize, &FilterColumn, String)> = Vec::new();
         for (name, rule) in &p.filter {
             let fp = format!("{path}/filter/{}", crate::decode::segment(name));
@@ -561,7 +603,11 @@ impl Builder<'_> {
                 (_, true) => {
                     let values = values
                         .iter()
-                        .filter_map(|v| Some((v, *headers.get(&v.field.trim().to_lowercase())?)))
+                        .filter_map(|v| match &v.calc {
+                            // Compared as a number, like the column it reads first.
+                            Some(c) => Some((v, c.reads.first().map_or(0, |r| r.1))),
+                            None => Some((v, *headers.get(&v.field.trim().to_lowercase())?)),
+                        })
                         .collect::<Vec<_>>();
                     self.pivot_by_number(
                         &source, &groups, field, rule, &values, &chosen, last, &fp,
@@ -588,6 +634,7 @@ impl Builder<'_> {
             source,
             fields: fields.clone(),
             groups,
+            calcs,
             names: names.into_iter().collect(),
             rows: placed[0].iter().map(|&f| fields[f].clone()).collect(),
             columns: placed[1].iter().map(|&f| fields[f].clone()).collect(),
@@ -821,7 +868,15 @@ impl Builder<'_> {
         if !self.spend_rows(work, path) {
             return None;
         }
-        let mut all: HashMap<Label, Tally> = HashMap::new();
+        let mut all: HashMap<Label, Vec<Tally>> = HashMap::new();
+        let columns: Vec<u32> = match &value.calc {
+            Some(c) => c.reads.iter().map(|x| r.c1 + x.1 as u32).collect(),
+            None => vec![r.c1 + at as u32],
+        };
+        let work = u64::from(last - r.r1 + 1) * columns.len() as u64;
+        if !self.spend_rows(work, path) {
+            return None;
+        }
         let of = |f| FieldOf::new(source, groups, f);
         let chosen: Vec<_> = chosen.iter().map(|c| (of(c.0), &c.1)).collect();
         let own = of(field);
@@ -830,16 +885,20 @@ impl Builder<'_> {
             let label = |f: &FieldOf| self.field_label(source.sheet, row, f);
             let counts =
                 (chosen.iter()).all(|(f, labels)| label(f).is_none_or(|l| labels.contains(&l)));
-            let (Some(l), Some(v)) = (
-                label(&own),
-                self.plan_value(source.sheet, row, r.c1 + at as u32),
-            ) else {
+            let values: Option<Vec<Value>> = (columns.iter())
+                .map(|c| self.plan_value(source.sheet, row, *c))
+                .collect();
+            let (Some(l), Some(values)) = (label(&own), values) else {
                 known = false;
                 continue;
             };
-            let tally = all.entry(l).or_insert(Tally::NEW);
+            let tally = all
+                .entry(l)
+                .or_insert_with(|| vec![Tally::NEW; columns.len()]);
             if counts {
-                tally.add(&v);
+                for (t, v) in tally.iter_mut().zip(&values) {
+                    t.add(v);
+                }
             }
         }
         if !known {
@@ -850,7 +909,14 @@ impl Builder<'_> {
             });
         }
         let mut found: Vec<(f64, Label)> = (all.into_iter())
-            .filter_map(|(l, t)| match t.result(value.function)? {
+            .filter_map(|(l, t)| {
+                let result = match &value.calc {
+                    Some(c) => self.calc_value(c, &t),
+                    None => t.first()?.result(value.function),
+                };
+                Some((l, result?))
+            })
+            .filter_map(|(l, result)| match result {
                 Value::Num(n) => Some((n, l)),
                 _ => None,
             })
@@ -1126,6 +1192,7 @@ pub(super) fn pivot_info(si: usize, p: &PlanPivot, waits: bool) -> PivotInfo {
         },
         fields: p.fields.iter().map(|f| f.trim().to_lowercase()).collect(),
         grouped: p.groups.iter().map(|g| g.field).collect(),
+        calcs: p.calcs.iter().map(|c| Arc::new(c.clone())).collect(),
         above: places(&p.filters),
         rows: places(&p.rows),
         columns: places(&p.columns),

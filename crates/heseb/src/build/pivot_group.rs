@@ -462,7 +462,7 @@ impl Builder<'_> {
             let auto = [own[0].is_none(), own[1].is_none()];
             if let Some(n) = step {
                 let count = ((end - start) / n).ceil().max(1.0);
-                if !(count <= MAX_GROUPS) {
+                if count.is_nan() || count > MAX_GROUPS {
                     self.err(
                         &format!("{first}/by"),
                         format!("\"{name}\" would have more than {MAX_GROUPS} groups"),

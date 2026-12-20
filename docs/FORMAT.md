@@ -795,6 +795,7 @@ Excel.
 | `rows`, `columns`, `filters` | The fields down the side, across the top, and those that filter the whole table, by their headers. A field stands in one place. An object such as `{ "field": "Date", "by": "months" }` puts values together, see below. |
 | `filter` | The labels that count, by field: `{ "Region": { "only": ["East", "West"] } }`. `null` stands for empty cells. |
 | `values` | The fields summed up: a header, or `{ "field", "function", "name", "format", "show_as" }`. The functions are `sum`, `count`, `average`, `max`, `min`, `product`, `count-numbers`, `stdev`, `stdevp`, `var`, `varp`. |
+| `calculated` | Fields worked out from others by a formula, by name, see below. |
 | `style` | `light1` to `light28`, `medium1` to `medium28`, `dark1` to `dark28`, or `none`. |
 | `layout` | `compact`, `outline` or `tabular`. |
 | `row_totals`, `column_totals` | Whether each row and each column ends with a total. |
@@ -869,6 +870,44 @@ group is left to Excel; the totals of a table with groups it gives.
 A pivot table with groups has a source of its own in the file, shared with
 others that have the same source and the same groups. A slicer filters only
 pivot tables with the same groups.
+
+### Calculated fields
+
+A calculated field is a formula over the columns of the source, and over other
+calculated fields. It is summed up like a column in `values`, by its name:
+
+```json
+"calculated": {
+  "Revenue": "=Qty*Price",
+  "Margin": "=(Revenue-Cost)/Revenue",
+  "Per unit": "=IFERROR(Revenue/'Units sold',0)"
+},
+"values": ["Revenue", { "field": "Margin", "format": "0.0%" }]
+```
+
+As in Excel, the formula is worked out from the sums: for each place of the
+table every column it reads is summed up first, and then the formula is
+applied to those sums. So `Qty*Price` for East is the sum of the quantities
+times the sum of the prices, not the sum of each row's product, and the grand
+total is worked out the same way from the totals. Empty sums count as 0, a
+condition gives 1 or 0, and dividing by 0 gives `#DIV/0!`.
+
+Names with spaces, or that look like a cell such as `A1`, stand in quotes:
+`'Units sold'`. The formula reads fields only, not cells, and calls the
+functions Heseb knows, newer ones too; a field may not read itself, also not
+through others. Refused are lists such as `{1,2}`, functions that work on
+cells, such as `ROW`, `INDIRECT` and `GETPIVOTDATA`, those that take only
+ranges, such as `SUMIF` and `MAXIFS`, which Excel does not open there, and
+those that change by the moment, such as `RAND` and `TODAY`.
+A pivot table has up to 64 calculated fields. They are summed up only: they
+stand in no `rows`, `columns` or `filters`, have no other function than `sum`
+and no slicer. `filter` by `top` or a condition with `by` takes their numbers
+like others, and `show_as` too. `GETPIVOTDATA` gives them, worked out from
+the sums the same way.
+
+A pivot table with calculated fields has a source of its own in the file,
+shared with others that have the same source, groups and calculated fields.
+A slicer filters only pivot tables with the same ones.
 
 ### What Excel does with them
 

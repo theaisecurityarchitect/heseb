@@ -1276,7 +1276,7 @@ impl Writer<'_> {
         let ends = plan.grouped_ends();
         for (k, p) in s.pivots.iter().enumerate() {
             let src = p.source.range;
-            let r2 = match p.groups.is_empty() {
+            let r2 = match !p.own_fields() {
                 true => src.r2,
                 // Its source has fields of its own; the writer gives it its
                 // own if it seems to have other cells.
@@ -1291,7 +1291,7 @@ impl Writer<'_> {
                     src.c2 as u16,
                 ))
                 .set_field_names(&p.fields[..src.cols() as usize]);
-            if p.groups.is_empty() {
+            if !p.own_fields() {
                 for f in &p.rows {
                     pivot = pivot.add_row_field(f);
                 }
@@ -1304,8 +1304,14 @@ impl Writer<'_> {
             }
             for v in &p.values {
                 use crate::model::PivotFunction as F;
+                // A calculated field stands in for a column of the source
+                // until its own is put in.
+                let name = match v.calc {
+                    Some(_) => &p.fields[0],
+                    None => &v.field,
+                };
                 let mut field =
-                    xl::PivotTableValueField::new(&v.field).set_function(match v.function {
+                    xl::PivotTableValueField::new(name).set_function(match v.function {
                         F::Sum => xl::PivotTableFunction::Sum,
                         F::Count => xl::PivotTableFunction::Count,
                         F::Average => xl::PivotTableFunction::Average,
@@ -1373,12 +1379,12 @@ impl Plan {
         let mut out = HashMap::new();
         let mut kinds: Vec<(&crate::build::PlanPivot, u32)> = Vec::new();
         for (si, k, p) in all() {
-            if p.groups.is_empty() {
+            if !p.own_fields() {
                 continue;
             }
             let same = kinds
                 .iter()
-                .find(|(o, _)| o.source == p.source && o.groups == p.groups);
+                .find(|(o, _)| o.source == p.source && o.groups == p.groups && o.calcs == p.calcs);
             let row = match same {
                 Some((_, row)) => *row,
                 None => {

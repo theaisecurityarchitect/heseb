@@ -10,7 +10,7 @@ use crate::build::{
     PlanSheet, PlanTable, PlanTheme,
 };
 use crate::caches::{Caches, Cells, Shown};
-use crate::edit::patch::{cell_text, number_text};
+use crate::edit::patch::{cell_text, coded, number_text};
 use crate::formula::Value;
 use crate::formula::functions::pivot::Label;
 use crate::model::{ChartKind, Labels, LineEnd, Stacking};
@@ -800,6 +800,7 @@ fn lay_out(p: &PlanPivot, xml: &str) -> Result<String, String> {
     let places = |list: &[String]| list.iter().filter_map(place).collect::<Vec<_>>();
     let (rows, columns, filters) = (places(&p.rows), places(&p.columns), places(&p.filters));
     let summed: Vec<usize> = p.values.iter().filter_map(|v| place(&v.field)).collect();
+    let calculated = |f: usize| p.calcs.iter().any(|c| c.field == f);
     let mut out = format!("<pivotFields count=\"{}\">", p.fields.len());
     for f in 0..p.fields.len() {
         out.push_str("<pivotField");
@@ -822,6 +823,11 @@ fn lay_out(p: &PlanPivot, xml: &str) -> Result<String, String> {
             L::Compact => {}
             L::Outline => out.push_str(" compact=\"0\""),
             L::Tabular => out.push_str(" compact=\"0\" outline=\"0\""),
+        }
+        if calculated(f) {
+            // It is only summed up, and has no labels.
+            out.push_str(" dragToRow=\"0\" dragToCol=\"0\" dragToPage=\"0\" showAll=\"0\" defaultSubtotal=\"0\"/>");
+            continue;
         }
         out.push_str(" showAll=\"0\"");
         match axis {
@@ -891,10 +897,25 @@ fn lay_out(p: &PlanPivot, xml: &str) -> Result<String, String> {
     if !filters.is_empty() {
         set.extend([("rowPageCount", pages.as_str()), ("colPageCount", "1")]);
     }
-    crate::edit::patch::set_attributes(&xml, 1, "location", &set)
+    let xml = crate::edit::patch::set_attributes(&xml, 1, "location", &set)
         .ok()
         .flatten()
-        .ok_or_else(lost)
+        .ok_or_else(lost)?;
+    // The writer was told of a column in place of each calculated field.
+    let mut parts = xml.split("<dataField ");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for (part, v) in parts.zip(&p.values) {
+        out.push_str("<dataField ");
+        match v.calc.as_ref() {
+            Some(c) => {
+                let (head, rest) = part.split_once(" fld=\"").ok_or_else(lost)?;
+                let (_, rest) = rest.split_once('"').ok_or_else(lost)?;
+                out.push_str(&format!("{head} fld=\"{}\"{rest}", c.field));
+            }
+            None => out.push_str(part),
+        }
+    }
+    Ok(out)
 }
 
 /// The groups of a field of the source of a pivot table.
@@ -1215,26 +1236,43 @@ fn pivot_source(
         }
         out.push_str(part);
     }
-    let derived: Vec<&PlanGroup> = groups.iter().filter(|g| g.field != g.base).collect();
-    if derived.is_empty() {
+    let Some(p) = grouped else {
         return Ok(out);
-    }
-    let close = "</cacheFields>";
-    let at = out.find(close).ok_or_else(lost)?;
-    let mut more = String::new();
-    for g in &derived {
-        let name = grouped.map_or("", |p| p.fields[g.field].as_str());
-        more.push_str(&format!(
-            "<cacheField name=\"{}\" numFmtId=\"0\" databaseField=\"0\">{}</cacheField>",
-            escape_attr(&cell_text(name)),
-            field_group(g)
+    };
+    // The fields behind the columns of the source, in their order.
+    let mut more: Vec<(usize, String)> = Vec::new();
+    for g in groups.iter().filter(|g| g.field != g.base) {
+        more.push((
+            g.field,
+            format!(
+                "<cacheField name=\"{}\" numFmtId=\"0\" databaseField=\"0\">{}</cacheField>",
+                escape_attr(&coded(&p.fields[g.field])),
+                field_group(g)
+            ),
         ));
     }
-    out.insert_str(at, &more);
+    for c in &p.calcs {
+        more.push((
+            c.field,
+            format!(
+                "<cacheField name=\"{}\" numFmtId=\"0\" formula=\"{}\" databaseField=\"0\"/>",
+                escape_attr(&coded(&p.fields[c.field])),
+                escape_attr(&coded(&c.text))
+            ),
+        ));
+    }
+    if more.is_empty() {
+        return Ok(out);
+    }
+    more.sort_by_key(|m| m.0);
+    let close = "</cacheFields>";
+    let at = out.find(close).ok_or_else(lost)?;
+    let all: String = more.iter().map(|m| m.1.as_str()).collect();
+    out.insert_str(at, &all);
     let count = out.find("<cacheFields count=\"").ok_or_else(lost)? + 20;
     let end = count + out[count..].find('"').ok_or_else(lost)?;
     let n: usize = out[count..end].parse().map_err(|_| lost())?;
-    out.replace_range(count..end, &(n + derived.len()).to_string());
+    out.replace_range(count..end, &(n + more.len()).to_string());
     Ok(out)
 }
 
@@ -1476,7 +1514,7 @@ pub(super) fn finish(
         if let Some(body) = p.body {
             let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
             let mut xml = pkg.read_text(&part)?;
-            if !p.groups.is_empty() {
+            if p.own_fields() {
                 xml = lay_out(p, &xml)?;
             }
             let xml = pivot(p, body, &xml)?;
@@ -1487,7 +1525,7 @@ pub(super) fn finish(
                 // Tables over the same cells share their source.
                 let (labels, grouped) = sources.entry(part).or_default();
                 labels.extend(shape.labels.iter().map(|(f, l)| (*f, l.as_slice())));
-                if !p.groups.is_empty() {
+                if p.own_fields() {
                     // Numbers that are put together are there as they are.
                     labels.extend(shape.raws.iter().map(|(f, l)| (*f, l.as_slice())));
                     *grouped = Some(p);

@@ -811,6 +811,24 @@ fn pivot_tables_are_bounded() {
         &Limits::default(),
     );
     assert!(p.contains("more than 10000 groups"), "{p}");
+    // Calculated fields: how many, how long, and a chain where each reads
+    // the one before twice, which is worked out once per field.
+    let calc = |calculated: &str| {
+        sheet(&format!(
+            r#""rows": [["a", "b"], ["x", 1], ["y", 2]],
+            "pivots": [{{ "source": "A1:B3", "at": "D1", "rows": ["a"], "values": ["c63"], "calculated": {{ {calculated} }} }}]"#
+        ))
+    };
+    let many: Vec<String> = (0..65).map(|i| format!(r#""c{i}": "=b""#)).collect();
+    let p = problems(&calc(&many.join(", ")), &Limits::default());
+    assert!(p.contains("up to 64 calculated fields"), "{p}");
+    let long = format!(r#""c63": "={}b""#, "b+".repeat(5_000));
+    let p = problems(&calc(&long), &Limits::default());
+    assert!(p.contains("1 to 8192 bytes"), "{p}");
+    let mut chain = vec![r#""c0": "=b""#.to_owned()];
+    chain.extend((1..64).map(|i| format!(r#""c{i}": "='c{}'+'c{}'""#, i - 1, i - 1)));
+    let r = heseb::render(&calc(&chain.join(", ")), &Limits::default());
+    assert!(r.is_ok(), "{:?}", r.err());
     assert!(start.elapsed() < Duration::from_secs(10));
     // Texts in the places of a pivot table stay texts.
     let r = heseb::render(

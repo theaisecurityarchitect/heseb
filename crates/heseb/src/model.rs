@@ -1250,6 +1250,8 @@ object! {
         pub filter: BTreeMap<String, FilterColumn>,
         /// The fields summed up: headers, or objects with "field", "function", "name" and "format".
         pub values: Vec<PivotValueSpec>,
+        /// Fields worked out from others, by name: { "Revenue": "=Qty*Price" }. Each field in the formula stands for its sum in the place, as in Excel; such a field is summed up in "values".
+        pub calculated: BTreeMap<String, String>,
         /// The look: "light1" to "light28", "medium1" to "medium28", "dark1" to "dark28", or "none".
         pub style: Option<String>,
         /// How the row fields are laid out: "compact", "outline" or "tabular".

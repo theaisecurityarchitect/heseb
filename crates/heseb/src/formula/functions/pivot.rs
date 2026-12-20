@@ -85,6 +85,8 @@ pub struct PivotInfo {
     pub fields: Vec<String>,
     /// Those whose values are put together, as places in `fields`.
     pub grouped: Vec<usize>,
+    /// The calculated fields.
+    pub calcs: Vec<std::sync::Arc<crate::build::PlanCalc>>,
     /// The fields down the side, as places in `fields`.
     pub rows: Vec<usize>,
     /// The fields across the top.
@@ -313,6 +315,7 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
             "for a value that is shown as something else than its number",
         ));
     }
+    let calc = p.calcs.iter().find(|c| c.field == *field);
     let grouped = |f: usize| p.grouped.contains(&f);
     if p.chosen.iter().any(|c| grouped(c.0)) {
         return Err(open_question(
@@ -360,6 +363,9 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
     cx.eng
         .tick(source.rows as u64 * (asked.len() + p.chosen.len() + 1) as u64 * 4)?;
     let mut tally = Tally::NEW;
+    // A calculated field adds up the columns it reads.
+    let mut sums = vec![Tally::NEW; calc.map_or(0, |c| c.reads.len())];
+    cx.eng.tick(source.rows as u64 * sums.len() as u64)?;
     // Whether the groups down the side and across the top are there.
     let (mut down, mut across, mut both) = (false, false, false);
     let mut alike = false;
@@ -386,7 +392,9 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
                     label == *want
                 })
         };
-        if let Value::Text(t) = source.get(r, *field) {
+        if calc.is_none()
+            && let Value::Text(t) = source.get(r, *field)
+        {
             cx.eng.tick(t.len() as u64 / 8)?;
         }
         let (d, c) = (fits(&p.rows, &mut alike), fits(&p.columns, &mut alike));
@@ -395,7 +403,15 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
         across |= c;
         if d && c {
             both = true;
-            tally.add(source.get(r, *field));
+            match calc {
+                Some(c) => {
+                    for (t, (_, col)) in sums.iter_mut().zip(&c.reads) {
+                        tally_text(cx, source.get(r, *col))?;
+                        t.add(source.get(r, *col));
+                    }
+                }
+                None => tally.add(source.get(r, *field)),
+            }
         }
     }
     if alike {
@@ -406,10 +422,25 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
     if !(down && across) {
         return Err(ErrKind::Ref.into());
     }
+    if let Some(c) = calc
+        && both
+    {
+        return c
+            .value(cx.eng, &sums)
+            .ok_or_else(|| open_question("for this calculated field"));
+    }
     match tally.result(*function) {
         Some(v) if both => Ok(v),
         _ => Err(open_question("for an empty place in a pivot table")),
     }
+}
+
+/// Counts the work of adding up a text.
+fn tally_text(cx: &mut Cx, v: &Value) -> R<()> {
+    if let Value::Text(t) = v {
+        cx.eng.tick(t.len() as u64 / 8)?;
+    }
+    Ok(())
 }
 
 /// Whether a label and what is asked for are a number and its text.

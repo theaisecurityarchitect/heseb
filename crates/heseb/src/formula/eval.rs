@@ -60,6 +60,11 @@ impl<'e> Cx<'e> {
         }
     }
 
+    /// Gives a name a value, as `LET` does, for what is calculated next.
+    pub fn bind(&mut self, name: &str, v: Value) {
+        self.scope.push((name.to_owned(), v));
+    }
+
     /// Calculates a formula to what its cell shows: a value or an array.
     pub fn eval_top(&mut self, e: &Expr) -> R<Value> {
         let v = self.eval(e)?;

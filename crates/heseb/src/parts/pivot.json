@@ -15,6 +15,7 @@
           { "field": "Amount", "name": "Part", "show_as": "percent-of-column" }] },
         { "name": "By month", "source": "Sales", "at": "A14",
           "rows": [{ "field": "Day", "by": "quarters" }, { "field": "Day", "by": "months" }],
-          "values": [{ "field": "Amount", "name": "Revenue" }] }],
+          "calculated": { "With tax": "=Amount*1.19" },
+          "values": [{ "field": "Amount", "name": "Revenue" }, { "field": "With tax", "format": "#,##0.00" }] }],
       "slicers": [{ "pivot": "Revenue by region", "column": "Product", "at": "K3" }] }
   ] }

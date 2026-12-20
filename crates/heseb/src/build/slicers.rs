@@ -228,13 +228,13 @@ impl Builder<'_> {
         };
         let wanted = choice(first).map(|i| &first.chosen[i].1);
         let problem = all().find_map(|p| {
-            if p.source != first.source || p.groups != first.groups {
+            if p.source != first.source || p.groups != first.groups || p.calcs != first.calcs {
                 return Some((
                     format!(
-                        "the pivot tables \"{}\" and \"{}\" do not sum up the same cells in the same groups",
+                        "the pivot tables \"{}\" and \"{}\" do not sum up the same cells in the same groups with the same calculated fields",
                         first.name, p.name
                     ),
-                    "one slicer filters only pivot tables with the same source and the same groups",
+                    "one slicer filters only pivot tables with the same source, the same groups and the same calculated fields",
                 ));
             }
             (choice(p).map(|i| &p.chosen[i].1) != wanted).then(|| {
