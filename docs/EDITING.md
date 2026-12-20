@@ -596,9 +596,8 @@ call themselves, before or after Heseb.
 
 - Tables, pivot tables, slicers, merged cells, print settings and protection
   cannot be added to a sheet that exists; they follow what is done to the cells.
-- Charts of the newer kinds, such as waterfall and treemap, and charts whose cells
-  a formula works out, such as `OFFSET` in a name, keep their copy of the numbers
-  until Excel opens the file and reads the cells again.
+- Charts whose cells a formula works out, such as `OFFSET` in a name, keep their
+  copy of the numbers until Excel opens the file and reads the cells again.
 
 ## Limits
 

@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 mod bulk;
 mod comments;
+mod newer;
 mod post;
 mod slicers;
 
@@ -498,6 +499,17 @@ fn chart_type(
             }
         }
         (ChartKind::Stock, _) => T::Stock,
+        // These are written in a form of their own and never come here.
+        (
+            ChartKind::Waterfall
+            | ChartKind::Treemap
+            | ChartKind::Sunburst
+            | ChartKind::Histogram
+            | ChartKind::Pareto
+            | ChartKind::BoxPlot
+            | ChartKind::Funnel,
+            _,
+        ) => T::Column,
     }
 }
 
@@ -1396,6 +1408,7 @@ enum Floats<'p> {
     Box,
     Shape(&'p PlanShape),
     Slicer(&'p crate::build::PlanSlicer),
+    Chart(&'p crate::build::PlanNewChart),
 }
 
 /// The text boxes, shapes and slicers of a sheet in the order the writer puts them,
@@ -1408,6 +1421,7 @@ fn boxes(s: &PlanSheet) -> Vec<(&PlanTextBox, u32, Floats<'_>)> {
         .map(|t| (t, Floats::Box))
         .chain(s.shapes.iter().map(|p| (&p.body, Floats::Shape(p))))
         .chain(s.slicers.iter().map(|p| (&p.body, Floats::Slicer(p))))
+        .chain(s.new_charts.iter().map(|p| (&p.body, Floats::Chart(p))))
         .map(|(t, p)| (t, taken.next(t.at), p))
         .collect();
     out.sort_by_key(|(t, d, _)| (t.at.row, t.at.col, *d));

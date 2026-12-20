@@ -95,7 +95,7 @@ impl Decode for Link {
 
     fn schema(_: &mut Defs) -> Value {
         json!({
-            "description": "A link: an address such as \"https://example.org\" or \"mailto:a@example.org\", a place in the workbook such as \"#Budget!A1\", or { to, tip }.",
+            "description": "An address such as \"https://example.org\" or \"mailto:a@example.org\", a place in the workbook such as \"#Budget!A1\", or { to, tip }.",
             "anyOf": [
                 { "type": "string" },
                 { "type": "object", "properties": { "to": { "type": "string" }, "tip": { "type": "string" } }, "required": ["to"] }
@@ -725,7 +725,24 @@ keyword! {
         Bubble = "bubble",
         Radar = "radar",
         Stock = "stock",
+        Waterfall = "waterfall",
+        Treemap = "treemap",
+        Sunburst = "sunburst",
+        Histogram = "histogram",
+        Pareto = "pareto",
+        BoxPlot = "box-plot",
+        Funnel = "funnel",
     }
+}
+
+keyword! {
+    /// How the quarters of a box plot are counted: as QUARTILE.EXC or QUARTILE.INC do.
+    pub enum Quartiles { Exclusive = "exclusive", Inclusive = "inclusive" }
+}
+
+keyword! {
+    /// Where a treemap names the parts of the first level.
+    pub enum Headings { Banner = "banner", Overlapping = "overlapping", None = "none" }
 }
 
 /// How the series of a chart are put on top of each other.
@@ -923,6 +940,11 @@ impl Decode for Labels {
                         ),
                     });
                 }
+                // Who says only how the labels look wants to see the values.
+                let said = ["value", "category", "series", "percent", "size"];
+                if !map.is_empty() && !map.keys().any(|k| said.contains(&k.as_str())) {
+                    out.value = true;
+                }
                 Some(out)
             }
             _ => {
@@ -934,7 +956,7 @@ impl Decode for Labels {
 
     fn schema(_: &mut Defs) -> Value {
         json!({
-            "description": "Labels at the points: true for the values, a text naming the parts (\"value\", \"category\", \"series\", \"percent\", \"size\"), or { value, category, series, percent, size, format, position }.",
+            "description": "true for the values, a text of \"value\", \"category\", \"series\", \"percent\" and \"size\", or an object with these, \"format\" and \"position\".",
             "anyOf": [{ "type": "boolean" }, { "type": "string" }, { "type": "object" }]
         })
     }
@@ -951,7 +973,7 @@ object! {
         pub categories: Option<String>,
         /// The cells with the sizes of the bubbles of a bubble chart.
         pub sizes: Option<String>,
-        /// Another kind for this series, in a combined chart: "column", "line", "area".
+        /// "column", "line" or "area" in a combined chart.
         pub kind: Option<ChartKind>,
         /// The axis the series belongs to: "primary" or "secondary".
         pub axis: AxisSide,
@@ -974,9 +996,9 @@ object! {
 object! {
     /// A chart.
     pub struct Chart {
-        /// The kind: "column", "bar", "line", "area", "pie", "doughnut", "scatter", "bubble", "radar", "stock".
+        /// What it draws.
         pub kind: ChartKind,
-        /// The cell its top left corner stands in. By default to the right of what the sheet holds.
+        /// The cell its top left corner stands in. By default beside the content.
         pub at: Option<String>,
         /// The width in pixels.
         pub width: f64 = 480.0,
@@ -984,9 +1006,9 @@ object! {
         pub height: f64 = 288.0,
         /// The title.
         pub title: Option<String>,
-        /// The series. Instead of them, "data" can name a block of cells.
+        /// The series, unless "data" names them.
         pub series: Vec<Series>,
-        /// A block of cells with the categories in the first column, the names of the series in the first row and the values in between, such as "A1:C13" or "Sales[#All]".
+        /// Cells with the categories in the first column and the names of the series in the first row, such as "A1:C13" or "Sales[#All]".
         pub data: Option<String>,
         /// Whether series are stacked: true, false or "percent".
         pub stacked: Stacking,
@@ -1002,18 +1024,42 @@ object! {
         pub labels: Option<Labels>,
         /// One of the 48 built-in looks of Excel.
         pub style: Option<u8>,
-        /// The colours of the series in turn, instead of those of the theme.
+        /// The colours of the series in turn.
         pub colors: Vec<Color>,
         /// The size of the hole of a doughnut, from 10 to 90 per cent.
         pub hole: Option<u8>,
-        /// The gap between groups of columns or bars, in per cent of their width, from 0 to 500.
+        /// The gap between columns in per cent of their width, 0 to 500.
         pub gap: Option<u16>,
-        /// How far columns or bars of a group overlap, from -100 to 100 per cent.
+        /// How far columns of a group overlap, -100 to 100 per cent.
         pub overlap: Option<i32>,
         /// Whether lines are smoothed.
         pub smooth: Option<bool>,
         /// Whether the points of lines are marked.
         pub markers: Option<bool>,
+        /// Waterfall: the categories that are totals, such as ["Start", "Profit"], or the cells of their values.
+        pub totals: OneOrMany<String>,
+        /// Waterfall: lines between the columns (true).
+        pub connectors: Option<bool>,
+        /// Histogram, pareto: the number of ranges, 1 to 100.
+        pub bins: Option<u32>,
+        /// Histogram, pareto: the width of a range, instead of "bins".
+        pub bin_width: Option<f64>,
+        /// Histogram, pareto: all values up to this in one range.
+        pub underflow: Option<f64>,
+        /// Histogram, pareto: all values above this in one range.
+        pub overflow: Option<f64>,
+        /// Box plot: how quarters are counted (exclusive).
+        pub quartiles: Option<Quartiles>,
+        /// Box plot: mark the mean (true).
+        pub mean: Option<bool>,
+        /// Box plot: a line through the means.
+        pub mean_line: Option<bool>,
+        /// Box plot: show the points inside.
+        pub inner_points: Option<bool>,
+        /// Box plot: show the points far outside (true).
+        pub outliers: Option<bool>,
+        /// Treemap: where the first level is named.
+        pub headings: Option<Headings>,
         /// A description for people who cannot see the chart.
         pub alt: Option<String>,
     }
@@ -1193,7 +1239,7 @@ impl Decode for Paint {
 object! {
     /// A picture on a sheet: PNG, JPEG, GIF or BMP.
     pub struct Image {
-        /// The name of a file handed over by the caller, or a `data:` address with base64 content. Heseb opens no files and no web addresses on its own.
+        /// The name of a file handed over by the caller, or a `data:` address with base64 content.
         pub src: String,
         /// The cell its top left corner stands in. By default A1.
         pub at: Option<String>,
@@ -1203,7 +1249,7 @@ object! {
         pub height: Option<f64>,
         /// A description for people who cannot see the picture. Give "" for a picture that is only decoration.
         pub alt: Option<String>,
-        /// Where a click on the picture leads: an address starting with https://, http:// or mailto:, or a place in the workbook such as "#Budget!A1".
+        /// Where a click on the picture leads.
         pub link: Option<Link>,
     }
     required(src)

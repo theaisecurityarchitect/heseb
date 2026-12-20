@@ -3187,7 +3187,8 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
     let names: Vec<Json> = book
         .names
         .iter()
-        .filter(|n| !n.name.starts_with("_xlnm."))
+        // Those with "_xlchart." are notes of Excel to itself.
+        .filter(|n| !n.name.starts_with("_xlnm.") && !n.name.starts_with("_xlchart."))
         .map(|n| {
             json!({
                 "name": n.name,

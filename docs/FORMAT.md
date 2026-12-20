@@ -454,7 +454,7 @@ the name of a series at the top of each further column. Instead of it,
 
 | Property | Meaning |
 | --- | --- |
-| `type` | `column`, `bar`, `line`, `area`, `pie`, `doughnut`, `scatter`, `bubble`, `radar`, `stock`. |
+| `type` | `column`, `bar`, `line`, `area`, `pie`, `doughnut`, `scatter`, `bubble`, `radar`, `stock`, and the [kinds of 2016](#the-kinds-of-2016) `waterfall`, `treemap`, `sunburst`, `histogram`, `pareto`, `box-plot`, `funnel`. |
 | `at`, `width`, `height` | The cell of the top left corner, and the size in pixels. |
 | `title`, `legend`, `labels`, `alt` | The title, the place of the legend (`right`, `left`, `top`, `bottom`, `top-right` or `false`), labels at the points, and a description. |
 | `stacked` | `true`, or `"percent"`. |
@@ -493,7 +493,45 @@ charts), or an object with these parts, `format` and `position`. The places
 depend on the kind: `center`, `inside-end`, `inside-base` and, unless stacked,
 `outside-end` for columns and bars; `center`, `above`, `below`, `left`, `right`
 for lines, points, bubbles and stocks; `center`, `inside-end`, `outside-end`,
-`best-fit` for a pie; none for the others.
+`best-fit` for a pie; none for the others. An object that names no part, such
+as `{ "format": "0%" }`, shows the value.
+
+### The kinds of 2016
+
+```json
+{ "type": "waterfall", "data": "A1:B6", "totals": ["Start", "End"], "colors": ["#2e7d32", "#c62828", "#546e7a"] },
+{ "type": "treemap", "data": "A1:C20" },
+{ "type": "histogram", "data": "D1:D200", "bin_width": 5 },
+{ "type": "box-plot", "data": "A1:C60", "quartiles": "inclusive" }
+```
+
+Excel 2016 and newer versions draw these charts. Other programs, LibreOffice
+and Numbers among them, do not know them and show a box that says so. Excel
+works out the steps, ranges and quarters itself; Heseb checks what it can
+without drawing: that the cells are there, that totals are categories of the
+chart and that the words fit the kind.
+
+| `type` | What it shows | Words of its own |
+| --- | --- | --- |
+| `waterfall` | How a sum comes about step by step. | `totals`: the categories that stand on the axis, by name or by the cell of their value. `connectors`: `false` for no lines between the columns. `colors`: for what rises, what falls and the totals. |
+| `treemap`, `sunburst` | Parts of parts, as tiles or rings. All columns of `data` but the last are levels, the outermost first, up to 8; an empty cell repeats the one above. | `headings` of a treemap: `banner`, `overlapping` or `none`. `colors`: for the parts of the first level. |
+| `histogram` | How often values occur. `data` is one column with a header. | `bins` (their number) or `bin_width`; `underflow`, `overflow`: all values up to or above this in one range. |
+| `pareto` | What counts most, with the share summed up. Categories are added up and sorted; without them ranges are counted as in a histogram. | As for a histogram, if there are no categories. |
+| `box-plot` | How values spread, for each category and series. | `quartiles`: `exclusive` (the default) or `inclusive`, as QUARTILE.EXC and QUARTILE.INC. `mean`, `outliers`: `false` hides them. `mean_line`, `inner_points`: `true` shows them. |
+| `funnel` | What is left from step to step. | |
+
+Only a box plot has more than one series. `title`, `legend`, `labels`, `alt`,
+`gap`, the size and, where there are some, the axes are said as for other
+charts; a logarithmic or turned axis and a second one there are not.
+
+Number formats in these charts have a catch: Excel reads points and commas in
+them as they are typed in its own language, so `#,##0.0` shows nonsense in a
+German Excel. Without a `format` the numbers look as in their cells, and that is
+right everywhere. A format with such signs is written for the language of the
+workbook, and a warning says so.
+
+Maps coloured by country or region are not among them: Excel asks a server for
+the shapes of the land, and Heseb makes no files that need one.
 
 ## Pictures
 

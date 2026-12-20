@@ -538,6 +538,89 @@ impl<'a> Caches<'a> {
         Ok(Some(out))
     }
 
+    /// The text of a chart of the kinds of 2016: names are written anew, and
+    /// old copies of numbers and texts go, as Excel keeps none. `None` if it
+    /// may stay.
+    pub(crate) fn newer(&mut self, xml: &str, part: &str) -> Result<Option<String>, String> {
+        let bad = |e: XmlError| format!("the part {part} cannot be read: {e}");
+        let mut out = String::new();
+        let mut pos = 0;
+        let mut r = Reader::new(xml);
+        // Whether the cells named last may say something else than before,
+        // and what the first of them shows.
+        let mut other = false;
+        let mut says: Option<String> = None;
+        while let Some((t, span)) = r.next_token().map_err(bad)? {
+            let Token::Start { name, empty, .. } = t else {
+                if matches!(&t, Token::End { name } if matches!(local(name), "txData" | "strDim" | "numDim"))
+                {
+                    (other, says) = (false, None);
+                }
+                continue;
+            };
+            match local(name) {
+                "f" if !empty => {
+                    let formula = r.text().map_err(bad)?;
+                    (other, says) = match self.areas(&formula) {
+                        Some(areas) => self.look(&areas)?,
+                        None => (true, None),
+                    };
+                }
+                "lvl" if other => {
+                    let end = if empty {
+                        span.end
+                    } else {
+                        r.skip_element().map_err(bad)?.1
+                    };
+                    out.push_str(&xml[pos..span.start]);
+                    pos = end;
+                }
+                "v" if !empty => {
+                    let Some(text) = says.take() else { continue };
+                    let (inner, _) = r.skip_element().map_err(bad)?;
+                    if unescape(&xml[inner.clone()]) != coded(&text) {
+                        out.push_str(&xml[pos..inner.start]);
+                        out.push_str(&escape_text(&coded(&text)));
+                        pos = inner.end;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pos == 0 {
+            return Ok(None);
+        }
+        out.push_str(&xml[pos..]);
+        Ok(Some(out))
+    }
+
+    /// Whether one of some cells may have changed, and what the first shows
+    /// if it has.
+    fn look(&mut self, areas: &[(usize, Range)]) -> Result<(bool, Option<String>), String> {
+        let mut says = None;
+        for (i, (sheet, r)) in areas.iter().enumerate() {
+            self.read = self.read.saturating_add(r.area());
+            if self.read > MAX_CELLS {
+                return Ok((true, says));
+            }
+            for row in r.r1..=r.r2 {
+                for col in r.c1..=r.c2 {
+                    let c = self.cells.cell(*sheet, row, col)?;
+                    if (i, row, col) == (0, r.r1, r.c1) && c.touched {
+                        says = c
+                            .value
+                            .is_some()
+                            .then(|| self.label(&c).unwrap_or_default());
+                    }
+                    if c.touched {
+                        return Ok((true, says));
+                    }
+                }
+            }
+        }
+        Ok((false, says))
+    }
+
     /// The text of a drawing with the texts of its shapes that show a cell
     /// written anew; `None` if they may stay.
     pub(crate) fn drawing(&mut self, xml: &str, part: &str) -> Result<Option<String>, String> {

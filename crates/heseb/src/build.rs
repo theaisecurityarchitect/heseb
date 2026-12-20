@@ -37,6 +37,7 @@ mod comments;
 mod drawings;
 mod extras;
 mod filter;
+pub(crate) mod newer;
 mod pivot;
 mod pivot_fill;
 mod slicers;
@@ -47,6 +48,7 @@ pub use extras::{
     PlanSparkline, PlanValidation, ValidationRule,
 };
 pub use filter::{FilterOp, FilterRule, FilterValue, PlanFilter};
+pub use newer::PlanNewChart;
 pub use pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, PlanPivotValue};
 pub use slicers::{PlanSlicer, SlicerOf};
 
@@ -344,7 +346,16 @@ pub(crate) fn label_places(kind: ChartKind, stacked: Stacking) -> &'static [&'st
             &["center", "above", "below", "left", "right"]
         }
         ChartKind::Pie => &["center", "inside-end", "outside-end", "best-fit"],
-        ChartKind::Area | ChartKind::Doughnut | ChartKind::Radar => &[],
+        ChartKind::Waterfall | ChartKind::Histogram | ChartKind::Pareto => {
+            &["center", "inside-end", "inside-base", "outside-end"]
+        }
+        ChartKind::Funnel => &["center", "inside-end", "inside-base"],
+        ChartKind::BoxPlot => &["above", "below", "left", "right"],
+        ChartKind::Area
+        | ChartKind::Doughnut
+        | ChartKind::Radar
+        | ChartKind::Treemap
+        | ChartKind::Sunburst => &[],
     }
 }
 
@@ -439,6 +450,8 @@ pub struct PlanSheet {
     pub tables: Vec<PlanTable>,
     /// The charts.
     pub charts: Vec<PlanChart>,
+    /// The charts of the kinds that came in 2016.
+    pub new_charts: Vec<PlanNewChart>,
     /// The pictures.
     pub images: Vec<PlanImage>,
     /// The text boxes.
@@ -727,7 +740,13 @@ pub(crate) fn build_on(
     b.style_ids
         .insert(format!("{:?}", StyleProps::default()), 0);
     b.eng.closed = limits.closed;
-    let plan = b.run(host);
+    let alone = host.is_none();
+    let mut plan = b.run(host);
+    if let Some(plan) = plan.as_mut().filter(|_| alone) {
+        for p in newer::find_totals(plan) {
+            cx.error_at(&p.path, p.message, p.hint);
+        }
+    }
     if cx.count() > before { None } else { plan }
 }
 
@@ -4078,21 +4097,26 @@ impl Builder<'_> {
                 );
                 return;
             }
-            if let Some(chart) = self.chart(
-                si,
-                c,
-                &path,
-                CellRef::new(next_row.min(MAX_ROWS - 1), free_col.min(MAX_COLS - 1)),
-            ) {
-                if c.at.is_none() {
-                    next_row = next_row.saturating_add((chart.height / 20.0).ceil() as u32 + 1);
-                }
+            let free = CellRef::new(next_row.min(MAX_ROWS - 1), free_col.min(MAX_COLS - 1));
+            let Some(at) = self.chart_frame(c, &path, free) else {
+                continue;
+            };
+            self.new_words_elsewhere(c, &path);
+            let newer = newer::is_newer(c.kind);
+            if newer {
+                let chart = self.new_chart(si, c, &path, at);
+                self.sheets[si].new_charts.extend(chart);
+            } else if let Some(chart) = self.chart(si, c, &path, at) {
                 self.sheets[si].charts.push(chart);
+            }
+            if c.at.is_none() {
+                next_row = next_row.saturating_add((c.height / 20.0).ceil() as u32 + 1);
             }
         }
     }
 
-    fn chart(&mut self, si: usize, c: &Chart, path: &str, free: CellRef) -> Option<PlanChart> {
+    /// Where a chart stands, if what it says of its place and size is right.
+    fn chart_frame(&mut self, c: &Chart, path: &str, free: CellRef) -> Option<CellRef> {
         let at = match &c.at {
             Some(_) => self.origin(c.at.as_deref(), &format!("{path}/at"))?,
             None => free,
@@ -4105,7 +4129,6 @@ impl Builder<'_> {
             );
             return None;
         }
-        let mut series: Vec<PlanSeries> = Vec::new();
         if c.data.is_some() && !c.series.is_empty() {
             self.err(
                 path,
@@ -4114,6 +4137,11 @@ impl Builder<'_> {
             );
             return None;
         }
+        Some(at)
+    }
+
+    fn chart(&mut self, si: usize, c: &Chart, path: &str, at: CellRef) -> Option<PlanChart> {
+        let mut series: Vec<PlanSeries> = Vec::new();
         if let Some(data) = &c.data {
             let dp = format!("{path}/data");
             let block = self.area(data, si, &dp, true)?;

@@ -83,7 +83,7 @@ impl Decode for Align {
     fn schema(_: &mut Defs) -> Value {
         json!({
             "type": "string",
-            "description": "Alignment in one or two words: left, center, right, justify, fill, distributed, center-across, and top, middle, bottom. Example: \"right top\"."
+            "description": "One or two words, also justify, fill, distributed, center-across: \"right top\"."
         })
     }
 }

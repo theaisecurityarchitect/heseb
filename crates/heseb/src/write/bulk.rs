@@ -83,7 +83,8 @@ impl Bulk {
             }
         };
         for (si, s) in plan.sheets.iter().enumerate() {
-            for series in s.charts.iter().flat_map(|c| &c.series) {
+            let newer = s.new_charts.iter().flat_map(|c| &c.series);
+            for series in s.charts.iter().flat_map(|c| &c.series).chain(newer) {
                 let names = match &series.name {
                     Some(SeriesName::Cell(r)) => Some(*r),
                     _ => None,

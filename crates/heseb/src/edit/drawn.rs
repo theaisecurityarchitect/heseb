@@ -10,6 +10,9 @@ use crate::caches::{Caches, Cells, Shown};
 use crate::formula::Value;
 use crate::xml::{Reader, Token, attr, local};
 
+/// What charts of the kinds of 2016 are written in.
+const NEWER: &str = "http://schemas.microsoft.com/office/drawing/2014/chartex";
+
 /// The cells of the workbook as it is written.
 struct Now<'w, 'a, 'l> {
     work: &'w mut Work<'a, 'l>,
@@ -142,6 +145,25 @@ impl Work<'_, '_> {
         cells.map(|c| Ok(now.cell(c.0, c.1, c.2)?.code)).collect()
     }
 
+    /// What some cells show now.
+    pub(super) fn shown_at(
+        &mut self,
+        cells: &[(usize, u32, u32)],
+        changed: &HashSet<usize>,
+        looks: &mut StyleBook,
+    ) -> Result<Vec<Shown>, String> {
+        let mut now = Now {
+            work: self,
+            looks,
+            again: HashMap::new(),
+            hidden: HashMap::new(),
+            changed,
+            touched: &|_, _, _| true,
+        };
+        let cells = cells.iter();
+        cells.map(|c| now.cell(c.0, c.1, c.2)).collect()
+    }
+
     /// Writes into new charts what their cells say.
     pub(super) fn copy_into(
         &mut self,
@@ -236,7 +258,7 @@ impl Work<'_, '_> {
                 continue;
             };
             let text = self.book.pkg.read_text(&part)?;
-            if text.contains("Ref>") || text.contains("textlink=") {
+            if text.contains(NEWER) || text.contains("Ref>") || text.contains("textlink=") {
                 texts.push((part, text));
             }
         }
@@ -251,6 +273,10 @@ impl Work<'_, '_> {
         let mut caches = Caches::new(&mut now, &locale, false);
         caches.from_1904 = from_1904;
         for (part, text) in texts {
+            if text.contains(NEWER) && !text.contains("textlink=") {
+                new.extend(caches.newer(&text, &part)?.map(|t| (part, t)));
+                continue;
+            }
             let out = match caches.chart(&text, &part)? {
                 Some(t) => Some(caches.drawing(&t, &part)?.unwrap_or(t)),
                 None => caches.drawing(&text, &part)?,

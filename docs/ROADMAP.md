@@ -66,6 +66,7 @@ An item is ticked when it works, is tested and is documented.
 ## 5. Charts and pictures
 - [x] Charts: column, bar, line, area, pie, doughnut, scatter, radar, stock, combined
 - [x] Bubble charts
+- [x] Waterfalls, treemaps, sunbursts, histograms, pareto charts, box plots and funnels (each seen drawn in Excel 16.118 for Mac)
 - [x] Axes, titles, legends, labels, trend lines, own colours
 - [x] Charts in the colours of a theme of one's own
 - [x] Every kind of chart seen drawn in Excel (16.118 for Mac, 32 charts)

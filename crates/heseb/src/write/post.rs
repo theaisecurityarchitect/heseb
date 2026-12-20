@@ -643,12 +643,20 @@ fn shape(grid: &Grid, p: &PlanShape, anchor: &str) -> Option<String> {
 }
 
 /// The drawing of a sheet, with its shapes.
-fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
+///
+/// `n` is the number of charts of the newer kinds written before; those of this
+/// sheet are given back in their order.
+fn drawing<'p>(
+    s: &'p PlanSheet,
+    n: usize,
+    xml: &str,
+) -> Result<(String, Vec<&'p crate::build::PlanNewChart>), String> {
     const OPEN: &str = "<xdr:twoCellAnchor";
     const CLOSE: &str = "</xdr:twoCellAnchor>";
     let lost = || "a shape was written in an unknown form".to_owned();
     let grid = Grid::new(s);
     let mut waiting = super::boxes(s).into_iter();
+    let mut charts = Vec::new();
     let mut out = String::with_capacity(xml.len() + 1024);
     let mut rest = xml;
     while let Some(a) = rest.find(OPEN) {
@@ -668,6 +676,11 @@ fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
             super::Floats::Slicer(p) => {
                 out.push_str(&super::slicers::anchor(p, anchor).ok_or_else(lost)?);
             }
+            super::Floats::Chart(c) => {
+                charts.push(c);
+                let n = n + charts.len();
+                out.push_str(&super::newer::anchor(c, n, anchor).ok_or_else(lost)?);
+            }
             super::Floats::Box => out.push_str(anchor),
         }
         rest = &rest[b..];
@@ -676,7 +689,7 @@ fn drawing(s: &PlanSheet, xml: &str) -> Result<String, String> {
         return Err(lost());
     }
     out.push_str(rest);
-    Ok(out)
+    Ok((out, charts))
 }
 
 /// A pivot table that says which cells it fills.
@@ -1070,7 +1083,8 @@ pub(super) fn finish(
     let shapes = plan
         .sheets
         .iter()
-        .any(|s| !s.shapes.is_empty() || !s.slicers.is_empty());
+        .any(|s| !s.shapes.is_empty() || !s.slicers.is_empty())
+        || super::newer::any(plan);
     let own_name = |i: usize, p: &PlanPivot| p.name != format!("PivotTable{}", i + 1);
     let mut all = plan.sheets.iter().flat_map(|s| &s.pivots).enumerate();
     let pivots = all.any(|(i, p)| p.body.is_some() || own_name(i, p));
@@ -1115,8 +1129,9 @@ pub(super) fn finish(
             pkg.write(&part, xml.into_bytes());
         }
     }
+    let mut newer = 0;
     for (i, s) in plan.sheets.iter().enumerate() {
-        if s.shapes.is_empty() && s.slicers.is_empty() {
+        if s.shapes.is_empty() && s.slicers.is_empty() && s.new_charts.is_empty() {
             continue;
         }
         let sheet = format!("xl/worksheets/sheet{}.xml", i + 1);
@@ -1125,8 +1140,12 @@ pub(super) fn finish(
             .find(|(_, kind, _)| kind.ends_with("/drawing"))
             .map(|(_, _, target)| target)
             .ok_or("the shapes of a sheet were not written")?;
-        let xml = drawing(s, &pkg.read_text(&part)?)?;
+        let (xml, charts) = drawing(s, newer, &pkg.read_text(&part)?)?;
         pkg.write(&part, xml.into_bytes());
+        if !charts.is_empty() {
+            super::newer::put(plan, &charts, newer, &part, &mut pkg)?;
+            newer += charts.len();
+        }
     }
     let mut sources: BTreeMap<String, BTreeMap<usize, &[PivotLabel]>> = BTreeMap::new();
     for (i, p) in plan.sheets.iter().flat_map(|s| &s.pivots).enumerate() {

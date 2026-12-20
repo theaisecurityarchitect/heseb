@@ -586,6 +586,13 @@ impl Work<'_, '_> {
             };
             plan.sheets[key.0].cells.insert(at, cell);
         }
+        self.newer_charts(&mut plan, written, looks)?;
+        for p in crate::build::newer::find_totals(&mut plan) {
+            self.err(&place(&p.path), p.message, p.hint);
+        }
+        if !self.problems.is_empty() {
+            return Ok(String::new());
+        }
         for (si, s) in plan.sheets.iter().enumerate() {
             let cut = cuts.entry(si).or_default();
             let rules = s.validations.iter().flat_map(|v| &v.ranges);
@@ -615,5 +622,72 @@ impl Work<'_, '_> {
         let out = graft.finish()?;
         self.copy_into(&charts, written, looks)?;
         Ok(out)
+    }
+
+    /// Puts into the plan what the cells of charts of the newer kinds say,
+    /// where names, colours and totals depend on it.
+    fn newer_charts(
+        &mut self,
+        plan: &mut crate::build::Plan,
+        written: &HashSet<usize>,
+        looks: &mut StyleBook,
+    ) -> Result<(), String> {
+        use crate::build::newer::MAX_NAMED;
+        use crate::formula::Value;
+        let mut keys: Vec<Key> = Vec::new();
+        let mut take = |r: &crate::build::ChartRange| {
+            let cells = (r.range.r1..=r.range.r2)
+                .flat_map(|row| (r.range.c1..=r.range.c2).map(move |col| (r.sheet, row, col)));
+            if keys.len() < 4_000_000 {
+                keys.extend(cells.take(MAX_NAMED as usize * 8));
+            }
+        };
+        for c in plan.sheets.iter().flat_map(|s| &s.new_charts) {
+            for s in &c.series {
+                if let Some(SeriesName::Cell(r)) = &s.name {
+                    take(r);
+                }
+                if c.colors.is_empty() && c.named.is_empty() {
+                    continue;
+                }
+                take(&s.values);
+                s.categories.iter().for_each(&mut take);
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let all = self.shown_at(&keys, written, looks)?;
+        let mut styles: HashMap<String, u32> = HashMap::new();
+        for (key, now) in keys.into_iter().zip(all) {
+            let content = match now.value {
+                None | Some(Value::Empty) => continue,
+                Some(Value::Num(n)) => Content::Number(n),
+                Some(v) => Content::Spilled(v),
+            };
+            let code = now.code.filter(|c| c != "General").unwrap_or_default();
+            let next = plan.styles.len() as u32;
+            let style = match code.is_empty() {
+                true => 0,
+                false => *styles.entry(code.clone()).or_insert(next),
+            };
+            if style == next {
+                plan.styles.push(StyleProps {
+                    format: Some(code),
+                    ..StyleProps::default()
+                });
+            }
+            let cells = &mut plan.sheets[key.0].cells;
+            let at = (key.1, key.2);
+            let mut cell = cells.get(&at).cloned().unwrap_or(PlanCell {
+                content: Content::Blank,
+                style,
+                extra: None,
+            });
+            if cell.content == Content::Blank {
+                cell.content = content;
+                cells.insert(at, cell);
+            }
+        }
+        Ok(())
     }
 }

@@ -683,10 +683,12 @@ pub(super) struct Drawn {
 /// The text of the title of a chart.
 fn title(xml: &str) -> String {
     let mut r = Reader::new(xml);
-    let mut out = String::new();
+    // Charts of the newer kinds say it twice, first as a whole.
+    let (mut out, mut whole) = (String::new(), String::new());
     while let Ok(Some((t, _))) = r.next_token() {
         match t {
             Token::Start { name, empty, .. } => match local(name) {
+                "v" if !empty => whole.push_str(&r.text().unwrap_or_default()),
                 "t" if !empty => out.push_str(&r.text().unwrap_or_default()),
                 "plotArea" => break,
                 _ => {}
@@ -695,7 +697,7 @@ fn title(xml: &str) -> String {
             _ => {}
         }
     }
-    out
+    if whole.is_empty() { out } else { whole }
 }
 
 /// What floats above the cells in a drawing.
