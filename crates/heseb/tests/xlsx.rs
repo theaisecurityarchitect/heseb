@@ -1566,7 +1566,7 @@ fn table_filters_and_sorting_that_are_turned_down() {
     let problems = |more: &str| -> String {
         let json = format!(
             r##"{{ "heseb": 1, "sheets": [{{ "name": "S", "tables": [{{
-                "columns": ["Region", "Net", {{ "name": "Double", "formula": "=[@Net]*2" }}],
+                "columns": ["Region", "Net", {{ "name": "Double", "formula": "=[@Net]*2" }}, {{ "name": "Place", "formula": "=-ROW()" }}, {{ "name": "Chance", "formula": "=RAND()" }}],
                 {more} }}] }}] }}"##
         );
         match heseb::render(&json, &Limits::default()) {
@@ -1575,11 +1575,13 @@ fn table_filters_and_sorting_that_are_turned_down() {
         }
     };
     let rows = r#""rows": [["East", 1, null], ["West", 2, null]]"#;
-    let p = problems(&format!(r#"{rows}, "sort": "Double""#));
+    let p = problems(&format!(r#"{rows}, "sort": "Place""#));
     assert!(
-        p.contains("/tables/0/sort/0") && p.contains("is calculated"),
+        p.contains("/tables/0/sort") && p.contains("change with the order"),
         "{p}"
     );
+    let p = problems(&format!(r#"{rows}, "sort": "Chance""#));
+    assert!(p.contains("is not calculated here"), "{p}");
     let p = problems(&format!(r#"{rows}, "sort": "Regoin""#));
     assert!(
         p.contains("no column \"Regoin\"") && p.contains("Region"),
@@ -1587,11 +1589,10 @@ fn table_filters_and_sorting_that_are_turned_down() {
     );
     let p = problems(&format!(r#"{rows}, "sort": ["Net", "net"]"#));
     assert!(p.contains("named twice"), "{p}");
-    let p = problems(r#""rows": [["East", { "formula": "=1+1" }, null]], "sort": "Region""#);
-    assert!(
-        p.contains("/rows/0") && p.contains("formula of its own"),
-        "{p}"
+    let p = problems(
+        r#""rows": [["East", { "formula": "=SUM(A2:A3)" }], ["West", 1], ["North", 1]], "sort": "Region""#,
     );
+    assert!(p.contains("/rows/0") && p.contains("some rows"), "{p}");
     let p = problems(&format!(
         r#"{rows}, "header": false, "filter": {{ "Net": {{ "when": "=", "value": 1 }} }}"#
     ));
@@ -2080,6 +2081,11 @@ fn block(plan: &heseb::Plan, sheet: usize, at: &str) -> Vec<String> {
                     Some(Content::Number(n)) => n.to_string(),
                     Some(Content::Text(t)) => t.clone(),
                     Some(Content::Error(e)) => e.as_str().to_owned(),
+                    Some(Content::Formula(f)) => match &f.result {
+                        Some(heseb::formula::Value::Num(n)) => n.to_string(),
+                        Some(heseb::formula::Value::Text(t)) => t.to_string(),
+                        other => format!("{other:?}"),
+                    },
                     Some(other) => format!("{other:?}"),
                 }
             });
@@ -3210,4 +3216,35 @@ fn conditions_filter_pivot_tables() {
         let e = e.expect_err(filter).to_string();
         assert!(e.contains(want), "{filter}: {e}");
     }
+}
+
+#[test]
+fn tables_sorted_by_what_is_calculated() {
+    let json = r#"{ "heseb": 1, "sheets": [
+        { "name": "S", "tables": [{ "name": "T", "at": "A3", "filter": false,
+            "columns": ["k", "v", { "name": "Share", "formula": "=[@v]/SUM([v])", "format": "0%" }, "note"],
+            "rows": [["a", 1, null, { "formula": "=A4&A5" }], ["b", { "formula": "=2*4" }],
+                     ["c", 3, null, { "formula": "=B6+$F$1" }], ["d", 4, null, { "formula": "=SUM(B4:B7)" }]],
+            "sort": { "column": "Share", "descending": true } }],
+          "cells": { "F1": 100, "F2": { "formula": "=A4" } } },
+        { "name": "Rank", "tables": [{ "columns": ["k", { "name": "n", "formula": "=SUMIF(T[k],[@k],T[v])" }],
+            "rows": [["a"], ["b"], ["c"]], "sort": ["n"], "totals": false }] }] }"#;
+    let p = heseb::plan(json, &Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert_eq!(
+        block(&p, 0, "A4:D7"),
+        ["b|8|0.5|", "d|4|0.25|16", "c|3|0.1875|103", "a|1|0.0625|ab"]
+    );
+    assert_eq!(block(&p, 0, "F2:F2"), ["b"]);
+    assert_eq!(block(&p, 1, "A2:B4"), ["a|1", "c|3", "b|8"]);
+    let x = render(json);
+    let t = &x["xl/tables/table1.xml"];
+    assert!(
+        t.contains("<sortCondition descending=\"1\" ref=\"C4:C7\"/>"),
+        "{t}"
+    );
+    // The formulas follow the rows they name.
+    let s = &x["xl/worksheets/sheet1.xml"];
+    assert!(cell(s, "D7").contains("A7&amp;A4"), "{s}");
+    assert!(cell(s, "D6").contains("B6+$F$1"), "{s}");
 }

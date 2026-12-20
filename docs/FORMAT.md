@@ -436,8 +436,12 @@ their order. Texts are ordered as in a dictionary: signs, digits, letters, and
 without them. Formulas compare texts in the same order;
 that Excel does so with `<` and `>` as well is assumed and has not been
 checked. Languages that order their letters otherwise, such as Swedish,
-are not told apart. Only columns with given values can be sorted by, not calculated
-ones, and a row with a formula of its own cannot be moved.
+are not told apart. Calculated columns can be sorted by as well, if what they
+give does not change with the order, as a running total does. A formula in a
+cell of the table is written for the place its row has in the input; where it
+names a row of the table it follows that row, and it cannot name some of them
+at once. In tables that join an existing workbook only columns with given
+values can be sorted by.
 
 ## Charts
 

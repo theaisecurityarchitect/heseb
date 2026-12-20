@@ -645,11 +645,35 @@ struct Builder<'a> {
     ready: HashMap<(usize, usize), (SlicerOf, String)>,
     /// Cells of an existing workbook whose values nobody knows.
     unknown: HashSet<(usize, u32, u32)>,
+    sorting: &'a mut Sorting,
+    late: Vec<Late>,
     files: &'a crate::files::Files,
     /// Pictures without what does not belong to their pixels, by name.
     bare: HashMap<String, crate::files::FileBytes>,
     stripped: bool,
     link_style: u32,
+}
+
+/// What rows are sorted by that only the calculation tells. The workbook is
+/// built once to learn it, and once more in the right order.
+#[derive(Default)]
+struct Sorting {
+    /// For each table, by its path, the values of each row as it is given.
+    learned: BTreeMap<String, Vec<Vec<Value>>>,
+    /// The same after the rows were put in order by what was learned.
+    found: BTreeMap<String, Vec<Vec<Value>>>,
+}
+
+/// A table sorted by columns that are calculated.
+struct Late {
+    path: String,
+    sheet: usize,
+    /// The columns of the sheet.
+    cols: Vec<u32>,
+    /// The first row of its data.
+    first: u32,
+    /// Which row of the input stands in each place.
+    order: Vec<u32>,
 }
 
 /// An existing workbook, as what joins it sees it. Its sheets are those of
@@ -733,13 +757,63 @@ pub(crate) fn build_on(
         wb.currency.as_deref(),
     );
     let named = cx.key("styles", |cx| StyleSheet::decode(&wb.styles, cx));
+    let mut host = host;
+    let mut sorting = Sorting::default();
+    for pass in 0.. {
+        let plan = build_once(
+            wb,
+            limits,
+            files,
+            cx,
+            host.take(),
+            &named,
+            fmt.clone(),
+            &mut sorting,
+        );
+        let found = std::mem::take(&mut sorting.found);
+        if cx.count() > before {
+            return None;
+        }
+        if found == sorting.learned {
+            return plan;
+        }
+        if pass == 3 {
+            // Every order gives another one.
+            for path in found.keys() {
+                cx.error_at(
+                    &format!("{path}/sort"),
+                    "the calculated columns the rows are sorted by change with the order of the rows",
+                    Some("sort by columns that use only cells of their own row".into()),
+                );
+            }
+            return None;
+        }
+        sorting.learned = found;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_once(
+    wb: &Workbook,
+    limits: &Limits,
+    files: &crate::files::Files,
+    cx: &mut Cx,
+    host: Option<Host>,
+    named: &StyleSheet,
+    fmt: FormatContext,
+    sorting: &mut Sorting,
+) -> Option<Plan> {
+    let before = cx.count();
     let mut b = Builder {
         wb,
         limits,
         cx,
+        sorting,
+        late: Vec::new(),
         warnings: Vec::new(),
         warnings_dropped: 0,
-        named,
+        named: named.clone(),
         fmt,
         styles: vec![StyleProps::default()],
         style_ids: HashMap::new(),
@@ -2622,7 +2696,61 @@ impl Builder<'_> {
         }
     }
 
-    /// columns they are sorted by. An empty order is that of the input.
+    /// Notes what the calculated columns give by which rows are sorted.
+    fn learn_order(&mut self) {
+        for late in std::mem::take(&mut self.late) {
+            let mut values: Vec<Vec<Value>> = vec![Vec::new(); late.order.len()];
+            for (place, from) in late.order.iter().enumerate() {
+                for col in &late.cols {
+                    let row = late.first + place as u32;
+                    let Some(v) = self.plan_value(late.sheet, row, *col) else {
+                        let at = CellRef::new(row, *col);
+                        self.err(
+                            &format!("{}/sort", late.path),
+                            format!("the formula in {at} is not calculated here, so the rows cannot be sorted by it"),
+                            None,
+                        );
+                        return;
+                    };
+                    values[*from as usize].push(v);
+                }
+            }
+            self.sorting.found.insert(late.path, values);
+        }
+    }
+
+    /// A formula of a row of a table that is sorted: it follows the rows of
+    /// the table it names. `None` if it names some rows of it, which do not
+    /// stay together.
+    fn follow(e: &Expr, sheet: &str, data: Range, places: &[u32]) -> Option<Expr> {
+        let mut out = e.clone();
+        let mut ok = true;
+        out.walk_mut(&mut |x| {
+            let Expr::Ref(r) = x else {
+                return;
+            };
+            let here = match &r.sheet {
+                None => true,
+                Some(SheetRef::One(s)) => s.eq_ignore_ascii_case(sheet),
+                Some(SheetRef::Span(..)) => false,
+            };
+            let a = &mut r.area.range;
+            if !here || !a.overlaps(&data) || (a.r1 <= data.r1 && a.r2 >= data.r2) {
+                return;
+            }
+            if a.r1 != a.r2 {
+                ok = false;
+            } else if let Some(to) = places.get((a.r1 - data.r1) as usize) {
+                a.r1 = data.r1 + to;
+                a.r2 = a.r1;
+            }
+        });
+        ok.then_some(out)
+    }
+
+    /// The order of the rows of a table, as places in the input, and the
+    /// columns they are sorted by. An empty order is that of the input. Also
+    /// which of these columns are calculated.
     #[allow(clippy::type_complexity)]
     fn table_order(
         &mut self,
@@ -2631,11 +2759,11 @@ impl Builder<'_> {
         data: Option<&DataSet>,
         data_cols: &[Option<usize>],
         path: &str,
-    ) -> Option<(Vec<u32>, Vec<(u32, bool)>)> {
+    ) -> Option<(Vec<u32>, Vec<(u32, bool)>, Vec<usize>)> {
         let n_rows = data.map_or(t.rows.len(), |d| d.rows.len());
         let mut keys: Vec<(u32, bool)> = Vec::new();
         if t.sort.0.is_empty() {
-            return Some((Vec::new(), keys));
+            return Some((Vec::new(), keys, Vec::new()));
         }
         if t.sort.0.len() > 64 {
             self.err(
@@ -2658,11 +2786,11 @@ impl Builder<'_> {
                 );
                 return None;
             };
-            if cols[ci].formula.is_some() {
+            if cols[ci].formula.is_some() && self.joins {
                 self.err(
                     &kp,
                     format!(
-                        "the column \"{}\" is calculated; rows are sorted by columns whose values are given",
+                        "the column \"{}\" is calculated; in an existing workbook rows are sorted by columns whose values are given",
                         cols[ci].name
                     ),
                     None,
@@ -2681,25 +2809,29 @@ impl Builder<'_> {
         ) {
             return None;
         }
-        // A formula in a row may name the cells beside it; moved with its
-        // row it would read others.
-        for (ri, row) in t.rows.iter().enumerate() {
-            let has = |c: &CellSpec| matches!(c, CellSpec::Full(c) if c.formula.is_some());
-            let found = match row {
-                TableRow::List(l) => l.iter().any(has),
-                TableRow::Map(m) => m.values().any(has),
+        // Columns with formulas: what they give is known after a first round.
+        let own = |row: &TableRow, ci: usize| {
+            let cell = match row {
+                TableRow::List(l) => l.get(ci),
+                TableRow::Map(m) => m.get(&cols[ci].name).or_else(|| m.get(&cols[ci].field)),
             };
-            if found {
-                self.err(
-                    &format!("{path}/rows/{ri}"),
-                    "a row with a formula of its own cannot be sorted",
-                    Some(
-                        "give the formula to the column, with [@Column] for cells of the same row"
-                            .into(),
-                    ),
-                );
-                return None;
-            }
+            matches!(cell, Some(CellSpec::Full(c)) if c.formula.is_some())
+        };
+        let late: Vec<usize> = (keys.iter())
+            .map(|(ci, _)| *ci as usize)
+            .filter(|ci| cols[*ci].formula.is_some() || t.rows.iter().any(|r| own(r, *ci)))
+            .collect();
+        if self.joins && !late.is_empty() {
+            self.err(
+                &format!("{path}/sort"),
+                "in an existing workbook rows are sorted by columns whose values are given, not by formulas",
+                None,
+            );
+            return None;
+        }
+        let learned = self.sorting.learned.get(path);
+        if !late.is_empty() && learned.is_none() {
+            return Some(((0..n_rows as u32).collect(), keys, late));
         }
         // Columns may share their texts; each is kept once.
         let texts: std::cell::RefCell<HashMap<usize, Value>> = Default::default();
@@ -2730,6 +2862,10 @@ impl Builder<'_> {
             }
         };
         let value = |ri: usize, ci: usize| -> Value {
+            if let (Some(k), Some(all)) = (late.iter().position(|l| *l == ci), learned) {
+                let v = all.get(ri).and_then(|row| row.get(k)).cloned();
+                return v.unwrap_or(Value::Empty);
+            }
             let is_date = cols[ci].date;
             if let Some(d) = data {
                 return data_cols[ci]
@@ -2793,7 +2929,7 @@ impl Builder<'_> {
             }
             Ordering::Equal
         });
-        Some((order, keys))
+        Some((order, keys, late))
     }
 
     fn table(&mut self, si: usize, t: &Table, path: &str) {
@@ -2986,7 +3122,7 @@ impl Builder<'_> {
             );
             return;
         }
-        let Some((order, sort)) = self.table_order(t, &cols, data, &data_cols, path) else {
+        let Some((order, sort, late)) = self.table_order(t, &cols, data, &data_cols, path) else {
             return;
         };
         let totals = t.totals.unwrap_or_else(|| {
@@ -3125,6 +3261,20 @@ impl Builder<'_> {
         }
         // Data.
         let first_data = r;
+        // Where each row of the input comes to stand.
+        let mut places = vec![0u32; order.len()];
+        for (to, from) in order.iter().enumerate() {
+            places[*from as usize] = to as u32;
+        }
+        if !late.is_empty() {
+            self.late.push(Late {
+                path: path.to_owned(),
+                sheet: si,
+                cols: late.iter().map(|ci| origin.col + *ci as u32).collect(),
+                first: r,
+                order: order.clone(),
+            });
+        }
         for ri in 0..n_rows {
             // Where the row stands in the input.
             let src = order.get(ri).map_or(ri, |i| *i as usize);
@@ -3231,6 +3381,22 @@ impl Builder<'_> {
                     }
                     (None, None) => unreachable!("rows come from the table or from data"),
                 };
+                if let Some(e) = d.formula.as_ref().filter(|_| !places.is_empty()) {
+                    let all = Range {
+                        r1: first_data,
+                        r2: first_data + body as u32 - 1,
+                        ..range
+                    };
+                    d.formula = Self::follow(e, &wb.sheets[si].name, all, &places);
+                    if d.formula.is_none() {
+                        self.err(
+                            &cp,
+                            "the formula names some rows of a table that is sorted, which do not stay together",
+                            Some("name one row, whole columns or cells outside the table".into()),
+                        );
+                        continue;
+                    }
+                }
                 if d.colspan > 1 || d.rowspan > 1 {
                     self.err(&cp, "cells of a table cannot be merged", None);
                     d.colspan = 1;
@@ -3322,7 +3488,7 @@ impl Builder<'_> {
                 self.place(si, at, d, under, Some(tidx), &cp, true);
             }
         }
-        let _ = (first_data, last_data);
+        let _ = last_data;
         // Widths said at the columns of the table.
         for (ci, spec) in t.columns.iter().enumerate() {
             if let Some(w) = spec.0.width {
@@ -3607,6 +3773,7 @@ impl Builder<'_> {
         }
 
         self.end_pivots();
+        self.learn_order();
 
         // Results.
         let mut left_out = 0u64;
