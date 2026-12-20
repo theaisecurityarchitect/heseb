@@ -22,6 +22,7 @@ struct Part {
 /// The parts that change existing workbooks have schemas of their own.
 const EDIT: &str = "edit";
 const ADD: &str = "add";
+const LAYOUT: &str = "layout";
 
 const PARTS: &[Part] = &[
     Part {
@@ -108,6 +109,7 @@ const PARTS: &[Part] = &[
 /// The changes for the workbook that the example "table" makes.
 const EDIT_EXAMPLE: &str = include_str!("parts/edit.json");
 const ADD_EXAMPLE: &str = include_str!("parts/add.json");
+const LAYOUT_EXAMPLE: &str = include_str!("parts/layout.json");
 
 /// What few cells need; "style" has it.
 const RARE_LOOKS: &[&str] = &[
@@ -132,7 +134,12 @@ pub fn parts() -> impl Iterator<Item = (&'static str, &'static str)> {
         ADD,
         "charts, pictures, rules, notes and links that an existing workbook gets or loses",
     );
-    PARTS.iter().map(|p| (p.name, p.about)).chain([edit, add])
+    let layout = (
+        LAYOUT,
+        "merged cells, tables over cells, view, protection and print of an existing workbook",
+    );
+    let parts = PARTS.iter().map(|p| (p.name, p.about));
+    parts.chain([edit, add, layout])
 }
 
 fn unknown(name: &str) -> String {
@@ -146,14 +153,17 @@ fn unknown(name: &str) -> String {
     )
 }
 
-/// A short workbook that shows a part. Those of "edit" and "add" hold changes
-/// for the workbook that "table" makes.
+/// A short workbook that shows a part. Those of "edit", "add" and "layout" hold
+/// changes for the workbook that "table" makes.
 pub fn example(name: &str) -> Result<&'static str, String> {
     if name == EDIT {
         return Ok(EDIT_EXAMPLE);
     }
     if name == ADD {
         return Ok(ADD_EXAMPLE);
+    }
+    if name == LAYOUT {
+        return Ok(LAYOUT_EXAMPLE);
     }
     let part = PARTS.iter().find(|p| p.name == name);
     part.map(|p| p.example).ok_or_else(|| unknown(name))
@@ -162,14 +172,15 @@ pub fn example(name: &str) -> Result<&'static str, String> {
 /// The JSON Schema of one part, or of several with commas between them. What
 /// it allows, the whole one allows too.
 pub fn schema_of(names: &str) -> Result<Value, String> {
-    if names == EDIT || names == ADD {
-        return Ok(changes(names == ADD));
+    let own = [EDIT, ADD, LAYOUT];
+    if own.contains(&names) {
+        return Ok(changes(names));
     }
     let mut wanted: Vec<&Part> = Vec::new();
     for name in names.split(',').map(str::trim) {
         match PARTS.iter().find(|p| p.name == name) {
             Some(p) => wanted.push(p),
-            None if name == EDIT || name == ADD => {
+            None if own.contains(&name) => {
                 return Err(format!(
                     "\"{name}\" has a schema of its own; ask for it alone"
                 ));
@@ -216,8 +227,8 @@ pub fn schema_of(names: &str) -> Result<Value, String> {
 }
 
 /// The schema of changes to a workbook that exists: what sheets get and lose
-/// beside their cells, or everything else.
-fn changes(add: bool) -> Value {
+/// beside their cells, how they are laid out, or everything else.
+fn changes(part: &str) -> Value {
     let mut whole = crate::edit::schema();
     let Value::Object(mut defs) = whole["$defs"].take() else {
         return whole;
@@ -228,7 +239,7 @@ fn changes(add: bool) -> Value {
             change(props);
         }
     };
-    if add {
+    if part == ADD {
         let kept = ["heseb", "add", "remove", "cells"];
         props("Edit", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
         let kept = ["value", "formula", "date", "link", "note", "comment"];
@@ -236,17 +247,28 @@ fn changes(add: bool) -> Value {
         props("Conditional", &|p| {
             p.retain(|k, _| !RARE_LOOKS.contains(&k.as_str()));
         });
+    } else if part == LAYOUT {
+        let kept = ["heseb", "layout", "cells"];
+        props("Edit", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
+        let kept = ["value", "formula", "date"];
+        props("EditCell", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
     } else {
         props("Edit", &|p| {
-            if let Some(Value::Object(add)) = p.get_mut(ADD) {
-                add.retain(|k, _| k == "type" || k == "description");
+            for other in [ADD, LAYOUT] {
+                if let Some(Value::Object(one)) = p.get_mut(other) {
+                    one.retain(|k, _| k == "type" || k == "description");
+                }
             }
         });
     }
     whole["$defs"] = Value::Object(needed(defs, "Edit"));
-    let other = if add { EDIT } else { ADD };
+    let others = match part {
+        EDIT => "parts \"add\" and \"layout\" have",
+        ADD => "part \"edit\" has",
+        _ => "part \"edit\" has",
+    };
     whole["description"] = format!(
-        "{} The part \"{other}\" has more.",
+        "{} The {others} more.",
         whole["description"].as_str().unwrap_or_default()
     )
     .into();

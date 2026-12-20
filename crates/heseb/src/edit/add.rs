@@ -144,7 +144,7 @@ fn characters(stored: f64) -> f64 {
 
 impl Work<'_, '_> {
     /// The sheet an instruction names.
-    fn sheet_named(&mut self, name: &str, path: &str) -> Option<usize> {
+    pub(super) fn sheet_named(&mut self, name: &str, path: &str) -> Option<usize> {
         let Some(si) = self.book.sheet_by_name(name) else {
             let names: Vec<&str> = self.book.sheets.iter().map(|s| s.name.as_str()).collect();
             let hint = suggest(name, &names)
@@ -350,7 +350,7 @@ impl Work<'_, '_> {
     }
 
     /// What the new workbook sees of this one.
-    fn host(
+    pub(super) fn host(
         &mut self,
         near: &[(usize, u32, u32)],
         written: &HashSet<usize>,

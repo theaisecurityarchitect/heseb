@@ -10,6 +10,7 @@ heseb inspect invoice.xltx
 heseb edit invoice.xltx changes.json -o invoice-0042.xlsx
 heseb schema edit          # the words of the changes
 heseb schema add           # those of charts, pictures, rules, notes and links
+heseb schema layout        # those of merged cells, tables over cells, view and print
 ```
 
 As a library: `heseb::edit::inspect(&bytes, &limits)` and
@@ -24,7 +25,8 @@ sheet with the range in use and the number of cells and formulas, the
 defined names with what they stand for, and the tables with their columns.
 For every sheet it also lists what lies on it: `charts`, `images`,
 `text_boxes` and `shapes` with their name, title and place, and the places of
-`notes`, `links`, `validations`, `conditional` and `sparklines`. It names up
+`notes`, `links`, `validations`, `conditional`, `sparklines` and `merged` cells,
+and says what is in `freeze` and whether it is `protected`. It names up
 to 200 of a kind; `not_listed` counts the others. A program reads this before it writes its changes.
 
 Under `outside` it counts what reaches out of the workbook or may run: macros,
@@ -379,6 +381,35 @@ have come in or gone, and charts show what the cells then are.
 - New looks that depend on values count before those the sheet has.
 - A file in the strict form of the standard gets none of it.
 
+### `layout`: merged cells, tables, view, protection, print
+
+```json
+{ "heseb": 1, "layout": { "Orders": {
+  "tables": [{ "range": "A3:D20", "name": "Orders", "style": "medium9" }],
+  "merge": ["A1:D1"], "unmerge": "F1:H4",
+  "freeze": "B4", "zoom": 120, "gridlines": false, "tab_color": "accent2",
+  "protect": { "allow": ["select-unlocked", "sort"] },
+  "print": { "orientation": "landscape", "fit": { "width": 1 }, "repeat_rows": "3:3",
+    "footer": { "center": "Page {page} of {pages}" } }
+} } }
+```
+
+By sheet. What is not named stays as it is, also inside `print`: with only
+`{ "margins": { "top": 1 } }` the other margins and the paper stay. This is done
+last, after `add`; the places are those of the finished sheet.
+
+| Property | Meaning |
+| --- | --- |
+| `merge`, `unmerge` | Cells to merge; merged cells to take apart (`true` for all, or those that touch the cells named). Only the first cell of merged ones may hold something. |
+| `tables` | Tables laid over cells that are there: `range` with its header row, and, if wanted, `name`, `style`, `filter`, `banded_rows`, `banded_columns`, `first_column`, `last_column`. The cells keep their content and looks. The header has a text of its own for every column. A table without a header or with a totals row cannot be made this way. |
+| `freeze`, `split` | As in [FORMAT.md](FORMAT.md); `false` for neither. |
+| `zoom`, `gridlines`, `show_zeros`, `right_to_left` | The view. |
+| `tab_color`, `protect` | The colour of the tab and the protection; `false` takes them away. |
+| `filter` | Buttons over a range with its header row, such as `"A3:D20"`, or `false`. Conditions that hide rows are not set here. |
+| `print` | Every word of `print` in FORMAT.md. `false` takes away `area`, `repeat_rows`, `repeat_columns`, `fit`, `scale`, `header` and `footer`. |
+
+Formulas can name a new table from the next change on.
+
 ### `remove`: taken out of a sheet
 
 ```json
@@ -594,8 +625,8 @@ call themselves, before or after Heseb.
 
 ## What is not done yet
 
-- Tables, pivot tables, slicers, merged cells, print settings and protection
-  cannot be added to a sheet that exists; they follow what is done to the cells.
+- Pivot tables and slicers cannot be added to a sheet that exists; those there
+  are follow what is done to the cells.
 - Charts whose cells a formula works out, such as `OFFSET` in a name, keep their
   copy of the numbers until Excel opens the file and reads the cells again.
 

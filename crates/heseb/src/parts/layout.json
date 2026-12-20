@@ -1,0 +1,8 @@
+{ "heseb": 1,
+  "cells": { "Orders": { "G1": "Region", "H1": "Discount", "G2": "North", "H2": 0.05, "G3": "South", "H3": 0.1 } },
+  "layout": { "Orders": {
+    "tables": [{ "range": "G1:H3", "name": "Discounts", "style": "light9" }],
+    "merge": ["G6:H6"], "freeze": "B2", "zoom": 110, "tab_color": "accent2",
+    "protect": { "allow": ["select-locked", "select-unlocked", "filter"] },
+    "print": { "orientation": "landscape", "paper": "a4", "fit": { "width": 1 }, "repeat_rows": "1:1",
+      "footer": { "center": "Page {page} of {pages}" } } } } }

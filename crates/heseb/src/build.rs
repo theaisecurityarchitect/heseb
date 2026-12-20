@@ -4714,7 +4714,7 @@ pub(crate) fn ellipsis(s: &str, max: usize) -> String {
     }
 }
 
-fn plain(r: Range) -> String {
+pub(crate) fn plain(r: Range) -> String {
     if r.area() == 1 {
         format!("{}{}", col_name(r.c1), r.r1 + 1)
     } else {
@@ -4829,7 +4829,7 @@ fn looks_like_r1c1(name: &str) -> bool {
 
 /// The look of a table as Excel names it. The outer `None` means the word
 /// is not known; the inner `None` means no look.
-fn table_style(s: &str) -> Option<Option<String>> {
+pub(crate) fn table_style(s: &str) -> Option<Option<String>> {
     let lower = s.trim().to_ascii_lowercase();
     if lower == "none" {
         return Some(None);

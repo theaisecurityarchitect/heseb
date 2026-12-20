@@ -22,10 +22,11 @@ use crate::formula::parse::parse_stored;
 use crate::package::{Package, rels_of, resolve};
 use crate::xml::{Reader, Token, XmlError, attr, attr_local, escape_attr, local, unescape};
 
-const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-const RELATION: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(super) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+pub(super) const RELATION: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const RELATIONS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const TYPES: &str = "[Content_Types].xml";
+pub(super) const TYPES: &str = "[Content_Types].xml";
 
 /// The most pieces the cells of one rule are cut into.
 const MAX_PIECES: usize = 5000;
@@ -103,31 +104,31 @@ pub(super) struct Cut {
 }
 
 /// An element right under the outermost one.
-struct Top<'x> {
-    name: &'x str,
-    attrs: &'x str,
-    all: Span<usize>,
+pub(super) struct Top<'x> {
+    pub(super) name: &'x str,
+    pub(super) attrs: &'x str,
+    pub(super) all: Span<usize>,
     /// What stands in it; `None` for an empty tag.
-    inner: Option<Span<usize>>,
+    pub(super) inner: Option<Span<usize>>,
 }
 
 /// The outermost element and what stands right under it.
-struct Tops<'x> {
+pub(super) struct Tops<'x> {
     /// The prefix of the outermost element, with its colon.
-    prefix: &'x str,
-    attrs: &'x str,
+    pub(super) prefix: &'x str,
+    pub(super) attrs: &'x str,
     /// Where its end tag begins.
-    end: usize,
-    all: Vec<Top<'x>>,
+    pub(super) end: usize,
+    pub(super) all: Vec<Top<'x>>,
 }
 
 impl Tops<'_> {
-    fn find(&self, name: &str) -> Option<&Top<'_>> {
+    pub(super) fn find(&self, name: &str) -> Option<&Top<'_>> {
         self.all.iter().find(|t| t.name == name)
     }
 
     /// Where a new element goes.
-    fn place(&self, name: &str) -> usize {
+    pub(super) fn place(&self, name: &str) -> usize {
         let rank = |n: &str| {
             let n = if n == "AlternateContent" {
                 "controls"
@@ -143,7 +144,7 @@ impl Tops<'_> {
 }
 
 /// The text of a part whose outermost element is not an empty tag.
-fn opened(xml: String) -> Result<String, XmlError> {
+pub(super) fn opened(xml: String) -> Result<String, XmlError> {
     let mut r = Reader::new(&xml);
     while let Some((t, span)) = r.next_token()? {
         if let Token::Start { name, empty, .. } = t {
@@ -157,7 +158,7 @@ fn opened(xml: String) -> Result<String, XmlError> {
     Ok(xml)
 }
 
-fn tops(xml: &str) -> Result<Tops<'_>, XmlError> {
+pub(super) fn tops(xml: &str) -> Result<Tops<'_>, XmlError> {
     let mut out = Tops {
         prefix: "",
         attrs: "",
@@ -195,7 +196,7 @@ fn tops(xml: &str) -> Result<Tops<'_>, XmlError> {
 }
 
 /// An element with more attributes in front of its own.
-fn with(element: &str, more: &str) -> String {
+pub(super) fn with(element: &str, more: &str) -> String {
     let at = element
         .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
         .unwrap_or(element.len());
@@ -220,7 +221,7 @@ fn declared(here: &str, there: &str) -> String {
 }
 
 /// Puts entries into a list of a sheet, at its end, or makes the list.
-fn join_list(xml: &str, name: &str, entries: &str) -> Result<String, XmlError> {
+pub(super) fn join_list(xml: &str, name: &str, entries: &str) -> Result<String, XmlError> {
     let t = tops(xml)?;
     let (at, new) = match t.find(name) {
         Some(Top {
@@ -245,7 +246,7 @@ fn join_list(xml: &str, name: &str, entries: &str) -> Result<String, XmlError> {
 }
 
 /// Cells to take away, so that those near others are found quickly.
-struct Cells {
+pub(super) struct Cells {
     /// By their first rows.
     all: Vec<Range>,
     /// The last row of each and of all before it.
@@ -254,7 +255,7 @@ struct Cells {
 }
 
 impl Cells {
-    fn new(cells: &[Range]) -> Self {
+    pub(super) fn new(cells: &[Range]) -> Self {
         let mut all = cells.to_vec();
         all.sort_unstable_by_key(|r| (r.r1, r.c1, r.r2, r.c2));
         all.dedup();
@@ -282,7 +283,7 @@ impl Cells {
     }
 
     /// Those that share cells with a range.
-    fn near(&self, r: &Range) -> Result<Vec<Range>, String> {
+    pub(super) fn near(&self, r: &Range) -> Result<Vec<Range>, String> {
         let mut out = Vec::new();
         let mut i = self.all.partition_point(|c| c.r1 <= r.r2);
         let end = i;
@@ -296,7 +297,7 @@ impl Cells {
         Ok(out)
     }
 
-    fn holds(&self, at: &Range) -> Result<bool, String> {
+    pub(super) fn holds(&self, at: &Range) -> Result<bool, String> {
         Ok(!self.near(at)?.is_empty())
     }
 
@@ -608,7 +609,7 @@ fn rels(pkg: &mut Package<'_>, part: &str) -> Result<Vec<Rel>, String> {
 }
 
 /// Adds relationships to a part, and gives their names.
-fn relate(
+pub(super) fn relate(
     pkg: &mut Package<'_>,
     part: &str,
     new: &[(String, String, bool)],
@@ -816,12 +817,30 @@ pub(super) fn listed(
         })
         .map_err(|e| format!("the part {} cannot be read: {e}", r.target))?;
     }
+    let mut says = serde_json::Map::new();
     patch::map_elements(sheet, &mut |at| {
         let kind = match at.name {
             "sheetData" => return Change::skip(),
             "hyperlink" => "links",
             "dataValidation" => "validations",
             "conditionalFormatting" => "conditional",
+            "mergeCell" => "merged",
+            "sheetProtection" => {
+                let on = attr(at.attrs, "sheet").is_some_and(|v| v == "1" || v == "true");
+                if on {
+                    says.insert("protected".into(), true.into());
+                }
+                return Change::default();
+            }
+            "pane" if attr(at.attrs, "state").is_some_and(|s| s.starts_with("frozen")) => {
+                let count = |k: &str| {
+                    let n = attr(at.attrs, k).and_then(|v| v.trim().parse::<f64>().ok());
+                    n.map_or(0, |n| n as u32)
+                };
+                let at = CellRef::new(count("ySplit"), count("xSplit"));
+                says.insert("freeze".into(), at.to_string().into());
+                return Change::default();
+            }
             "sqref" => match at.parent {
                 "sparkline" => "sparklines",
                 "dataValidation" => "validations",
@@ -839,6 +858,7 @@ pub(super) fn listed(
     .map_err(bad)?;
     let mut out: serde_json::Map<String, Json> = (lists.into_iter())
         .map(|(k, v)| (k.to_owned(), Json::Array(v)))
+        .chain(says)
         .collect();
     if !more.is_empty() {
         let more = more.into_iter().map(|(k, n)| (k.to_owned(), n.into()));

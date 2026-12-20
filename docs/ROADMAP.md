@@ -89,6 +89,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Rows taken out of tables and sheets, and put in between others
 - [x] Looks of cells and columns, widths and heights of an existing XLSX changed
 - [x] Charts, pictures, boxes, shapes, rules, small charts, notes, comments and links added to sheets of an existing XLSX and taken out of them (opened in Excel)
+- [x] Sheets of an existing XLSX laid out anew: merged cells, tables over cells, view, tab colour, protection, filter buttons, print (opened in Excel)
 - [x] What stands below a table moved down when it grows
 - [x] Change an existing XLSX by JSON instructions and leave everything else in it untouched
 - [x] Workbooks to start from, under `examples`: budget, invoice list, project plan, financial model, dashboard, report

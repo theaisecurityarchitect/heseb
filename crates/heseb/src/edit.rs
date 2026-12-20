@@ -49,6 +49,7 @@ mod fill;
 mod graft;
 mod grow;
 mod insert;
+mod layout;
 mod looks;
 pub mod patch;
 mod repeat;
@@ -57,6 +58,7 @@ mod shape;
 mod styles;
 
 pub use add::{EditAdd, EditRemove, Which};
+pub use layout::{EditLayout, EditPrint, EditTableOver, OrNot};
 pub use looks::{EditColumn, EditColumnSpec};
 use patch::{Content, Write};
 pub use repeat::EditRepeat;
@@ -205,6 +207,8 @@ object! {
         pub add: BTreeMap<String, EditAdd>,
         /// What to take out of sheets, done last but before "add": { "Sales": { "charts": ["Sales by month"], "notes": true, "validations": "B2:B9" } }.
         pub remove: BTreeMap<String, EditRemove>,
+        /// How sheets are laid out, by sheet: merged cells, tables over cells that are there, what stays in place, the view, protection and print: { "Sales": { "freeze": "A2", "merge": ["A1:D1"], "print": { "orientation": "landscape" } } }.
+        pub layout: BTreeMap<String, EditLayout>,
         /// Data by name, for tables that take their new rows "from" it.
         pub data: BTreeMap<String, DataSet>,
         /// Whether the placeholders in the texts of the cells of the workbook, such as {{customer}}, are filled with the data.
@@ -2300,6 +2304,7 @@ pub fn edit_with_files(
         return Err(Error::Input(message.into()));
     }
     let joins = !(marks.is_empty() && edit.add.is_empty() && edit.remove.is_empty());
+    let joins = joins || !edit.layout.is_empty();
     if w.ops.is_empty() && !w.book.pkg.changed() && !joins {
         w.warn(
             "",
@@ -2877,7 +2882,11 @@ pub fn edit_with_files(
     let rules = if joins {
         let written = written.iter().chain(&dressed.sheets).copied().collect();
         let added = w.add(&edit, &marks, files, &written, &mut style_book);
-        added.map_err(Error::Input)?
+        let rules = added.map_err(Error::Input)?;
+        if w.problems.is_empty() {
+            w.lay_out(&edit, &written, files).map_err(Error::Input)?;
+        }
+        rules
     } else {
         String::new()
     };
