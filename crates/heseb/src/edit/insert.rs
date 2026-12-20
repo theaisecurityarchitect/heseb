@@ -1,10 +1,13 @@
-//! Rows put into a sheet, so that a table above them has room to grow.
+//! Rows put into a sheet, so that a table above them has room to grow, and
+//! rows taken out of it.
 //!
 //! What stands below the table moves down, as when a person inserts whole
 //! rows in Excel: rows with their height and looks, merged cells, rules,
 //! notes, charts, other tables. Every reference to a moved cell follows, and
 //! a range around the new rows takes them in.
+//! Where rows are taken out, what stands below them moves up.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::grow::{Follow, Growth, later_lists, range_text};
@@ -12,7 +15,7 @@ use super::patch::{self, Change, Element, cell_again, copy_attrs};
 use super::{Body, Key, MAX_NEW_BYTES, MAX_NODES, MAX_WORK, SetOp, Work, shared_formulas};
 use crate::addr::{CellRef, MAX_ROWS, Range};
 use crate::book::{CellIx, FormulaKind, SheetData, SheetIndex, relationships};
-use crate::formula::ast::{Area, AreaKind, Expr, SheetRef};
+use crate::formula::ast::{Area, AreaKind, ErrKind, Expr, SheetRef};
 use crate::formula::parse::parse_stored;
 use crate::xml::{attr, local, unescape};
 
@@ -23,8 +26,27 @@ pub(super) struct Inserts {
     by_sheet: HashMap<usize, Vec<(u32, u32)>>,
     /// The same with how many in all up to there, for looking up.
     sums: HashMap<usize, Vec<(u32, u32)>>,
+    /// The rows taken out, from the first to the last, in rising order and
+    /// with others in between.
+    gone: HashMap<usize, Vec<(u32, u32)>>,
+    /// How many rows these are up to each of them.
+    gone_sums: HashMap<usize, Vec<u32>>,
+    /// The rows of data of tables that get rows in front of their first one,
+    /// by sheet and that row, with the number of new ones. What names all of
+    /// them takes in the new ones.
+    whole: HashMap<(usize, u32), Vec<(Range, u32)>>,
+    /// The new rows of each sheet that take the looks of another one: the
+    /// row they stand above, how many, and that other one.
+    new: HashMap<usize, Vec<(u32, u32, u32)>>,
+    /// Cells that are emptied, because a table keeps a last row.
+    blank: HashMap<usize, Vec<Range>>,
     /// The sheets by name in small letters.
     pub sheets: HashMap<String, usize>,
+    /// How many formulas have lost all the cells one of their references
+    /// named.
+    lost: Cell<usize>,
+    /// The cells, where they stand now, whose formulas have.
+    pub broken: RefCell<Vec<Key>>,
 }
 
 /// What is told of references that cannot follow.
@@ -37,17 +59,72 @@ pub(super) enum Lost {
 }
 
 impl Inserts {
-    /// Whether a sheet gets rows.
+    /// Whether a sheet gets or loses rows.
     pub(super) fn on(&self, sheet: usize) -> bool {
         self.by_sheet.contains_key(&sheet)
+            || self.gone.contains_key(&sheet)
+            || self.blank.contains_key(&sheet)
     }
 
-    /// Where a row of a sheet stands afterwards.
-    pub(super) fn row(&self, sheet: usize, row: u32) -> u32 {
+    /// Whether nothing is put in or taken out.
+    fn is_empty(&self) -> bool {
+        self.by_sheet.is_empty() && self.gone.is_empty() && self.blank.is_empty()
+    }
+
+    /// The rows put in before a row and those between it and the one above.
+    fn put_in(&self, sheet: usize, row: u32) -> u32 {
         let list = self.sums.get(&sheet).map_or(&[][..], Vec::as_slice);
         match list.partition_point(|(at, _)| *at <= row) {
-            0 => row,
-            n => row.saturating_add(list[n - 1].1),
+            0 => 0,
+            n => list[n - 1].1,
+        }
+    }
+
+    /// The rows taken out above a row.
+    fn taken(&self, sheet: usize, row: u32) -> u32 {
+        let list = self.gone.get(&sheet).map_or(&[][..], Vec::as_slice);
+        match list.partition_point(|g| g.0 < row) {
+            0 => 0,
+            n => self.gone_sums[&sheet][n - 1] - (list[n - 1].1 + 1).saturating_sub(row),
+        }
+    }
+
+    /// The first of some new rows, where it stands afterwards.
+    pub(super) fn first_new(&self, n: &super::rows::NewRows) -> u32 {
+        self.start_of(n.sheet, n.at, n.by)
+    }
+
+    fn start_of(&self, sheet: usize, at: u32, by: u32) -> u32 {
+        at.saturating_add(self.put_in(sheet, at)) - self.taken(sheet, at) - by
+    }
+
+    /// Whether a cell is emptied.
+    fn is_blank(&self, sheet: usize, row: u32, col: u32) -> bool {
+        let at = CellRef::new(row, col);
+        let list = self.blank.get(&sheet);
+        list.is_some_and(|l| l.iter().any(|r| r.contains(at)))
+    }
+
+    /// The rows that are taken out together with this one.
+    pub(super) fn gone(&self, sheet: usize, row: u32) -> Option<(u32, u32)> {
+        let list = self.gone.get(&sheet)?;
+        let i = list.partition_point(|g| g.1 < row);
+        list.get(i).copied().filter(|g| g.0 <= row)
+    }
+
+    /// Where a row of a sheet stands afterwards; for one that is taken out,
+    /// where the next one does that stays.
+    pub(super) fn row(&self, sheet: usize, row: u32) -> u32 {
+        let new = row.saturating_add(self.put_in(sheet, row));
+        if self.gone.is_empty() {
+            return new;
+        }
+        match self.gone(sheet, row) {
+            Some((_, last)) => {
+                let next = last + 1;
+                next.saturating_add(self.put_in(sheet, next)) - self.taken(sheet, next)
+            }
+            None => new - self.taken(sheet, row),
         }
     }
 
@@ -60,6 +137,17 @@ impl Inserts {
                 all = all.saturating_add(*by);
                 *by = all;
             }
+        }
+        for (si, list) in &self.gone {
+            let mut all = 0u32;
+            let sums = list.iter().map(|(a, b)| {
+                all += b - a + 1;
+                all
+            });
+            self.gone_sums.insert(*si, sums.collect());
+        }
+        for list in self.new.values_mut() {
+            list.sort_unstable();
         }
     }
 
@@ -82,26 +170,92 @@ impl Inserts {
         (k.0, self.row(k.0, k.1), k.2)
     }
 
-    fn range(&self, sheet: usize, r: Range) -> Range {
-        Range {
-            r1: self.row(sheet, r.r1).min(MAX_ROWS - 1),
-            r2: self.row(sheet, r.r2).min(MAX_ROWS - 1),
-            ..r
+    /// A range afterwards. `None` if nothing of it is left.
+    fn range(&self, sheet: usize, r: Range) -> Option<Range> {
+        let first = self.gone(sheet, r.r1).map_or(r.r1, |g| g.1 + 1);
+        let last = match self.gone(sheet, r.r2) {
+            Some(g) => g.0.checked_sub(1)?,
+            None => r.r2,
+        };
+        if first > last {
+            return None;
         }
+        let mut r1 = self.row(sheet, first);
+        let whole = self.whole.get(&(sheet, r.r1));
+        let whole = whole.and_then(|l| {
+            l.iter()
+                .find(|(w, _)| w.r2 <= r.r2 && w.c1 <= r.c2 && w.c2 >= r.c1)
+        });
+        if let Some((_, by)) = whole {
+            r1 = self.start_of(sheet, r.r1, *by);
+        }
+        Some(Range {
+            r1: r1.min(MAX_ROWS - 1),
+            r2: self.row(sheet, last).min(MAX_ROWS - 1),
+            ..r
+        })
     }
 
     /// Whether rows are put in between the first and the last of these.
     fn within(&self, sheet: usize, r1: u32, r2: u32) -> bool {
-        self.row(sheet, r2) - r2 != self.row(sheet, r1) - r1
+        self.put_in(sheet, r2) != self.put_in(sheet, r1)
+            || !self.gone.is_empty()
+                && self.taken(sheet, r2.saturating_add(1)) != self.taken(sheet, r1)
     }
 
-    /// A list of ranges, if it changes.
+    /// A cell or a range to look at, if it changes. One that is gone gives
+    /// way to the next one that stays.
+    fn near(&self, sheet: usize, list: &str) -> Option<String> {
+        let new = self.list(sheet, list)?;
+        if !new.is_empty() {
+            return Some(new);
+        }
+        let r = list.split_ascii_whitespace().find_map(Range::parse)?;
+        let row = self.row(sheet, r.r1).min(MAX_ROWS - 1);
+        Some(CellRef::new(row, r.c1).to_string())
+    }
+
+    /// Whether a list of ranges names something, and nothing of it is left.
+    fn all_gone(&self, sheet: usize, list: &str) -> bool {
+        !list.trim().is_empty() && self.list(sheet, list).is_some_and(|l| l.is_empty())
+    }
+
+    /// Where a link goes afterwards. One to rows that are taken out goes to
+    /// the next one that stays.
+    fn place(&self, text: &str, home: usize, follow: &Follow<'_>) -> Option<String> {
+        let before = self.lost.get();
+        let new = follow.target(text, Some(home));
+        if self.lost.replace(before) == before {
+            return new;
+        }
+        let mut e = parse_stored(text).ok()?;
+        e.walk_mut(&mut |e| {
+            if let Expr::Ref(r) = e {
+                if let Some(s) = self.sheet_of(r.sheet.as_ref(), Some(home)) {
+                    let a = &mut r.area.range;
+                    a.r1 = self.row(s, a.r1).min(MAX_ROWS - 1);
+                    a.r2 = self.row(s, a.r2).clamp(a.r1, MAX_ROWS - 1);
+                }
+            }
+        });
+        Some(super::grow::printed(&e))
+    }
+
+    /// How many references have lost their cells since this was asked last.
+    pub(super) fn take_lost(&self) -> usize {
+        self.lost.take()
+    }
+
+    /// A list of ranges, if it changes. It is empty if nothing of it is left.
     fn list(&self, sheet: usize, list: &str) -> Option<String> {
         let new: Vec<String> = list
             .split_ascii_whitespace()
-            .map(|w| match Range::parse(w) {
-                Some(r) if self.range(sheet, r) != r => range_text(self.range(sheet, r)),
-                _ => w.to_owned(),
+            .filter_map(|w| match Range::parse(w) {
+                Some(r) => match self.range(sheet, r)? {
+                    to if to != r => Some(range_text(to)),
+                    _ => Some(w.to_owned()),
+                },
+                None => Some(w.to_owned()),
             })
             .collect();
         let new = new.join(" ");
@@ -137,14 +291,14 @@ impl Inserts {
         first: Option<u32>,
         lost: &dyn Fn(Lost),
     ) -> Option<Expr> {
-        let new = |sheet: Option<&SheetRef>, a: &Area| -> Option<Range> {
+        let new = |sheet: Option<&SheetRef>, a: &Area| -> Option<Option<Range>> {
             if a.kind == AreaKind::Cols {
                 return None;
             }
             if let Some(SheetRef::Span(x, y)) = sheet {
                 let by_name = |s: &String| self.sheets.get(&s.to_lowercase()).copied();
                 let (x, y) = (by_name(x)?, by_name(y)?);
-                if (x.min(y)..=x.max(y)).any(|s| self.range(s, a.range) != a.range) {
+                if (x.min(y)..=x.max(y)).any(|s| self.range(s, a.range) != Some(a.range)) {
                     lost(Lost::Wide);
                 }
                 return None;
@@ -172,7 +326,7 @@ impl Inserts {
                 lost(Lost::Loose);
             }
             let to = self.range(sheet, r);
-            (to != r).then_some(to)
+            (to != Some(r)).then_some(to)
         };
         let mut any = false;
         e.walk(|e| {
@@ -190,8 +344,23 @@ impl Inserts {
         let mut out = e.clone();
         out.walk_mut(&mut |e| {
             if let Expr::Ref(r) = e {
-                if let Some(to) = silent(r.sheet.as_ref(), &r.area) {
-                    r.area.range = to;
+                match silent(r.sheet.as_ref(), &r.area) {
+                    Some(Some(to)) => r.area.range = to,
+                    // In a rule for several rows it means another cell in
+                    // each of them. It stays as far from its row as it was.
+                    Some(None) if height > 1 && r.area.kind == AreaKind::Cell && !r.area.abs[1] => {
+                        if let (Some(f), Some(s)) = (first, home) {
+                            let a = &mut r.area.range;
+                            let row = i64::from(self.row(s, f)) + i64::from(a.r1) - i64::from(f);
+                            a.r1 = row.clamp(0, i64::from(MAX_ROWS) - 1) as u32;
+                            a.r2 = a.r1;
+                        }
+                    }
+                    Some(None) => {
+                        self.lost.set(self.lost.get() + 1);
+                        *e = Expr::Error(ErrKind::Ref);
+                    }
+                    None => {}
                 }
             }
         });
@@ -207,13 +376,21 @@ impl Inserts {
             Expr::Ref(r) => {
                 if let Some(s) = self.sheet_of(r.sheet.as_ref(), home) {
                     // In whole columns everything has another place.
+                    let a = r.area.range;
                     out |= match r.area.kind {
                         AreaKind::Cols => self.on(s),
-                        _ => self.within(s, r.area.range.r1, r.area.range.r2),
+                        _ => {
+                            self.within(s, a.r1, a.r2)
+                                || self.range(s, a).is_none_or(|n| n.rows() != a.rows())
+                                || (self.blank.get(&s))
+                                    .is_some_and(|l| l.iter().any(|b| b.overlaps(&a)))
+                        }
                     };
                 }
             }
             Expr::Name(_) => out |= names,
+            // Its rows are fewer, or one of them is empty now.
+            Expr::Table(_) => out |= !self.gone.is_empty() || !self.blank.is_empty(),
             Expr::Call(name, _) => {
                 out |= matches!(
                     name.to_ascii_uppercase().as_str(),
@@ -244,8 +421,8 @@ struct Anchor {
     stays: bool,
     /// It keeps its size.
     keeps: bool,
-    /// How far its first row has moved.
-    by: u32,
+    /// Its first row as it was, and as it is.
+    first: (u32, u32),
     /// For each thing whether it ends at the upper edge of its last row.
     edges: std::vec::IntoIter<bool>,
 }
@@ -292,11 +469,21 @@ impl Anchor {
                 let new = match (to, old) {
                     (false, _) => {
                         let new = ins.row(sheet, old);
-                        self.by = new - old;
+                        self.first = (old, new);
                         new
                     }
-                    (true, _) if self.keeps => old + self.by,
-                    (true, 1..) if edge => ins.row(sheet, old - 1) + 1,
+                    // What stood in rows that are gone keeps its size.
+                    (true, _)
+                        if self.keeps
+                            || ins
+                                .gone(sheet, old)
+                                .is_some_and(|g| g.0 <= self.first.0 && old > self.first.0) =>
+                    {
+                        self.first.1 + old.saturating_sub(self.first.0)
+                    }
+                    (true, 1..) if edge && ins.gone(sheet, old - 1).is_none() => {
+                        ins.row(sheet, old - 1) + 1
+                    }
                     (true, _) => ins.row(sheet, old),
                 };
                 let new = new.min(MAX_ROWS - 1);
@@ -316,9 +503,15 @@ fn moved_boxes(
 ) -> Result<Option<String>, crate::xml::XmlError> {
     // The cell a note belongs to is named after its box.
     let mut rows: Vec<Option<u32>> = Vec::new();
+    let mut shapes: Vec<(usize, usize)> = Vec::new();
     patch::map_elements(xml, &mut |at| {
-        if at.name == "ClientData" {
+        if at.name == "shape" {
+            shapes.push((rows.len(), 0));
+        } else if at.name == "ClientData" {
             rows.push(None);
+            if let Some(s) = shapes.last_mut().filter(|_| at.path.contains(&"shape")) {
+                s.1 += 1;
+            }
         } else if at.name == "Row" && at.parent == "ClientData" {
             if let Some(r) = rows.last_mut() {
                 *r = at.text.and_then(|t| t.trim().parse().ok());
@@ -326,9 +519,24 @@ fn moved_boxes(
         }
         Change::default()
     })?;
+    let gone: Vec<(bool, usize)> = shapes
+        .into_iter()
+        .map(|(i, n)| {
+            let mut mine = rows[i..i + n].iter().flatten();
+            (mine.any(|r| ins.gone(sheet, *r).is_some()), n)
+        })
+        .collect();
+    let mut gone = gone.into_iter();
     let mut rows = rows.into_iter();
     let mut row = None;
     patch::map_elements(xml, &mut |at| match at.name {
+        "shape" => match gone.next() {
+            Some((true, n)) => {
+                rows.by_ref().take(n).for_each(drop);
+                Change::gone()
+            }
+            _ => Change::default(),
+        },
         "ClientData" => {
             row = rows.next().flatten();
             Change::default()
@@ -344,11 +552,12 @@ fn moved_boxes(
                 .collect::<Option<_>>()?;
             let first = u32::try_from(*n.get(2)?).ok()?;
             let of = row.unwrap_or(first);
-            let by = i64::from(ins.row(sheet, of) - of);
+            let by = i64::from(ins.row(sheet, of)) - i64::from(of);
+            let by = by.max(-i64::from(first));
             *n.get_mut(2)? += by;
             *n.get_mut(6)? += by;
             let n: Vec<String> = n.iter().map(i64::to_string).collect();
-            (by > 0).then(|| n.join(", "))
+            (by != 0).then(|| n.join(", "))
         })),
         _ => Change::default(),
     })
@@ -412,6 +621,10 @@ fn moved_cells(
     for c in sheet.cells.iter().filter(|c| c.formula.is_some()) {
         let group = group(c);
         let Some(f) = &c.formula else { continue };
+        if ins.gone(si, c.row).is_some() {
+            apart.extend(group);
+            continue;
+        }
         let to = ins.row(si, c.row);
         let own = !matches!(f.kind, FormulaKind::DataTable { .. });
         let same = !on
@@ -432,7 +645,11 @@ fn moved_cells(
         if ins.stirs(&e, Some(si), names) {
             stirred.push((to, c.col));
         }
+        let before = ins.lost.get();
         let moved = ins.expr(&e, Some(si), 1, None, &lost);
+        if ins.lost.replace(before) > before {
+            ins.broken.borrow_mut().push((si, to, c.col));
+        }
         if let Some(g) = group {
             if moved.is_some() || to != c.row {
                 apart.insert(g);
@@ -457,16 +674,24 @@ fn moved_cells(
         Some((a, b)) => {
             let old = unescape(&text[a as usize..b as usize]).into_owned();
             out.push_str(&text[..a as usize]);
-            out.push_str(&ins.list(si, &old).unwrap_or(old));
+            out.push_str(&ins.near(si, &old).unwrap_or(old));
             out.push_str(&text[b as usize..pos]);
         }
         None => out.push_str(&text[..pos]),
     }
     let mut bytes = 0usize;
+    let mut fresh = ins.new.get(&si).map_or(&[][..], Vec::as_slice);
     for row in &sheet.rows {
         let to = ins.row(si, row.row);
         out.push_str(&text[pos..row.span.0 as usize]);
         pos = row.span.1 as usize;
+        while let Some((n, rest)) = fresh.split_first().filter(|f| f.0.0 <= row.row) {
+            fresh = rest;
+            new_rows(ins, sheet, si, *n, &mut out)?;
+        }
+        if ins.gone(si, row.row).is_some() {
+            continue;
+        }
         let cells = &sheet.cells[row.cells.0 as usize..row.cells.1 as usize];
         let mut made: Vec<(&CellIx, String)> = Vec::new();
         for c in cells {
@@ -481,10 +706,16 @@ fn moved_cells(
                 },
                 _ => new.remove(&(c.row, c.col)),
             };
-            if to == row.row && e.is_none() && !(on && data_table) {
+            let blank = on && c.formula.is_none() && ins.is_blank(si, c.row, c.col);
+            if to == row.row && e.is_none() && !(on && data_table) && !blank {
                 continue;
             }
             let at = CellRef::new(to.min(MAX_ROWS - 1), c.col);
+            if blank {
+                let look = c.style.map_or_else(String::new, |s| format!(" s=\"{s}\""));
+                made.push((c, format!("<{}c r=\"{at}\"{look}/>", sheet.prefix)));
+                continue;
+            }
             let e = e.map(|e| super::grow::printed(&e));
             let mut xml = cell_again(sheet, c, at, e.as_deref());
             let array = matches!(
@@ -537,11 +768,56 @@ fn moved_cells(
         out.push_str(sheet.slice((from, row.span.1)));
     }
     out.push_str(&text[pos..end as usize]);
+    for n in fresh {
+        new_rows(ins, sheet, si, *n, &mut out)?;
+    }
     out.push_str(&text[end as usize..]);
     Ok(Moved {
         text: (changed || on).then_some(out),
         stirred,
     })
+}
+
+/// New rows with the looks and the height of another one.
+fn new_rows(
+    ins: &Inserts,
+    sheet: &SheetIndex,
+    si: usize,
+    (at, by, like): (u32, u32, u32),
+    out: &mut String,
+) -> Result<(), String> {
+    let row = Range {
+        r1: like,
+        r2: like,
+        c1: 0,
+        c2: crate::addr::MAX_COLS - 1,
+    };
+    let Some(row) = sheet.rows_in(row).first() else {
+        return Ok(());
+    };
+    let p = sheet.prefix.as_str();
+    let mut attrs = String::new();
+    copy_attrs(
+        &mut attrs,
+        sheet.slice(row.attrs),
+        &["r", "spans", "hidden", "collapsed"],
+    );
+    let cells = &sheet.cells[row.cells.0 as usize..row.cells.1 as usize];
+    let first = ins.start_of(si, at, by);
+    for to in first..first + by {
+        out.push_str(&format!("<{p}row r=\"{}\"{attrs}>", to + 1));
+        for c in cells {
+            if let Some(s) = c.style {
+                let at = CellRef::new(to, c.col);
+                out.push_str(&format!("<{p}c r=\"{at}\" s=\"{s}\"/>"));
+            }
+        }
+        out.push_str(&format!("</{p}row>"));
+        if out.len() > sheet.text.len() + 2 * MAX_NEW_BYTES {
+            return Err("the new rows are too long".into());
+        }
+    }
+    Ok(())
 }
 
 /// The first row of the cells of a list, for which its formulas are
@@ -566,15 +842,60 @@ fn moved_rules(
     let on = ins.on(si);
     let mut later = later_lists(xml)?.into_iter();
     let mut anchor = Anchor::new(xml)?;
+    let loses = ins.gone.contains_key(&si);
+    // The cells of each small chart in a cell, which says so at its end.
+    let mut sparks: Vec<bool> = Vec::new();
+    if loses && xml.contains("sparkline>") {
+        patch::map_elements(xml, &mut |at| {
+            if at.name == "sheetData" {
+                return Change::skip();
+            }
+            if at.name == "sparkline" {
+                sparks.push(false);
+            } else if at.name == "sqref" && at.parent == "sparkline" {
+                let gone = at.text.is_some_and(|t| ins.all_gone(si, &unescape(t)));
+                if let Some(s) = sparks.last_mut() {
+                    *s = gone;
+                }
+            }
+            Change::default()
+        })?;
+    }
+    let mut sparks = sparks.into_iter();
+    let mut breaks: HashSet<String> = HashSet::new();
     follow.height.set(1);
     let list = |at: &Element<'_>, k: &'static str| -> Option<(&'static str, String)> {
         let v = attr(at.attrs, k).filter(|_| on)?;
         Some((k, ins.list(si, &v)?))
     };
+    let near = |at: &Element<'_>, k: &'static str| -> Option<(&'static str, String)> {
+        let v = attr(at.attrs, k).filter(|_| on)?;
+        Some((k, ins.near(si, &v)?))
+    };
+    let gone = |at: &Element<'_>, k: &str| {
+        loses && attr(at.attrs, k).is_some_and(|v| ins.all_gone(si, &v))
+    };
+    // Rules are written for their first row. If that is taken out, the next
+    // one that stays takes its place.
+    let down = Cell::new(0u32);
+    // New rows in front of that one belong to the rule as well.
+    let up = Cell::new(0u32);
+    let shifted = |text: &str, by: i64| {
+        let body = text.trim();
+        let e = parse_stored(body.strip_prefix('=').unwrap_or(body)).ok()?;
+        Some(super::grow::printed(&crate::build::shift(&e, by, 0)?))
+    };
     let formula = |text: &str| {
-        follow.text(text, Some(si), false, &|_: &Growth, _, _: &Area| {
-            super::grow::Spot::FREE
-        })
+        let spot = |_: &Growth, _: usize, _: &Area| super::grow::Spot::FREE;
+        let own = Some(i64::from(down.get()))
+            .filter(|d| *d > 0)
+            .and_then(|d| shifted(text, d));
+        let new = follow.text(own.as_deref().unwrap_or(text), Some(si), false, &spot);
+        let new = new.or(own);
+        match i64::from(up.get()) {
+            0 => new,
+            up => shifted(new.as_deref().unwrap_or(text), -up).or(new),
+        }
     };
     let mut wider = false;
     let out = patch::map_elements(xml, &mut |at| {
@@ -589,26 +910,60 @@ fn moved_rules(
                 if matches!(at.name, "conditionalFormatting" | "dataValidation") {
                     let own = attr(at.attrs, "sqref").map(std::borrow::Cow::into_owned);
                     let cells = own.or(later.next().flatten()).unwrap_or_default();
-                    let (first, tall) = height(&cells);
+                    if loses && ins.all_gone(si, &cells) {
+                        return Change::gone();
+                    }
+                    let (mut first, mut tall) = height(&cells);
+                    down.set(0);
+                    if let Some((f, (_, end))) = first.and_then(|f| Some((f, ins.gone(si, f)?))) {
+                        let next = (cells.split_ascii_whitespace().filter_map(Range::parse))
+                            .filter_map(|r| {
+                                let row = ins.gone(si, r.r1).map_or(r.r1, |g| g.1 + 1);
+                                (row <= r.r2).then_some(row)
+                            })
+                            .min()
+                            .unwrap_or(end + 1);
+                        down.set(next - f);
+                        first = Some(next);
+                        tall = tall.saturating_sub(next - f).max(1);
+                    }
                     follow.first.set(first);
                     follow.height.set(tall);
                     let new = ins.list(si, &cells).filter(|_| on);
+                    let top = height(new.as_deref().unwrap_or(&cells)).0;
+                    up.set(match (first, top) {
+                        (Some(f), Some(top)) if on => ins.row(si, f).saturating_sub(top),
+                        _ => 0,
+                    });
                     wider = new
                         .is_some_and(|n| super::grow::cells_of(&n) > super::grow::cells_of(&cells));
                 }
+                if gone(at, "sqref") {
+                    return Change::gone();
+                }
                 c.attrs.extend(list(at, "sqref"));
             }
+            "sparkline" if sparks.next().unwrap_or(false) => return Change::gone(),
             "sparklineGroup" => {
                 wider = false;
+                down.set(0);
+                up.set(0);
                 follow.height.set(1);
             }
-            "sheetView" | "pane" | "customSheetView" => c.attrs.extend(list(at, "topLeftCell")),
+            "sheetView" | "pane" | "customSheetView" => c.attrs.extend(near(at, "topLeftCell")),
             "selection" => {
-                c.attrs.extend(list(at, "activeCell"));
-                c.attrs.extend(list(at, "sqref"));
+                c.attrs.extend(near(at, "activeCell"));
+                c.attrs.extend(near(at, "sqref"));
             }
             "mergeCell" | "autoFilter" | "sortState" | "sortCondition" => {
-                c.attrs.extend(list(at, "ref"));
+                let new = list(at, "ref");
+                // One cell alone is not merged.
+                let single =
+                    at.name == "mergeCell" && new.as_ref().is_some_and(|(_, v)| !v.contains(':'));
+                if single || gone(at, "ref") {
+                    return Change::gone();
+                }
+                c.attrs.extend(new);
             }
             "dataRef" => {
                 let sheet = attr(at.attrs, "sheet")
@@ -619,17 +974,30 @@ fn moved_rules(
                     c.attrs.extend(ins.list(s, &v).map(|v| ("ref", v)));
                 }
             }
-            "cellWatch" | "inputCells" => c.attrs.extend(list(at, "r")),
+            "cellWatch" | "inputCells" => {
+                if gone(at, "r") {
+                    return Change::gone();
+                }
+                c.attrs.extend(list(at, "r"));
+            }
             "hyperlink" => {
+                if gone(at, "ref") {
+                    return Change::gone();
+                }
                 c.attrs.extend(list(at, "ref"));
-                let to = attr(at.attrs, "location").and_then(|l| follow.target(&l, Some(si)));
+                let to = attr(at.attrs, "location").and_then(|l| ins.place(&l, si, follow));
                 c.attrs.extend(to.map(|v| ("location", v)));
             }
             "brk" if on && at.parent == "rowBreaks" => {
                 // The break stands above the row with this index.
                 let id = attr(at.attrs, "id").and_then(|v| v.trim().parse::<u32>().ok());
-                if let Some(id) = id.filter(|id| ins.row(si, *id) != *id) {
-                    c.attrs.push(("id", ins.row(si, id).to_string()));
+                let Some(id) = id else { return c };
+                let new = ins.row(si, id);
+                if new == 0 || loses && !breaks.insert(new.to_string()) {
+                    return Change::gone();
+                }
+                if new != id {
+                    c.attrs.push(("id", new.to_string()));
                 }
             }
             "controlPr" => {
@@ -664,7 +1032,71 @@ fn moved_rules(
     });
     follow.height.set(1);
     follow.first.set(None);
-    out
+    match out {
+        Ok(Some(xml)) if loses => {
+            let xml = super::shape::without_hollow(xml, &LISTS)?;
+            let xml = recounted(&xml)?.unwrap_or(xml);
+            Ok(Some(xml))
+        }
+        out => out,
+    }
+}
+
+/// Lists of a sheet that may not be there without an entry.
+const LISTS: [&str; 16] = [
+    "mergeCells",
+    "dataValidations",
+    "hyperlinks",
+    "protectedRanges",
+    "ignoredErrors",
+    "rowBreaks",
+    "conditionalFormattings",
+    "sparklines",
+    "sparklineGroup",
+    "sparklineGroups",
+    "cellWatches",
+    "scenarios",
+    "scenario",
+    "sortState",
+    "ext",
+    "extLst",
+];
+
+/// The lists of a sheet that say how many entries they have, with their
+/// numbers as they are now.
+fn recounted(xml: &str) -> Result<Option<String>, crate::xml::XmlError> {
+    const COUNTED: [&str; 3] = ["mergeCells", "dataValidations", "rowBreaks"];
+    let mut counts: Vec<usize> = Vec::new();
+    patch::map_elements(xml, &mut |at| {
+        if at.name == "sheetData" {
+            return Change::skip();
+        }
+        if COUNTED.contains(&at.name) {
+            counts.push(0);
+        } else if COUNTED.contains(&at.parent) {
+            if let Some(n) = counts.last_mut() {
+                *n += 1;
+            }
+        }
+        Change::default()
+    })?;
+    let mut counts = counts.into_iter();
+    patch::map_elements(xml, &mut |at| {
+        if at.name == "sheetData" {
+            return Change::skip();
+        }
+        if !COUNTED.contains(&at.name) {
+            return Change::default();
+        }
+        let n = counts.next().unwrap_or(0).to_string();
+        let mut c = Change::default();
+        for k in ["count", "manualBreakCount"] {
+            if attr(at.attrs, k).is_some_and(|v| v != n) {
+                c.attrs.push((k, n.clone()));
+            }
+        }
+        c
+    })
 }
 
 /// The kinds of parts a sheet may name that Heseb moves, or that name no
@@ -753,7 +1185,11 @@ impl Work<'_, '_> {
 
     /// The rows to put into sheets so that all the tables have room. `None`
     /// if they have it.
-    pub(super) fn inserts(&mut self, growths: &[Growth]) -> Result<Option<Inserts>, String> {
+    pub(super) fn inserts(
+        &mut self,
+        growths: &[Growth],
+        rows: &super::rows::Rows,
+    ) -> Result<Option<Inserts>, String> {
         let mut order: Vec<&Growth> = growths.iter().filter(|g| g.by > 0).collect();
         order.sort_by_key(|g| (g.sheet, g.old.r2, g.old.c1));
         let mut out = Inserts::default();
@@ -791,7 +1227,15 @@ impl Work<'_, '_> {
             let Some(sheet) = self.sheets[g.sheet].as_ref() else {
                 continue;
             };
-            let (taken, si) = (g.taken(), g.sheet);
+            let (mut taken, si) = (g.taken(), g.sheet);
+            // What is taken out below the table leaves room farther down.
+            let mut from = taken.r1;
+            while from <= taken.r2 {
+                let less = (from..=taken.r2).filter(|r| rows.is_gone(si, *r)).count() as u32;
+                from = taken.r2 + 1;
+                taken.r2 = taken.r2.saturating_add(less).min(MAX_ROWS - 1);
+            }
+            let plan = rows;
             let rows = sheet.rows_in(taken);
             // What keeps together: no rows may be put into it.
             let tables = self.book.tables.iter().filter(|t| t.sheet == si);
@@ -807,13 +1251,16 @@ impl Work<'_, '_> {
             if self.work > MAX_WORK {
                 return Err("the workbook is too large to add rows to its tables".into());
             }
-            let cell = rows.iter().find_map(|r| {
-                let cells = sheet.cells_in(r, taken.c1, taken.c2);
-                cells
-                    .iter()
-                    .any(|c| c.formula.is_some() || super::grow::filled(c))
-                    .then_some(r.row)
-            });
+            let cell = rows
+                .iter()
+                .filter(|r| !plan.is_gone(si, r.row))
+                .find_map(|r| {
+                    let cells = sheet.cells_in(r, taken.c1, taken.c2);
+                    cells
+                        .iter()
+                        .any(|c| c.formula.is_some() || super::grow::filled(c))
+                        .then_some(r.row)
+                });
             let all = [&sheet.merges, things, &tables, &filled, pivots];
             let first = all
                 .into_iter()
@@ -897,13 +1344,43 @@ impl Work<'_, '_> {
                 }),
             );
         }
+        for r in &rows.new {
+            let list = out.by_sheet.entry(r.sheet).or_default();
+            match list.binary_search_by_key(&r.at, |x| x.0) {
+                Ok(i) => list[i].1 = list[i].1.saturating_add(r.by),
+                Err(i) => list.insert(i, (r.at, r.by)),
+            }
+            if let Some((_, data)) = r.table.filter(|t| t.1.r1 == r.at) {
+                let list = out.whole.entry((r.sheet, r.at)).or_default();
+                list.push((data, r.by));
+            }
+            if let Some(like) = r.like {
+                let list = out.new.entry(r.sheet).or_default();
+                list.push((r.at, r.by, like));
+            }
+        }
+        out.gone.clone_from(&rows.gone);
+        out.blank.clone_from(&rows.blank);
         out.by_sheet.retain(|_, l| !l.is_empty());
         out.add_up();
-        if out.by_sheet.is_empty() {
+        if out.is_empty() {
             return Ok(None);
         }
-        let mut sheets: Vec<usize> = out.by_sheet.keys().copied().collect();
+        for r in &rows.new {
+            if u64::from(out.first_new(r)) + u64::from(r.by) > u64::from(MAX_ROWS) {
+                let message =
+                    format!("the new rows would end below row {MAX_ROWS}, the last row of a sheet");
+                self.err(&r.path, message, None);
+            }
+        }
+        let both = out
+            .by_sheet
+            .keys()
+            .chain(out.gone.keys())
+            .chain(out.blank.keys());
+        let mut sheets: Vec<usize> = both.copied().collect();
         sheets.sort_unstable();
+        sheets.dedup();
         for si in sheets {
             let name = self.book.sheets[si].name.clone();
             // What has to stay whole, or cannot leave the sheet.
@@ -940,13 +1417,14 @@ impl Work<'_, '_> {
                 .find(|(_, kind, _)| !KNOWN.iter().any(|k| kind.ends_with(k)));
             if let Some((_, kind, _)) = odd {
                 let message = format!(
-                    "no rows can be put into the sheet \"{name}\": it has something Heseb does not know, which may name its cells ({})",
+                    "no rows can be put into the sheet \"{name}\" or taken out: it has something Heseb does not know, which may name its cells ({})",
                     kind.rsplit('/').next().unwrap_or_default()
                 );
                 self.err(
                     "/tables",
                     message,
-                    Some("leave more room below the table".into()),
+                    (out.by_sheet.contains_key(&si) && rows.new.is_empty())
+                        .then(|| "leave more room below the table".into()),
                 );
             }
         }
@@ -964,6 +1442,7 @@ impl Work<'_, '_> {
                 .map_or(true, |e| ins.stirs(&e, n.scope, false))
         });
         let mut stirred: HashSet<Key> = HashSet::new();
+        ins.take_lost();
         for si in 0..self.sheets.len() {
             let Some(sheet) = self.sheets[si].as_ref() else {
                 continue;
@@ -982,13 +1461,27 @@ impl Work<'_, '_> {
                 self.sheets[si] = Some(self.book.sheet_again(si, cells)?);
             }
         }
+        let of_rules = ins.take_lost();
         follow.height.set(MAX_ROWS);
+        self.lose_names(ins)?;
         self.grow_names(&follow)?;
+        ins.take_lost();
         self.grow_tables(&follow)?;
         follow.height.set(1);
         self.grow_parts(&follow)?;
         self.move_tables(ins)?;
         self.move_parts(&follow, ins)?;
+        let of_parts = ins.take_lost();
+        if of_rules + of_parts > 0 {
+            self.err(
+                "/rows",
+                format!(
+                    "{} reference(s) of rules, charts, tables or pivot tables name only cells in rows that are taken out",
+                    of_rules + of_parts
+                ),
+                Some("let them name other cells first, or empty the rows instead".into()),
+            );
+        }
         if follow.work.get() > MAX_WORK {
             return Err("the workbook is too large to put rows in".into());
         }
@@ -1000,6 +1493,69 @@ impl Work<'_, '_> {
         self.wide.clear();
         self.index_arrays()?;
         Ok(stirred)
+    }
+
+    /// Names that stand for nothing but rows that are taken out: those of
+    /// Excel for printing and filters go, others are an error.
+    fn lose_names(&mut self, ins: &Inserts) -> Result<(), String> {
+        if ins.gone.is_empty() {
+            return Ok(());
+        }
+        let loses = |refers: &str, scope: Option<usize>| {
+            let body = refers.trim();
+            let body = body.strip_prefix('=').unwrap_or(body);
+            let e = parse_stored(body).or_else(|_| parse_stored(&format!("({body})")));
+            ins.take_lost();
+            e.is_ok_and(|e| ins.expr(&e, scope, 1, None, &|_| {}).is_some()) && ins.take_lost() > 0
+        };
+        let mut gone: HashSet<(String, Option<usize>)> = HashSet::new();
+        let mut lost: Vec<String> = Vec::new();
+        for n in &self.book.names {
+            if loses(&n.refers, n.scope) {
+                if n.name.to_ascii_lowercase().starts_with("_xlnm.") {
+                    gone.insert((n.name.to_lowercase(), n.scope));
+                } else {
+                    lost.push(n.name.clone());
+                }
+            }
+        }
+        if !lost.is_empty() {
+            let some: Vec<&str> = lost.iter().take(8).map(String::as_str).collect();
+            self.err(
+                "/rows",
+                format!(
+                    "{} name(s) stand only for cells in rows that are taken out: {}",
+                    lost.len(),
+                    some.join(", ")
+                ),
+                Some("empty the rows instead of taking them out".into()),
+            );
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let is_gone =
+            |name: &str, scope: Option<usize>| gone.contains(&(name.to_lowercase(), scope));
+        let part = self.book.workbook_part.clone();
+        let bad = |e: crate::xml::XmlError| format!("the part {part} cannot be read: {e}");
+        let text = self.book.pkg.read_text(&part)?;
+        let out = patch::map_elements(&text, &mut |at| {
+            if at.name != "definedName" {
+                return Change::default();
+            }
+            let scope = attr(at.attrs, "localSheetId").and_then(|v| v.trim().parse().ok());
+            match attr(at.attrs, "name") {
+                Some(n) if is_gone(&n, scope) => Change::gone(),
+                _ => Change::default(),
+            }
+        })
+        .map_err(bad)?;
+        if let Some(out) = out {
+            let out = super::shape::without_hollow(out, &["definedNames"]).map_err(bad)?;
+            self.book.pkg.write(&part, out.into_bytes());
+        }
+        self.book.names.retain(|n| !is_gone(&n.name, n.scope));
+        Ok(())
     }
 
     fn move_tables(&mut self, ins: &Inserts) -> Result<(), String> {
@@ -1015,7 +1571,11 @@ impl Work<'_, '_> {
             let out = patch::map_elements(&text, &mut |at| match at.name {
                 "table" | "autoFilter" | "sortState" | "sortCondition" => {
                     let v = attr(at.attrs, "ref").and_then(|v| ins.list(si, &v));
-                    v.map_or_else(Change::default, |v| Change::attr("ref", v))
+                    match v {
+                        Some(v) if v.is_empty() => Change::gone(),
+                        Some(v) => Change::attr("ref", v),
+                        None => Change::default(),
+                    }
                 }
                 _ => Change::default(),
             })
@@ -1024,8 +1584,8 @@ impl Work<'_, '_> {
                 self.book.pkg.write(&part, out.into_bytes());
             }
             let t = &mut self.book.tables[ti];
-            t.range = ins.range(si, t.range);
-            t.filter = t.filter.map(|f| ins.range(si, f));
+            t.range = ins.range(si, t.range).unwrap_or(t.range);
+            t.filter = t.filter.and_then(|f| ins.range(si, f));
         }
         Ok(())
     }
@@ -1061,7 +1621,11 @@ impl Work<'_, '_> {
                         let v = attr(at.attrs, key)
                             .filter(|_| names.contains(&local(at.name)))
                             .and_then(|v| ins.list(si, &v));
-                        v.map_or_else(Change::default, |v| Change::attr(key, v))
+                        match v {
+                            Some(v) if v.is_empty() => Change::gone(),
+                            Some(v) => Change::attr(key, v),
+                            None => Change::default(),
+                        }
                     })
                 };
                 let out = match kind.as_str() {

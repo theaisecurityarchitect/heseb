@@ -44,11 +44,13 @@ mod grow;
 mod insert;
 pub mod patch;
 mod repeat;
+mod rows;
 mod shape;
 mod styles;
 
 use patch::{Content, Write};
 pub use repeat::EditRepeat;
+pub use rows::{EditRows, InsertRows, RowPick};
 pub use shape::{EditSheet, SheetStep};
 
 object! {
@@ -152,6 +154,10 @@ object! {
         pub from: Option<String>,
         /// Where the data names its columns otherwise: the column of the table, and that of the data: { "Item": "article" }.
         pub fields: BTreeMap<String, String>,
+        /// The row of data above which the new rows go, by number from 1 or by its content, instead of below the last one.
+        pub before: Option<RowPick>,
+        /// Rows of data to take out, with the whole rows of the sheet: [2, "5:7", { "Item": "Chair" }].
+        pub remove: Vec<RowPick>,
     }
 }
 
@@ -166,10 +172,10 @@ object! {
         pub cells: BTreeMap<String, BTreeMap<String, EditCellSpec>>,
         /// New content for the cells defined names stand for: { "TaxRate": 0.19 }.
         pub names: BTreeMap<String, EditCellSpec>,
-        /// Rows to add to tables, by the name of the table: { "Sales": { "add": [["Desk", 320]] } }.
+        /// Rows to add to tables or to take out of them, by the name of the table: { "Sales": { "add": [["Desk", 320]], "remove": [2] } }.
         pub tables: BTreeMap<String, EditTable>,
-        /// Rows of sheets to repeat for every entry of a list, by the name of the sheet: { "Invoice": [{ "at": "5", "in": "items", "as": "it" }] }. The cells of these rows are filled also without "fill".
-        pub rows: BTreeMap<String, Vec<EditRepeat>>,
+        /// Rows of sheets to repeat for every entry of a list, to take out or to put in, by the name of the sheet: { "Invoice": [{ "at": "5", "in": "items", "as": "it" }, { "remove": "8:9" }, { "insert": 2, "before": 12 }] }. The cells of repeated rows are filled also without "fill".
+        pub rows: BTreeMap<String, Vec<EditRows>>,
         /// Data by name, for tables that take their new rows "from" it.
         pub data: BTreeMap<String, DataSet>,
         /// Whether the placeholders in the texts of the cells of the workbook, such as {{customer}}, are filled with the data.
@@ -210,6 +216,8 @@ pub struct Edited {
     pub changed: usize,
     /// The rows added to tables, and those put in for rows that are repeated.
     pub rows_added: usize,
+    /// The rows taken out.
+    pub rows_removed: usize,
     /// The formulas whose stored results were worked out again.
     pub recalculated: usize,
     /// The formulas Heseb calculated though the file had no result to
@@ -1446,6 +1454,14 @@ struct Earlier {
 }
 
 impl Earlier {
+    /// Without cells that are no longer there.
+    fn without(mut self, gone: impl Fn(&Key) -> bool) -> Self {
+        self.distrust.retain(|k| !gone(k));
+        self.unsure.retain(|k| !gone(k));
+        self.was.retain(|k, _| !gone(k));
+        self
+    }
+
     /// The same for cells that have moved.
     fn moved(self, to: impl Fn(Key) -> Key) -> Self {
         Self {
@@ -1845,7 +1861,7 @@ pub fn edit_with(
         return Err(Error::Invalid(w.problems));
     }
     let is_shaped = shaped.is_some();
-    let (mut earlier, mut stirred, broken) = match shaped {
+    let (mut earlier, mut stirred, mut broken) = match shaped {
         Some(s) => {
             w.copied = s.copied;
             (s.earlier, s.stirred, s.broken)
@@ -1863,19 +1879,26 @@ pub fn edit_with(
         Some(f) => w.repeats(&edit.rows, f).map_err(Error::Input)?,
         None => Vec::new(),
     };
-    let mut growths = w.growths(&edit.tables);
-    growths.extend(w.repeated(&repeats));
+    let repeated = w.repeated(&repeats);
+    let plan = (w.plan_rows(&edit.rows, &edit.tables, &repeated)).map_err(Error::Input)?;
+    let mut growths = w.growths(&edit.tables, &plan);
+    growths.extend(repeated);
+    let mut lost: Vec<Key> = Vec::new();
     if w.problems.is_empty() {
-        let inserts = w.inserts(&growths).map_err(Error::Input)?;
+        let inserts = w.inserts(&growths, &plan).map_err(Error::Input)?;
         if let Some(ins) = inserts.filter(|_| w.problems.is_empty()) {
             if w.has_formulas() {
                 let known = earlier.take().unwrap_or_else(|| w.earlier(&[]));
+                let known = known.without(|k| ins.gone(k.0, k.1).is_some());
                 earlier = Some(known.moved(|k| ins.key(k)));
             }
+            stirred.retain(|k| ins.gone(k.0, k.1).is_none());
             stirred = stirred.into_iter().map(|k| ins.key(k)).collect();
+            broken.retain(|(k, _)| ins.gone(k.0, k.1).is_none());
             stirred.extend(w.insert(&ins).map_err(Error::Input)?);
+            lost = ins.broken.take();
             w.inserted = Some(ins);
-            growths = w.growths(&edit.tables);
+            growths = w.growths(&edit.tables, &rows::Rows::default());
             growths.extend(w.repeated(&repeats));
         }
     }
@@ -1892,7 +1915,8 @@ pub fn edit_with(
         // Any content may be a formula.
         let keep = !edit.cells.is_empty()
             || !edit.names.is_empty()
-            || edit.tables.values().any(|t| !t.add.is_empty());
+            || edit.tables.values().any(|t| !t.add.is_empty())
+            || !edit.rows.is_empty();
         w.grow(&growths, keep).map_err(Error::Input)?;
         w.copy_rows(&growths).map_err(Error::Input)?;
     } else if !w.problems.is_empty() {
@@ -2046,6 +2070,13 @@ pub fn edit_with(
             'cells: for row in range.r1..=range.r2 {
                 // Places are those of the file as it was handed in.
                 let now = w.inserted.as_ref().map_or(row, |i| i.row(si, row));
+                let gone = |i: &insert::Inserts| i.gone(si, row).is_some();
+                if w.inserted.as_ref().is_some_and(gone) {
+                    let message = format!("row {} is taken out", row + 1);
+                    let hint = "places are those of the file as it is; leave these cells out";
+                    w.err(&path, message, Some(hint.into()));
+                    break 'cells;
+                }
                 for col in range.c1..=range.c2 {
                     // One mistake says enough about a range.
                     if w.problems.len() > before {
@@ -2096,6 +2127,7 @@ pub fn edit_with(
             }
         }
     }
+    w.set_rows(&edit.rows, &plan, &growths);
     let mut style_book = styles::StyleBook::new();
     let places = match &mut filler {
         Some(f) if edit.fill => w
@@ -2112,9 +2144,24 @@ pub fn edit_with(
         let change = &edit.tables[&g.key];
         let rows = &change.add;
         rows_added += rows.len();
-        w.fill(g, rows, change.from.as_deref(), &mut style_book)
+        w.fill(g, rows, change.from.as_deref(), false, &mut style_book)
             .map_err(Error::Input)?;
     }
+    for g in w.rows_between(&plan) {
+        let change = &edit.tables[&g.key];
+        w.fill(
+            &g,
+            &change.add,
+            change.from.as_deref(),
+            true,
+            &mut style_book,
+        )
+        .map_err(Error::Input)?;
+    }
+    rows_added += plan.new.iter().map(|n| n.by as usize).sum::<usize>();
+    let rows_removed = (plan.gone.values().flatten())
+        .map(|g| (g.1 - g.0 + 1) as usize)
+        .sum::<usize>();
     w.adopt(&follow, true);
     if let (Some(f), false) = (&mut filler, repeats.is_empty()) {
         rows_added += growths
@@ -2124,6 +2171,12 @@ pub fn edit_with(
             .sum::<usize>();
         w.fill_rows(&repeats, &growths, f, &mut style_book)
             .map_err(Error::Input)?;
+    }
+    if !lost.is_empty() {
+        let moves = grow::Moves::new(&growths);
+        let tables = edit.tables.values().any(|t| !t.remove.is_empty());
+        let path = if tables { "/tables" } else { "/rows" };
+        w.tell_lost(path, &lost, &|k| moves.after(k));
     }
     if !broken.is_empty() {
         let moves = grow::Moves::new(&growths);
@@ -2736,6 +2789,7 @@ pub fn edit_with(
         warnings: w.warnings,
         changed,
         rows_added,
+        rows_removed,
         recalculated,
         unchecked,
         kept,

@@ -1278,7 +1278,11 @@ impl Work<'_, '_> {
     }
 
     /// The tables the instructions add rows to.
-    pub(super) fn growths(&mut self, tables: &BTreeMap<String, EditTable>) -> Vec<Growth> {
+    pub(super) fn growths(
+        &mut self,
+        tables: &BTreeMap<String, EditTable>,
+        plan: &super::rows::Rows,
+    ) -> Vec<Growth> {
         let mut by_name: HashMap<String, usize> = HashMap::new();
         for (i, t) in self.book.tables.iter().enumerate() {
             by_name.entry(t.name.to_lowercase()).or_insert(i);
@@ -1303,7 +1307,8 @@ impl Work<'_, '_> {
                 continue;
             }
             let rows = change.add.len();
-            if rows == 0 {
+            // Rows put in between others have made their room.
+            if rows == 0 || change.before.is_some() {
                 continue;
             }
             let width = u64::from(self.book.tables[table].range.cols());
@@ -1312,13 +1317,19 @@ impl Work<'_, '_> {
                 self.err(&path, message, None);
                 continue;
             }
-            out.extend(self.growth(table, rows, name, &path));
+            out.extend(self.growth(table, rows, (name, &path), plan));
         }
         out
     }
 
     /// How a table grows by rows, if it can.
-    fn growth(&mut self, table: usize, rows: usize, key: &str, path: &str) -> Option<Growth> {
+    fn growth(
+        &mut self,
+        table: usize,
+        rows: usize,
+        (key, path): (&str, &str),
+        plan: &super::rows::Rows,
+    ) -> Option<Growth> {
         let t = self.book.tables[table].clone();
         let sheet = self.sheets[t.sheet].as_ref()?;
         let name = &t.name;
@@ -1346,6 +1357,7 @@ impl Work<'_, '_> {
             })
             .iter()
             .rev()
+            .filter(|r| !plan.is_gone(t.sheet, r.row))
             .map(Some)
             .chain([None])
         {
@@ -1359,7 +1371,9 @@ impl Work<'_, '_> {
                 break;
             }
             let formulas = cells.iter().filter(|c| c.formula.is_some()).count();
-            let holds = |c: &&CellIx| c.formula.is_none() && filled(c);
+            let holds = |c: &&CellIx| {
+                c.formula.is_none() && filled(c) && !plan.is_blank(t.sheet, c.row, c.col)
+            };
             if formulas == width || cells.iter().any(|c| holds(&c)) {
                 start = row.row + 1;
                 break;
@@ -1371,7 +1385,9 @@ impl Work<'_, '_> {
             self.err(path, message, None);
             return None;
         }
-        let free = (last + 1 - start) as usize;
+        let free = (start..=last)
+            .filter(|r| !plan.is_gone(t.sheet, *r))
+            .count();
         let by = rows.saturating_sub(free);
         if u64::from(t.range.r2) + by as u64 >= u64::from(MAX_ROWS) {
             let message = format!(
@@ -1926,6 +1942,7 @@ impl Work<'_, '_> {
         g: &Growth,
         rows: &[EditRow],
         from: Option<&str>,
+        between: bool,
         styles: &mut StyleBook,
     ) -> Result<(), String> {
         let columns = self.book.tables[g.table].columns.clone();
@@ -2128,7 +2145,11 @@ impl Work<'_, '_> {
                                 cols: (g.old.c1, g.old.c2),
                             };
                             let sheet = &self.book.sheets[g.sheet].name;
-                            op = keep_runs(ins.adopt(op, g.sheet), &old, new, down, sheet);
+                            op = ins.adopt(op, g.sheet);
+                            // In between others a row of the file is meant.
+                            if !between {
+                                op = keep_runs(op, &old, new, down, sheet);
+                            }
                         }
                         if matches!(op.body, Body::Formula(_)) {
                             self.fresh.insert(key);
@@ -2558,7 +2579,7 @@ pub(super) struct Above {
     /// The cells under charts, pictures and shapes.
     pub things: Vec<Range>,
     /// The cells data tables put their inputs into.
-    inputs: Vec<CellRef>,
+    pub(super) inputs: Vec<CellRef>,
 }
 
 /// A formula that new rows take over.

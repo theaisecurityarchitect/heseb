@@ -142,7 +142,7 @@ into `F4`.
 The name must stand for one cell, written with `$` as Excel does. A name
 without `$` means another cell for every cell that uses it.
 
-### `tables`: rows added to a table
+### `tables`: rows added to a table and taken out
 
 ```json
 { "heseb": 1, "tables": { "Sales": { "add": [
@@ -235,6 +235,67 @@ row.
 A filter that hides rows is not applied to the new ones, and
 rows that are hidden stay hidden; warnings say so.
 
+With `before` the new rows go above a row of data instead of below the last
+one, and `remove` takes rows of data out:
+
+```json
+{ "heseb": 1, "tables": { "Sales": {
+  "remove": [2, "5:7", { "Item": "Chair" }],
+  "add": [["Sofa", 900]], "before": { "Item": "Lamp" } } } }
+```
+
+A row of data is named by its number, counted from 1 below the header in the
+file as it was handed in, or by what it holds. `remove` takes out every row
+that holds this, with texts the same to the letter; `before` means the first.
+A row that is not there is an error.
+
+- Rows go and come as whole rows of the sheet: what is below moves up or down.
+  If something stands beside the table in a row that goes, that is an error;
+  `rows` takes it out together with the rest.
+- A table always has a row of data. If all are taken out, an empty one is
+  left, which new rows fill first.
+- Rows put in above the first one count as data for everything that names all
+  the rows of data.
+- Formulas in rows put in between name cells by their place in the file as it
+  was handed in; a cell of the own row is `[@Price]`.
+
+### `rows`: rows put into sheets and taken out
+
+```json
+{ "heseb": 1, "rows": { "Invoice": [
+  { "remove": "5:7" },
+  { "insert": 2, "before": 12 },
+  { "insert": [["Discount", -20], { "B": { "formula": "=B4*2" } }], "before": 15 }
+] } }
+```
+
+`insert` is how many rows to put in, or the rows with their cells: each an
+array from column A on, or an object by column. They take the looks and the
+height of the row above them, or of the row `like` names. All rows are named as
+in the file that was handed in, and are taken out and put in together.
+
+Everything follows as in Excel: formulas, names, rules, merged cells, links,
+notes, charts, page breaks and tables. A range loses the rows that are taken
+out and takes in those put in between its first and its last one. A rule that
+was written for a row that goes is written for the next one. Merged cells of
+which one cell is left are no longer merged. A chart in rows that go keeps its
+size.
+
+Where Excel would leave `#REF!` behind, Heseb refuses:
+
+- a formula of which a reference loses all its cells. A formula that gets new
+  content under `cells` does not count;
+- a defined name, a rule, a chart or a pivot table that loses them. The print
+  area just goes;
+- rows with the header or the totals of a table, or with all its data; with a
+  part of a pivot table; with some of the cells an array formula or a data
+  table fills, or with the inputs of one;
+- rows put in where they would cut through one of these, or through rows that
+  are repeated.
+
+The same key takes rows to repeat for a list: see
+[Repeating rows](#repeating-rows-over-data).
+
 ### `now`
 
 The moment `NOW()` and `TODAY()` give. Without it, formulas that ask for the
@@ -282,7 +343,7 @@ are hidden in the file; a change does not hide or show rows, also where a
 filter would. The price: after step 3 some cells may be empty in
 programs that do not calculate, until the file has been opened and saved in
 Excel. Heseb names those cells in a warning, and the report of `edit --json`
-counts them: `changed`, `rows_added`, `recalculated`, `unchecked`,
+counts them: `changed`, `rows_added`, `rows_removed`, `recalculated`, `unchecked`,
 `kept`, `left_to_excel`.
 
 New formulas are checked as in a new workbook: unknown functions, missing
@@ -421,7 +482,6 @@ call themselves, before or after Heseb.
 
 - Placeholders in the formulas of names, rules and charts, and on buttons and
   fields, are not filled.
-- Rows cannot be removed from tables or put in between.
 - Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the
   file and reads the cells again. The same holds for pivot tables; formulas

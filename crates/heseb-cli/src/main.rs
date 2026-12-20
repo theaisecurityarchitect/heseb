@@ -582,6 +582,7 @@ fn run() -> Result<ExitCode, String> {
                             "ok": true,
                             "changed": done.changed,
                             "rows_added": done.rows_added,
+                            "rows_removed": done.rows_removed,
                             "recalculated": done.recalculated,
                             "unchecked": done.unchecked,
                             "kept": done.kept,

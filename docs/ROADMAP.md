@@ -85,6 +85,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Placeholders in a given XLSX or XLTX filled: cells, headers and footers, text boxes, titles of charts
 - [x] Rows of a given XLSX or XLTX repeated over data
 - [x] Rows added to the tables of an existing XLSX
+- [x] Rows taken out of tables and sheets, and put in between others
 - [x] What stands below a table moved down when it grows
 - [x] Change an existing XLSX by JSON instructions and leave everything else in it untouched
 - [x] Workbooks to start from, under `examples`: budget, invoice list, project plan, financial model, dashboard, report

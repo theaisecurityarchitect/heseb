@@ -14,6 +14,7 @@ use serde_json::{Value as Json, json};
 use super::fill::Filled;
 use super::grow::{self, Growth, range_text};
 use super::patch::{self, cell_again, copy_attrs};
+use super::rows::EditRows;
 use super::styles::StyleBook;
 use super::{Body, Key, MAX_NEW_BYTES, MAX_WORK, SetOp, Source, Work, esc, shared_formulas, shift};
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
@@ -127,7 +128,7 @@ impl Repeat {
     }
 }
 
-fn rows_of(at: &str) -> Option<(u32, u32)> {
+pub(super) fn rows_of(at: &str) -> Option<(u32, u32)> {
     let row = |s: &str| {
         let s = s.trim();
         s.bytes()
@@ -147,7 +148,7 @@ impl Work<'_, '_> {
     /// Reads which rows are repeated, and looks whether they can be.
     pub(super) fn repeats(
         &mut self,
-        rows: &BTreeMap<String, Vec<EditRepeat>>,
+        rows: &BTreeMap<String, Vec<EditRows>>,
         filler: &mut Filler,
     ) -> Result<Vec<Repeat>, String> {
         let mut out: Vec<Repeat> = Vec::new();
@@ -168,6 +169,9 @@ impl Work<'_, '_> {
             // Which of the rows are taken, by their first one.
             let mut taken: BTreeMap<u32, usize> = BTreeMap::new();
             for (i, r) in list.iter().enumerate() {
+                let EditRows::Repeat(r) = r else {
+                    continue;
+                };
                 if self.problems.len() >= 100 {
                     return Ok(out);
                 }

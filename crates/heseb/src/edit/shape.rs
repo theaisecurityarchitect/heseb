@@ -590,26 +590,31 @@ impl Copier<'_, '_> {
 }
 
 /// A part without elements that hold nothing any more.
-fn without_hollow(xml: String, names: &[&str]) -> Result<String, crate::xml::XmlError> {
+pub(super) fn without_hollow(xml: String, names: &[&str]) -> Result<String, crate::xml::XmlError> {
     let mut xml = xml;
     loop {
         // Elements by whether something stands in them.
         let mut open: Vec<(bool, Span<usize>)> = Vec::new();
+        let mut inside: Vec<&str> = Vec::new();
         let mut cut: Vec<(Span<usize>, String)> = Vec::new();
         let mut r = Reader::new(&xml);
         while let Some((t, span)) = r.next_token()? {
             match t {
                 Token::Start { name, empty, .. } => {
                     if let Some(o) = open.last_mut() {
-                        o.0 = true;
+                        // A group of small charts has its colours as well.
+                        o.0 |=
+                            inside.last() != Some(&"sparklineGroup") || local(name) == "sparklines";
                     }
                     if !empty {
+                        inside.push(local(name));
                         open.push((false, span));
                     } else if names.contains(&local(name)) {
                         cut.push((span, String::new()));
                     }
                 }
                 Token::End { name } => {
+                    inside.pop();
                     if let Some((full, start)) = open.pop() {
                         if !full && names.contains(&local(name)) {
                             cut.push((start.start..span.end, String::new()));
