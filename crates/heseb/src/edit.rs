@@ -21,7 +21,9 @@ use std::time::Instant;
 use serde_json::{Value as Json, json};
 
 use crate::addr::{CellRef, Range};
-use crate::book::{Book, BookKind, CellIx, CellKind, FormulaKind, ReadLimits, SheetIndex};
+use crate::book::{
+    Book, BookKind, BookPivot, CellIx, CellKind, FormulaKind, ReadLimits, SheetIndex,
+};
 use crate::build::shift;
 use crate::decode::{Cx, Decode, Defs, OneOrMany, decode_object, segment as esc, suggest};
 use crate::formula::Value;
@@ -40,6 +42,7 @@ use crate::object;
 use crate::style::{FormatContext, StyleProps, StyleSheet};
 use crate::{Error, Handed, Limits, Problem, date};
 
+mod drawn;
 mod fill;
 mod grow;
 mod insert;
@@ -2392,6 +2395,23 @@ pub fn edit_with(
             return Err(Error::Invalid(w.problems));
         }
     }
+    // Pivot tables over cells that change are filled anew by Excel.
+    let mut stale: Vec<BookPivot> = Vec::new();
+    let rows_moved = |w: &Work<'_, '_>, sheet: usize| {
+        let on = |i: &insert::Inserts| i.on(sheet);
+        w.inserted.as_ref().is_some_and(on)
+    };
+    let counts_new = |w: &Work<'_, '_>, sheet: usize, r: Range| {
+        let here = |k: &Key| k.0 == sheet && r.contains(CellRef::new(k.1, k.2));
+        rows_moved(w, sheet) || w.ops.keys().any(here)
+    };
+    if !calculates && w.book.pkg.changed() | !w.ops.is_empty() {
+        stale = w.book.pivots();
+        stale.retain(|p| {
+            p.source_in(&w.book)
+                .is_some_and(|(s, r)| counts_new(&w, s, r))
+        });
+    }
     if calculates {
         let Earlier {
             distrust,
@@ -2402,17 +2422,14 @@ pub fn edit_with(
             same_value(was.get(key).unwrap_or(stored), new)
         };
         let mut after = w.load(true, &distrust);
-        // Excel fills some pivot tables anew when it opens the file. Where
-        // their source may change, nobody knows what they show then.
-        let mut pivots = w.book.pivots_filled_on_opening();
+        // Excel fills pivot tables anew when it opens the file. Where their
+        // source may change, nobody knows what they show then.
+        let mut pivots = w.book.pivots();
         pivots.retain(|p| {
             let Some((sheet, r)) = p.source_in(&w.book) else {
-                return true;
+                return p.on_opening;
             };
-            let changed = w
-                .ops
-                .keys()
-                .any(|k| k.0 == sheet && r.contains(CellRef::new(k.1, k.2)));
+            let changed = counts_new(&w, sheet, r);
             let formulas = w.sheets[sheet].as_ref().is_some_and(|s| {
                 s.cells
                     .iter()
@@ -2635,7 +2652,8 @@ pub fn edit_with(
             pivots.retain(|p| {
                 let filled = match p.source_in(&w.book) {
                     Some((sheet, r)) => {
-                        reach.changes_in(sheet, r)
+                        rows_moved(&w, sheet)
+                            || reach.changes_in(sheet, r)
                             || reach
                                 .anew
                                 .iter()
@@ -2644,6 +2662,7 @@ pub fn edit_with(
                     None => true,
                 };
                 if filled {
+                    stale.push(p.clone());
                     reach.anew.push((p.sheet, p.place));
                     // What was taken for the same may not be.
                     for k in &open {
@@ -2780,6 +2799,7 @@ pub fn edit_with(
     }
 
     // ----- writing -----
+    let mut written: HashSet<usize> = HashSet::new();
     for (si, sheet_writes) in writes.iter().enumerate() {
         if sheet_writes.is_empty() {
             continue;
@@ -2792,9 +2812,19 @@ pub fn edit_with(
             .map_err(|e| Error::Input(format!("the sheet \"{name}\" cannot be changed: {e}")))?;
         let part = w.book.sheets[si].part.clone();
         w.book.pkg.write(&part, text.into_bytes());
+        written.insert(si);
     }
     for (si, auto) in &dressed.auto {
         w.fit(*si, auto, &mut style_book).map_err(Error::Input)?;
+        written.insert(*si);
+    }
+    w.fill_anew(&stale).map_err(Error::Input)?;
+    if w.book.pkg.changed() {
+        let touched = |si: usize, row: u32, col: u32| {
+            dressed.sheets.contains(&si) || writes[si].contains_key(&(row, col))
+        };
+        w.draw(&written, &touched, &mut style_book)
+            .map_err(Error::Input)?;
     }
     if style_book.plain {
         w.warn(

@@ -133,6 +133,8 @@ const fn built_in_code(id: u32) -> Option<&'static str> {
 pub(crate) struct Shown {
     /// The code of the format.
     pub(crate) code: String,
+    /// Whether it is the same in every language.
+    pub(crate) sure: bool,
     /// How much larger than the usual text it is.
     pub(crate) scale: f64,
     pub(crate) wrap: bool,
@@ -144,6 +146,7 @@ impl Default for Shown {
     fn default() -> Self {
         Self {
             code: "General".into(),
+            sure: true,
             scale: 1.0,
             wrap: false,
             turned: false,
@@ -656,7 +659,9 @@ impl Read {
     }
 
     fn shown(&self, look: u32) -> Shown {
-        let code = self.number(look, "numFmtId").and_then(|id| self.code(id));
+        let id = self.number(look, "numFmtId").unwrap_or(0);
+        let code = self.code(id);
+        let own = self.codes.contains_key(&id);
         let (size, bold) = self.font(self.number(look, "fontId").unwrap_or(0));
         let inside = self.entry(LOOKS, look).map(children).unwrap_or_default();
         let sits = inside.iter().find(|c| c.0 == "alignment");
@@ -667,6 +672,7 @@ impl Read {
         };
         Shown {
             code: code.unwrap_or("General").to_owned(),
+            sure: own || matches!(id, 0..=4 | 9..=13 | 45..=46 | 49),
             scale: size / self.font(0).0 * if bold { 1.07 } else { 1.0 },
             wrap: matches!(&*says("wrapText"), "1" | "true"),
             turned: !matches!(&*says("textRotation"), "" | "0"),

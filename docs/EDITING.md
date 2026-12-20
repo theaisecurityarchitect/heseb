@@ -383,6 +383,15 @@ Excel. Heseb names those cells in a warning, and the report of `edit --json`
 counts them: `changed`, `restyled`, `rows_added`, `rows_removed`, `recalculated`, `unchecked`,
 `kept`, `left_to_excel`.
 
+Charts hold a copy of the numbers and labels they draw, and shapes that show a
+cell a copy of its text. Where the cells say something else now, the copies are
+written anew as Excel writes them, so that previews and other programs draw
+the right picture: what is hidden is left out unless the chart shows it, and
+a result that is left to Excel is missing. Charts nothing has changed for stay
+byte for byte. Pivot tables over cells that change are filled anew by Excel
+when it opens the file; a warning names them, as other programs show the old
+numbers, and formulas that read them are left to Excel.
+
 New formulas are checked as in a new workbook: unknown functions, missing
 sheets and names, and formulas that need their own result are errors.
 
@@ -521,9 +530,9 @@ call themselves, before or after Heseb.
   be added or changed by the instructions; they follow what is done to the cells.
 - Placeholders in the formulas of names, rules and charts, and on buttons and
   fields, are not filled.
-- Charts keep the numbers stored for their drawing until Excel opens the
-  file and reads the cells again. The same holds for pivot tables; formulas
-  that read one whose source has changed are left to Excel.
+- Charts of the newer kinds, such as waterfall and treemap, and charts whose cells
+  a formula works out, such as `OFFSET` in a name, keep their copy of the numbers
+  until Excel opens the file and reads the cells again.
 - In a workbook that counts dates from 1904, formulas that turn days into
   numbers or back, such as `YEAR` and `DATE`, are not calculated here; those
   the changes touch are left to Excel.

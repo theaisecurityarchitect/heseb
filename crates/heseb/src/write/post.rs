@@ -9,6 +9,7 @@ use crate::build::{
     PivotLineKind, Plan, PlanChart, PlanPivot, PlanSeries, PlanShape, PlanSheet, PlanTable,
     PlanTheme,
 };
+use crate::caches::{Caches, Cells, Shown};
 use crate::edit::patch::{cell_text, number_text};
 use crate::formula::Value;
 use crate::model::{ChartKind, Labels, LineEnd, Stacking};
@@ -945,6 +946,59 @@ fn pivot_source(all: &BTreeMap<usize, &[PivotLabel]>, xml: &str) -> Result<Strin
     Ok(out)
 }
 
+/// The cells of a new workbook, for the copies charts have of them.
+struct Planned<'a> {
+    plan: &'a Plan,
+}
+
+impl Cells for Planned<'_> {
+    fn sheet(&mut self, name: &str) -> Option<usize> {
+        let name = name.to_lowercase();
+        let mut all = self.plan.sheets.iter();
+        all.position(|s| s.name.to_lowercase() == name)
+    }
+
+    fn name(&mut self, _: &str, _: Option<usize>) -> Option<String> {
+        // Charts of new workbooks name their cells themselves.
+        None
+    }
+
+    fn cell(&mut self, sheet: usize, row: u32, col: u32) -> Result<Shown, String> {
+        let cell = self.plan.sheets[sheet].cells.get(&(row, col));
+        let value = cell.map_or(Some(Value::Empty), |c| match &c.content {
+            Content::Blank => Some(Value::Empty),
+            Content::Number(n) => Some(Value::Num(*n)),
+            Content::Text(t) => Some(Value::text(t)),
+            Content::Bool(b) => Some(Value::Bool(*b)),
+            Content::Error(k) => Some(Value::Err(*k)),
+            Content::Rich(runs) => {
+                let all: String = runs.iter().map(|r| r.text.as_str()).collect();
+                Some(Value::text(all))
+            }
+            Content::Formula(f) => f.result.clone(),
+            Content::Spilled(v) => Some(v.clone()),
+        });
+        let style = cell.and_then(|c| self.plan.styles.get(c.style as usize));
+        let code = style.and_then(|s| s.format.clone());
+        let code = code.or_else(|| self.plan.base.format.clone());
+        Ok(Shown {
+            value,
+            code: Some(code.unwrap_or_else(|| "General".into())),
+            touched: true,
+        })
+    }
+
+    fn row_hidden(&mut self, sheet: usize, row: u32) -> Result<bool, String> {
+        let row = self.plan.sheets[sheet].rows.get(&row);
+        Ok(row.is_some_and(|r| r.hidden || r.height == Some(0.0)))
+    }
+
+    fn col_hidden(&mut self, sheet: usize, col: u32) -> Result<bool, String> {
+        let col = self.plan.sheets[sheet].columns.get(&col);
+        Ok(col.is_some_and(|c| c.hidden || c.width == Some(0.0)))
+    }
+}
+
 /// Whether a sheet holds results the writer was given with a mark.
 fn has_marks(s: &PlanSheet) -> bool {
     s.cells.values().any(|c| match &c.content {
@@ -1105,6 +1159,8 @@ pub(super) fn finish(
         pkg.write(&part, xml.into_bytes());
     }
     if charts {
+        let mut cells = Planned { plan };
+        let mut caches = Caches::new(&mut cells, &plan.fmt.locale, true);
         let mut n = 0;
         for s in &plan.sheets {
             // The writer numbers the charts of a sheet by their place.
@@ -1113,7 +1169,11 @@ pub(super) fn finish(
             for c in placed {
                 n += 1;
                 let part = format!("xl/charts/chart{n}.xml");
-                let xml = chart(plan, c, &pkg.read_text(&part)?)?;
+                let mut xml = chart(plan, c, &pkg.read_text(&part)?)?;
+                // The writer copies cells in its own way.
+                if let Some(new) = caches.chart(&xml, &part)? {
+                    xml = new;
+                }
                 pkg.write(&part, xml.into_bytes());
             }
         }

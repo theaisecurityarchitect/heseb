@@ -107,13 +107,17 @@ pub struct BookTable {
     pub part: String,
 }
 
-/// A pivot table that Excel fills anew when it opens the file.
+/// A pivot table.
 #[derive(Debug, Clone)]
 pub struct BookPivot {
     /// The sheet it stands on.
     pub sheet: usize,
     /// The cells it may fill.
     pub place: Range,
+    /// Whether Excel fills it anew when it opens the file.
+    pub on_opening: bool,
+    /// The part that says where its numbers come from.
+    pub cache: String,
     /// Its source as the file names it: a sheet, a range, a name.
     source: Option<(Option<String>, Option<String>, Option<String>)>,
 }
@@ -806,9 +810,8 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    /// The pivot tables that Excel fills anew when it opens the file. Those
-    /// that cannot be read are left out.
-    pub fn pivots_filled_on_opening(&mut self) -> Vec<BookPivot> {
+    /// The pivot tables. Those that cannot be read are left out.
+    pub fn pivots(&mut self) -> Vec<BookPivot> {
         let mut out = Vec::new();
         let parts: Vec<String> = self.sheets.iter().map(|s| s.part.clone()).collect();
         for (sheet, part) in parts.iter().enumerate() {
@@ -846,9 +849,8 @@ impl<'a> Book<'a> {
         let Some(head) = first(&text, "pivotCacheDefinition") else {
             return Ok(None);
         };
-        if !matches!(attr(&head, "refreshOnLoad").as_deref(), Some("1" | "true")) {
-            return Ok(None);
-        }
+        let says = attr(&head, "refreshOnLoad");
+        let on_opening = matches!(says.as_deref(), Some("1" | "true"));
         let source = first(&text, "worksheetSource").map(|a| {
             let get = |name: &str| attr(&a, name).map(std::borrow::Cow::into_owned);
             (get("sheet"), get("ref"), get("name"))
@@ -866,6 +868,8 @@ impl<'a> Book<'a> {
         Ok(Some(BookPivot {
             sheet,
             place,
+            on_opening,
+            cache,
             source,
         }))
     }
@@ -1293,6 +1297,13 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                                                                         inner.start as u32,
                                                                         inner.end as u32,
                                                                     ));
+                                                                }
+                                                                // The empty text a formula gave.
+                                                                "v" if cell.kind
+                                                                    == CellKind::Str =>
+                                                                {
+                                                                    let at = span.end as u32;
+                                                                    cell.value = Some((at, at));
                                                                 }
                                                                 "f" => {
                                                                     let f_start = span.start as u32;

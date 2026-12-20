@@ -4,6 +4,7 @@ pub mod addr;
 mod bare;
 pub mod book;
 pub mod build;
+mod caches;
 pub mod color;
 mod data;
 pub mod date;

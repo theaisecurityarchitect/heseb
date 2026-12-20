@@ -2493,7 +2493,7 @@ impl Work<'_, '_> {
 
     /// The parts that hold charts, drawings and sources of pivot tables, by
     /// what the file says they are, in small letters.
-    fn typed_parts(&mut self) -> Result<HashSet<String>, String> {
+    pub(super) fn typed_parts(&mut self) -> Result<HashSet<String>, String> {
         let part = "[Content_Types].xml";
         let text = self.book.pkg.read_text(part)?;
         let mut out = HashSet::new();

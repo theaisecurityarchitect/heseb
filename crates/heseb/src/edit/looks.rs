@@ -17,7 +17,7 @@ use super::{
 };
 use crate::addr::{CellRef, MAX_COLS, Range, parse_col, parse_row};
 use crate::book::{SheetData, SheetIndex};
-use crate::build::{MAX_AUTO_WIDTH, text_width};
+use crate::build::{MAX_AUTO_WIDTH, text_width, value_text};
 use crate::decode::{Cx, Decode, Defs, OneOrMany, segment as esc, suggest};
 use crate::formula::Value;
 use crate::model::Width;
@@ -108,6 +108,8 @@ pub(super) struct Dressed {
     /// are hidden or shown, and those with another look if a formula asks
     /// for looks.
     pub(super) stirred: HashSet<Key>,
+    /// The sheets with other looks.
+    pub(super) sheets: HashSet<usize>,
     /// The columns to fit to their content, by sheet.
     pub(super) auto: BTreeMap<usize, HashSet<u32>>,
 }
@@ -569,6 +571,7 @@ impl Work<'_, '_> {
             text.to_ascii_uppercase().contains("CELL(")
         });
         let mut room = self.limits.cells;
+        out.sheets = asks.keys().copied().collect();
         for (si, mut ask) in asks {
             let bad = |e: XmlError| format!("a sheet cannot be read: {e}");
             // The looks and sizes of columns, and the heights of rows.
@@ -735,16 +738,7 @@ impl Work<'_, '_> {
                 {
                     continue;
                 }
-                let shown = match numfmt::format_value(&look.code, &value, &self.fmt.locale) {
-                    Some(s) => s,
-                    None => match &value {
-                        Value::Num(n) => crate::formula::value::general(*n),
-                        Value::Text(s) => s.to_string(),
-                        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
-                        Value::Err(k) => k.as_str().to_owned(),
-                        _ => continue,
-                    },
-                };
+                let shown = value_text(&value, &look.code, &self.fmt.locale);
                 let wide = shown.lines().map(text_width).fold(0.0, f64::max) * look.scale;
                 let mut w = if look.turned { 3.0 } else { wide };
                 if look.wrap {

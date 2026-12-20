@@ -4547,9 +4547,14 @@ pub fn display_text(content: &Content, style: &StyleProps, fmt: &FormatContext) 
         Content::Spilled(v) => v.clone(),
     };
     let code = style.format.as_deref().unwrap_or("General");
-    match numfmt::format_value(code, &value, &fmt.locale) {
+    value_text(&value, code, &fmt.locale)
+}
+
+/// The text a cell with a value and a number format shows.
+pub fn value_text(value: &Value, code: &str, locale: &numfmt::Locale) -> String {
+    match numfmt::format_value(code, value, locale) {
         Some(s) => s,
-        None => match &value {
+        None => match value {
             Value::Num(n) => crate::formula::value::general(*n),
             Value::Text(s) => s.to_string(),
             Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
