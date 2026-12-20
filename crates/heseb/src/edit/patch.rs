@@ -698,6 +698,38 @@ pub fn set_attributes(
     Ok(None)
 }
 
+/// Numbers of which each is given once.
+#[derive(Default)]
+pub(super) struct Ids {
+    given: std::collections::HashSet<u32>,
+    last: u32,
+}
+
+impl Ids {
+    /// Keeps a number that is given already.
+    pub(super) fn keep(&mut self, id: u32) {
+        self.given.insert(id);
+        self.last = self.last.max(id);
+    }
+
+    /// The number after the last one; the first that is free if there are
+    /// none up to `most` behind that.
+    pub(super) fn next(&mut self, most: u32) -> u32 {
+        let mut id = match self.last < most {
+            true => self.last + 1,
+            false => 1,
+        };
+        while self.given.contains(&id) {
+            id += 1;
+        }
+        self.given.insert(id);
+        if self.last < most {
+            self.last = id;
+        }
+        id
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

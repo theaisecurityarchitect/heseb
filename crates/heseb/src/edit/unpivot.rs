@@ -1,4 +1,5 @@
-//! Pivot tables and slicers taken out of an existing workbook.
+//! Pivot tables and slicers taken out of an existing workbook, and the
+//! timelines that filtered nothing but these.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -12,27 +13,37 @@ use super::{Edit, Key, Work, esc};
 use crate::decode::suggest;
 use crate::xml::{XmlError, attr, attr_local, unescape};
 
-/// What goes: the parts of pivot tables by their sheet, and slicers by their
-/// names in small letters.
+/// What goes: the parts of pivot tables by their sheet, and slicers and
+/// timelines.
 #[derive(Default)]
 struct Gone {
     pivots: BTreeMap<usize, BTreeSet<String>>,
-    slicers: HashSet<String>,
+    slicers: HashSet<Own>,
 }
 
-/// A slicer of a sheet.
+/// A slicer by its name in small letters, or a timeline (`true`).
+type Own = (bool, String);
+
+/// A slicer of a sheet, or a timeline.
 struct Shown {
     sheet: usize,
+    time: bool,
     name: String,
     cache: String,
 }
 
-/// A cache of slicers: its name and its part, and the pivot tables it
+/// A cache of slicers or of a timeline: its name and its part, and the pivot tables it
 /// filters, as the sheet's number and the name.
 struct Cache {
     name: String,
     part: String,
     pivots: Vec<(u32, String)>,
+}
+
+impl Shown {
+    fn key(&self) -> Own {
+        (self.time, low(&self.name))
+    }
 }
 
 fn low(s: &str) -> String {
@@ -74,12 +85,12 @@ impl Work<'_, '_> {
                 cleared.extend(filled.map(|c| (si, c.row, c.col)));
             }
             let mine: Vec<&str> = (shown.iter())
-                .filter(|s| s.sheet == si)
+                .filter(|s| s.sheet == si && !s.time)
                 .map(|s| s.name.as_str())
                 .collect();
             let picked = self.named_things(&ask.slicers, &mine, &format!("{path}/slicers"));
             gone.slicers
-                .extend(picked.into_iter().map(|i| low(mine[i])));
+                .extend(picked.into_iter().map(|i| (false, low(mine[i]))));
         }
         if !self.problems.is_empty() {
             return Ok(cleared);
@@ -96,9 +107,10 @@ impl Work<'_, '_> {
                 continue;
             }
             for s in shown.iter().filter(|s| s.cache == c.name) {
-                if gone.slicers.insert(low(&s.name)) {
+                if gone.slicers.insert(s.key()) {
+                    let kind = if s.time { "timeline" } else { "slicer" };
                     let message = format!(
-                        "the slicer \"{}\" goes with the pivot table it filtered",
+                        "the {kind} \"{}\" goes with the pivot table it filtered",
                         s.name
                     );
                     self.warn("/remove", message, None);
@@ -113,7 +125,7 @@ impl Work<'_, '_> {
         graft.finish()?;
         for si in 0..self.book.sheets.len() {
             let changed = gone.pivots.contains_key(&si)
-                || (shown.iter()).any(|s| s.sheet == si && gone.slicers.contains(&low(&s.name)));
+                || (shown.iter()).any(|s| s.sheet == si && gone.slicers.contains(&s.key()));
             if let Some(n) = self.sheets[si].as_ref().map(|s| s.cells.len())
                 && changed
             {
@@ -155,15 +167,20 @@ impl Work<'_, '_> {
         for sheet in 0..self.book.sheets.len() {
             let part = self.book.sheets[sheet].part.clone();
             for r in rels(&mut self.book.pkg, &part)? {
-                if r.external || !r.kind.ends_with("/slicer") || !self.book.pkg.has(&r.target) {
+                let time = r.kind.ends_with("/timeline");
+                if r.external
+                    || !(time || r.kind.ends_with("/slicer"))
+                    || !self.book.pkg.has(&r.target)
+                {
                     continue;
                 }
                 let text = self.book.pkg.read_text(&r.target)?;
                 patch::map_elements(&text, &mut |at| {
-                    if at.name == "slicer" {
+                    if at.name == if time { "timeline" } else { "slicer" } {
                         let get = |k: &str| attr(at.attrs, k).unwrap_or_default().into_owned();
                         out.push(Shown {
                             sheet,
+                            time,
                             name: get("name"),
                             cache: get("cache"),
                         });
@@ -180,7 +197,11 @@ impl Work<'_, '_> {
         let book = self.book.workbook_part.clone();
         let mut out = Vec::new();
         for r in rels(&mut self.book.pkg, &book)? {
-            if r.external || !r.kind.ends_with("/slicerCache") || !self.book.pkg.has(&r.target) {
+            let wanted = ["/slicerCache", "/timelineCache"];
+            if r.external
+                || !wanted.iter().any(|k| r.kind.ends_with(k))
+                || !self.book.pkg.has(&r.target)
+            {
                 continue;
             }
             let text = self.book.pkg.read_text(&r.target)?;
@@ -216,7 +237,7 @@ impl Graft<'_, '_, '_, '_> {
     ) -> Result<(), String> {
         self.before = Some(live(&mut self.w.book.pkg)?);
         let sheets: BTreeSet<usize> = (shown.iter())
-            .filter(|s| gone.slicers.contains(&low(&s.name)))
+            .filter(|s| gone.slicers.contains(&s.key()))
             .map(|s| s.sheet)
             .collect();
         for si in sheets {
@@ -243,7 +264,7 @@ impl Graft<'_, '_, '_, '_> {
         let mut dead: HashSet<&str> = HashSet::new();
         for c in caches {
             let mut mine = shown.iter().filter(|s| s.cache == c.name);
-            if mine.any(|s| !gone.slicers.contains(&low(&s.name))) {
+            if mine.any(|s| !gone.slicers.contains(&s.key())) {
                 // It goes on without the pivot tables that went.
                 if c.pivots.iter().any(|p| lost.contains(p)) {
                     let text = self.w.book.pkg.read_text(&c.part)?;
@@ -286,7 +307,7 @@ impl Graft<'_, '_, '_, '_> {
         let text = self.w.book.pkg.read_text(&home)?;
         let new = patch::map_elements(&text, &mut |at| {
             let cut = match at.name {
-                "pivotCache" | "slicerCache" => {
+                "pivotCache" | "slicerCache" | "timelineCacheRef" => {
                     attr_local(at.attrs, "id").is_some_and(|id| ids.contains(&*id))
                 }
                 "definedName" => {
@@ -305,6 +326,7 @@ impl Graft<'_, '_, '_, '_> {
         let lists = [
             "pivotCaches",
             "slicerCaches",
+            "timelineCacheRefs",
             "definedNames",
             "ext",
             "extLst",
@@ -314,23 +336,24 @@ impl Graft<'_, '_, '_, '_> {
         self.unrelate(&home, &|r| ids.contains(&r.id))
     }
 
-    /// Takes slicers out of a sheet, and their places above its cells.
-    fn take_slicers(&mut self, si: usize, gone: &HashSet<String>) -> Result<(), String> {
+    /// Takes slicers and timelines out of a sheet, and their places above its cells.
+    fn take_slicers(&mut self, si: usize, gone: &HashSet<Own>) -> Result<(), String> {
         let sheet = self.w.book.sheets[si].part.clone();
         let pkg = &mut self.w.book.pkg;
         let mut ids: HashSet<String> = HashSet::new();
         for r in rels(pkg, &sheet)? {
-            if r.external || !r.kind.ends_with("/slicer") || !pkg.has(&r.target) {
+            let time = r.kind.ends_with("/timeline");
+            if r.external || !(time || r.kind.ends_with("/slicer")) || !pkg.has(&r.target) {
                 continue;
             }
             let bad = |e: XmlError| format!("the part {} cannot be read: {e}", r.target);
             let text = pkg.read_text(&r.target)?;
             let mut left = false;
             let new = patch::map_elements(&text, &mut |at| {
-                if at.name != "slicer" {
+                if at.name != if time { "timeline" } else { "slicer" } {
                     return Change::default();
                 }
-                if gone.contains(&low(&attr(at.attrs, "name").unwrap_or_default())) {
+                if gone.contains(&(time, low(&attr(at.attrs, "name").unwrap_or_default()))) {
                     return Change::gone();
                 }
                 left = true;
@@ -353,7 +376,8 @@ impl Graft<'_, '_, '_, '_> {
                 let mut hit = false;
                 patch::map_elements(&text[one.all.clone()], &mut |at| {
                     let name = attr(at.attrs, "name").unwrap_or_default();
-                    hit |= at.name == "slicer" && gone.contains(&low(&name));
+                    let time = at.name == "timeslicer";
+                    hit |= (time || at.name == "slicer") && gone.contains(&(time, low(&name)));
                     Change::default()
                 })
                 .map_err(bad)?;
@@ -382,7 +406,7 @@ impl Graft<'_, '_, '_, '_> {
                 return Change::skip();
             }
             let mut all = crate::xml::Attrs::new(at.attrs).flatten();
-            let hit = matches!(at.name, "slicer" | "drawing")
+            let hit = matches!(at.name, "slicer" | "timelineRef" | "drawing")
                 && all.any(|a| a.name.ends_with(":id") && ids.contains(&*unescape(a.raw)));
             if hit {
                 Change::gone()
@@ -391,7 +415,8 @@ impl Graft<'_, '_, '_, '_> {
             }
         });
         let text = new.map_err(bad)?.unwrap_or(text);
-        let text = without_hollow(text, &["slicerList", "ext", "extLst"]).map_err(bad)?;
+        let text =
+            without_hollow(text, &["slicerList", "timelineRefs", "ext", "extLst"]).map_err(bad)?;
         pkg.write(&sheet, text.into_bytes());
         self.unrelate(&sheet, &|r| ids.contains(&r.id))
     }

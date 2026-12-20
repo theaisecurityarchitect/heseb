@@ -312,6 +312,10 @@ pub fn num_cmp(a: f64, b: f64) -> Ordering {
 
 /// The plain letters a letter with an accent is sorted with.
 pub fn plain_letters(c: char) -> &'static str {
+    // Most characters are none of these.
+    if !matches!(c, 'ß'..='ё' | 'Ḁ'..='ỿ') {
+        return "";
+    }
     match c {
         'à'..='å'
         | 'ā'
@@ -498,6 +502,15 @@ fn sort_keys<'a>(s: &'a str, seen: &'a Cell<usize>) -> impl Iterator<Item = (u8,
 /// but case are never equal.
 pub fn text_cmp(a: &str, b: &str) -> Ordering {
     text_cmp_counted(a, b).0
+}
+
+/// Whether two names are the same: of sheets, tables, columns and whatever
+/// else has one. Upper and lower case are, in every alphabet.
+pub fn same_name(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    lower_cmp(a, b) == Ordering::Equal
 }
 
 /// How many bytes two texts begin with that are the same, in whole

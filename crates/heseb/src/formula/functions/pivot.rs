@@ -90,8 +90,8 @@ pub struct PivotInfo {
     /// The fields above the table that filter it.
     pub above: Vec<usize>,
     /// What is summed up: the place of the field, the heading in lower case
-    /// and how.
-    pub values: Vec<(usize, String, PivotFunction)>,
+    /// and how, and whether something else than the number is shown.
+    pub values: Vec<(usize, String, PivotFunction, bool)>,
     /// The fields by which the table is filtered, and the labels that count.
     pub chosen: Vec<(usize, HashSet<Label>)>,
     /// Whether the total of all rows is shown, at the end of each column.
@@ -293,7 +293,7 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let name = cx.text(&a[0])?.trim().to_lowercase();
     let by_heading = p.values.iter().find(|v| v.1 == name);
     let mut by_field = p.values.iter().filter(|v| p.fields[v.0] == name);
-    let (field, _, function) = match (by_heading, by_field.next(), by_field.next()) {
+    let (field, _, function, shown) = match (by_heading, by_field.next(), by_field.next()) {
         (Some(v), ..) | (None, Some(v), None) => v,
         (None, None, _) => return Err(ErrKind::Ref.into()),
         _ => {
@@ -302,6 +302,11 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
             ));
         }
     };
+    if *shown {
+        return Err(open_question(
+            "for a value that is shown as something else than its number",
+        ));
+    }
     let mut asked: Vec<(usize, Label)> = Vec::new();
     for pair in a[2..].as_chunks::<2>().0 {
         let name = cx.text(&pair[0])?.trim().to_lowercase();

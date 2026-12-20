@@ -9,7 +9,7 @@ use super::pivot_fill::Label;
 use super::*;
 use crate::formula::functions::pivot::{PivotInfo, Tally};
 use crate::formula::value::AreaRef;
-use crate::model::{FilterColumn, Pivot, PivotFunction, PivotLayout};
+use crate::model::{FilterColumn, Pivot, PivotFunction, PivotLayout, PivotShow, PivotValue};
 
 /// A field a pivot table sums up.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +22,31 @@ pub struct PlanPivotValue {
     pub name: Option<String>,
     /// The number format as a format code.
     pub format: Option<String>,
+    /// What is shown instead of the number itself.
+    pub show: Option<PlanShow>,
+}
+
+/// What a value of a pivot table is shown as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanShow {
+    /// How.
+    pub kind: PivotShow,
+    /// The field along which it is counted, as a place in
+    /// [`PlanPivot::fields`].
+    pub along: Option<usize>,
+    /// What it is compared with.
+    pub against: Against,
+}
+
+/// The label of a field that others are compared with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Against {
+    /// The one before.
+    Previous,
+    /// The one behind.
+    Next,
+    /// This one; a number may be there in several ways.
+    Labels(HashSet<Label>),
 }
 
 /// A checked pivot table.
@@ -310,6 +335,7 @@ impl Builder<'_> {
             }
         }
         let mut values: Vec<PlanPivotValue> = Vec::new();
+        let mut lacking: Vec<Missing> = Vec::new();
         let mut captions: HashSet<String> = HashSet::new();
         let lang = self.fmt.locale.lang;
         for (i, v) in p.values.iter().enumerate() {
@@ -397,11 +423,22 @@ impl Builder<'_> {
                 }
                 None => None,
             };
+            let Some((show, lacks)) = self.pivot_show(v, &source, &fields, &headers, &placed, &vp)
+            else {
+                ok = false;
+                continue;
+            };
+            lacking.extend(lacks);
+            let format = format.or_else(|| {
+                let parts = show.as_ref().is_some_and(|s| in_percent(s.kind));
+                parts.then(|| "0.00%".to_owned())
+            });
             values.push(PlanPivotValue {
                 field: fields[f].clone(),
                 function: v.function,
                 name: Some(caption),
                 format,
+                show,
             });
         }
         let style = match &p.style {
@@ -492,7 +529,7 @@ impl Builder<'_> {
             return None;
         }
         let mut chosen = Vec::new();
-        let mut missing = Vec::new();
+        let mut missing = lacking;
         // What is decided by the numbers comes last.
         filtered.sort_by_key(|(_, rule, _)| rule.by.is_some() || ranks(rule));
         for (f, rule, fp) in filtered {
@@ -538,6 +575,107 @@ impl Builder<'_> {
         };
         pivot.room = self.pivot_room(&pivot, [&placed[0], &placed[1]], last);
         Some((pivot, missing))
+    }
+
+    /// What a value is shown as, instead of the number itself.
+    fn pivot_show(
+        &mut self,
+        v: &PivotValue,
+        source: &ChartRange,
+        fields: &[String],
+        headers: &HashMap<String, usize>,
+        placed: &[Vec<usize>; 3],
+        path: &str,
+    ) -> Option<(Option<PlanShow>, Option<Missing>)> {
+        use PivotShow as S;
+        let Some(kind) = v.show_as else {
+            for (key, given) in [("along", v.along.is_some()), ("from", v.from.is_some())] {
+                if given {
+                    let message = format!("\"{key}\" belongs to \"show_as\"");
+                    self.err(&format!("{path}/{key}"), message, None);
+                    return None;
+                }
+            }
+            return Some((None, None));
+        };
+        let compares = matches!(kind, S::PercentOf | S::Difference | S::PercentDifference);
+        let goes_along = compares
+            || matches!(
+                kind,
+                S::PercentOfParent
+                    | S::RunningTotal
+                    | S::RunningPercent
+                    | S::RankSmallest
+                    | S::RankLargest
+            );
+        for (key, given, fits) in [
+            ("along", v.along.is_some(), goes_along),
+            ("from", v.from.is_some(), compares),
+        ] {
+            if given && !fits {
+                let message = format!("\"{}\" takes no \"{key}\"", kind.as_str());
+                self.err(&format!("{path}/{key}"), message, None);
+                return None;
+            }
+        }
+        let mut show = PlanShow {
+            kind,
+            along: None,
+            against: Against::Previous,
+        };
+        if !goes_along {
+            return Some((Some(show), None));
+        }
+        let there: Vec<usize> = placed[0].iter().chain(&placed[1]).copied().collect();
+        let along = match &v.along {
+            Some(name) => {
+                let ap = format!("{path}/along");
+                let f = self.pivot_field(name, fields, headers, &ap)?;
+                if !there.contains(&f) {
+                    let message = format!(
+                        "the field \"{}\" is not in \"rows\" or \"columns\"",
+                        fields[f]
+                    );
+                    self.err(&ap, message, None);
+                    return None;
+                }
+                f
+            }
+            None => match there[..] {
+                [one] => one,
+                _ => {
+                    let message = format!(
+                        "\"{}\" needs the field along which it is counted",
+                        kind.as_str()
+                    );
+                    let hint = there
+                        .first()
+                        .map(|f| format!("such as \"along\": \"{}\"", fields[*f]));
+                    self.err(path, message, hint);
+                    return None;
+                }
+            },
+        };
+        show.along = Some(along);
+        let mut missing = None;
+        match &v.from {
+            None => {}
+            Some(Json::String(s)) if s == "previous" => {}
+            Some(Json::String(s)) if s == "next" => show.against = Against::Next,
+            Some(from) => {
+                let rule = FilterColumn {
+                    only: Some(vec![from.clone()]),
+                    ..FilterColumn::default()
+                };
+                let last = source.range.r2.min(self.filled_rows(source.sheet) - 1);
+                let field = (along, fields[along].as_str());
+                let fp = format!("{path}/from");
+                let choice = self.pivot_choice(source, field, &rule, last, &fp)?;
+                missing = choice.missing.map(|(_, message, hint)| (fp, message, hint));
+                show.against = Against::Labels(choice.labels);
+            }
+        }
+        Some((Some(show), missing))
     }
 
     /// The labels of a field for which a condition holds.
@@ -825,6 +963,15 @@ impl Builder<'_> {
     }
 }
 
+/// Whether what is shown is a part of a whole.
+const fn in_percent(kind: PivotShow) -> bool {
+    use PivotShow as S;
+    !matches!(
+        kind,
+        S::Difference | S::RunningTotal | S::RankSmallest | S::RankLargest | S::Index
+    )
+}
+
 /// What a filter of a field of a pivot table lets through.
 #[derive(Default)]
 struct Choice {
@@ -892,7 +1039,8 @@ pub(super) fn pivot_info(si: usize, p: &PlanPivot, waits: bool) -> PivotInfo {
             .iter()
             .filter_map(|v| {
                 let name = v.name.as_deref().unwrap_or_default();
-                Some((place(&v.field)?, name.trim().to_lowercase(), v.function))
+                let name = name.trim().to_lowercase();
+                Some((place(&v.field)?, name, v.function, v.show.is_some()))
             })
             .collect(),
         chosen: p.chosen.clone(),

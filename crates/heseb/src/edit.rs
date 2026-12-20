@@ -686,7 +686,7 @@ impl Work<'_, '_> {
                         self.book
                             .names
                             .iter()
-                            .any(|d| d.name.eq_ignore_ascii_case(n))
+                            .any(|d| crate::formula::value::same_name(&d.name, n))
                     };
                     match parse_with(body, &is_name) {
                         Ok(e) => (Body::Formula(Arc::new(e)), None),

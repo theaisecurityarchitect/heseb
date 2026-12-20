@@ -3,12 +3,13 @@
 //! Excel works them out again when it opens the file. Until then, and in
 //! programs that never do, the cells show what is put here.
 
+use super::pivot::{Against, PlanShow};
 use super::pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape};
 use super::pivot_settle::Fill;
 use super::*;
 pub(super) use crate::formula::functions::pivot::Label;
 use crate::formula::functions::pivot::Tally;
-use crate::model::{PivotFunction, PivotLayout};
+use crate::model::{PivotFunction, PivotLayout, PivotShow};
 use crate::style::{Align, HAlign};
 
 /// The words of a pivot table that are not in its source.
@@ -112,6 +113,8 @@ struct Axis {
     /// For each record of the source its groups by number, from 0, which
     /// is everything, to the closest.
     paths: Vec<Vec<u32>>,
+    /// The groups by the one around them and their own label.
+    groups: HashMap<(u32, u32), u32>,
 }
 
 /// A line or a column of the table.
@@ -224,7 +227,260 @@ impl Cells {
     }
 }
 
+/// The numbers of groups of rows in groups of columns.
+type Tallies = HashMap<(u32, u32), Vec<Tally>>;
+
+/// A value that is shown as something else than its number.
+struct ShownAs<'a> {
+    kind: PivotShow,
+    function: PivotFunction,
+    /// Its place among the values.
+    value: usize,
+    /// Down the side, and across the top.
+    axes: [&'a Axis; 2],
+    tallies: &'a Tallies,
+    /// The axis and the place in it of the field it goes along, and how many
+    /// labels that has.
+    along: Option<(usize, usize, u32)>,
+    against: &'a Against,
+    /// The label it is compared with.
+    base: Option<u32>,
+}
+
+impl<'a> ShownAs<'a> {
+    fn new(
+        p: &PlanPivot,
+        show: &'a PlanShow,
+        function: PivotFunction,
+        value: usize,
+        axes: [&'a Axis; 2],
+        tallies: &'a Tallies,
+    ) -> Self {
+        let along = show.along.and_then(|f| {
+            let name = &p.fields[f];
+            let place = |list: &[String]| list.iter().position(|x| x == name);
+            let found = place(&p.rows).map(|k| (0, k));
+            let (axis, k) = found.or_else(|| place(&p.columns).map(|k| (1, k)))?;
+            Some((axis, k, axes[axis].labels.get(k)?.len() as u32))
+        });
+        let base = match (&show.against, along) {
+            (Against::Labels(all), Some((axis, k, _))) => {
+                let labels = &axes[axis].labels[k];
+                labels
+                    .iter()
+                    .position(|l| all.contains(&l.0))
+                    .map(|i| i as u32)
+            }
+            _ => None,
+        };
+        Self {
+            kind: show.kind,
+            function,
+            value,
+            axes,
+            tallies,
+            along,
+            against: &show.against,
+            base,
+        }
+    }
+
+    /// How many labels each number looks at.
+    fn steps(&self) -> u64 {
+        use PivotShow as S;
+        match (self.kind, self.along) {
+            (
+                S::RunningTotal
+                | S::RunningPercent
+                | S::RankSmallest
+                | S::RankLargest
+                | S::Difference
+                | S::PercentDifference
+                | S::PercentOf,
+                Some((_, _, n)),
+            ) => u64::from(n),
+            _ => 2,
+        }
+    }
+
+    /// A group by its labels.
+    fn group(&self, axis: usize, labels: &[u32]) -> Option<u32> {
+        let mut at = 0;
+        for l in labels {
+            at = *self.axes[axis].groups.get(&(at, *l))?;
+        }
+        Some(at)
+    }
+
+    /// The number of a group down and one across.
+    fn number(&self, labels: [&[u32]; 2]) -> Option<Value> {
+        let at = (self.group(0, labels[0])?, self.group(1, labels[1])?);
+        let t = self.tallies.get(&at)?;
+        t[self.value].result(self.function)
+    }
+
+    /// What a place in the table shows.
+    fn shown(&self, lines: [&Line; 2]) -> Option<Value> {
+        use PivotShow as S;
+        let mut own: [&[u32]; 2] = [&[], &[]];
+        for (i, l) in lines.into_iter().enumerate() {
+            if let Some((leaf, _)) = self.axes[i].leaves.get(l.leaf).filter(|_| !l.grand) {
+                own[i] = &leaf[..l.depth.min(leaf.len())];
+            }
+        }
+        let [r, c] = own;
+        let here = self.number(own);
+        if let Some(Value::Err(_)) = here {
+            return here;
+        }
+        let value = |v: &Option<Value>| match v {
+            Some(Value::Num(n)) => Ok(*n),
+            Some(Value::Err(e)) => Err(Value::Err(*e)),
+            _ => Ok(0.0),
+        };
+        let part = |whole: Option<Value>| match value(&Some(whole?)) {
+            Err(e) => Some(e),
+            Ok(0.0) => Some(Value::Err(ErrKind::Div0)),
+            Ok(w) => Some(Value::Num(value(&here).unwrap_or(0.0) / w)),
+        };
+        // The same place with another label of the field it goes along.
+        let other = |label: u32| {
+            let (axis, k, _) = self.along?;
+            let mut path = own[axis].to_vec();
+            path[k] = label;
+            let mut at = own;
+            at[axis] = &path;
+            self.number(at)
+        };
+        match self.kind {
+            S::PercentOfTotal => return part(self.number([&[], &[]])),
+            S::PercentOfRow => return part(self.number([r, &[]])),
+            S::PercentOfColumn => return part(self.number([&[], c])),
+            S::PercentOfParentRow => {
+                return part(self.number([&r[..r.len().saturating_sub(1)], c]));
+            }
+            S::PercentOfParentColumn => {
+                return part(self.number([r, &c[..c.len().saturating_sub(1)]]));
+            }
+            S::Index => {
+                let all = [[&[][..], &[]], [r, &[]], [&[], c]].map(|a| value(&self.number(a)));
+                let [Ok(all), Ok(row), Ok(column)] = all else {
+                    return Some(Value::Err(ErrKind::Value));
+                };
+                let v = value(&here).unwrap_or(0.0) * all / (row * column);
+                return Some(if v.is_finite() {
+                    Value::Num(v)
+                } else {
+                    Value::Err(ErrKind::Div0)
+                });
+            }
+            _ => {}
+        }
+        let (axis, k, n) = self.along?;
+        // Totals of groups around the field show nothing.
+        let label = *own[axis].get(k)?;
+        match self.kind {
+            S::PercentOfParent => {
+                let mut at = own;
+                at[axis] = &own[axis][..=k];
+                part(self.number(at))
+            }
+            S::RunningTotal | S::RunningPercent => {
+                let mut sum = 0.0;
+                for l in 0..=label {
+                    match value(&other(l)) {
+                        Ok(v) => sum += v,
+                        Err(e) => return Some(e),
+                    }
+                }
+                if self.kind == S::RunningTotal {
+                    return Some(Value::Num(sum));
+                }
+                // The total of them if the table has one: it has none where
+                // labels of further fields stand below.
+                let all = if own[axis].len() == k + 1 {
+                    let mut at = own;
+                    at[axis] = &own[axis][..k];
+                    value(&Some(self.number(at)?))
+                } else {
+                    let all: Vec<Option<Value>> =
+                        (0..n).map(other).filter(Option::is_some).collect();
+                    if all.is_empty() {
+                        return None;
+                    }
+                    all.iter().try_fold(0.0, |sum, v| value(v).map(|v| sum + v))
+                };
+                match all {
+                    Err(e) => Some(e),
+                    Ok(0.0) => Some(Value::Err(ErrKind::Div0)),
+                    Ok(all) => Some(Value::Num(sum / all)),
+                }
+            }
+            S::RankSmallest | S::RankLargest => {
+                let Ok(mine) = value(&Some(here?)) else {
+                    return None;
+                };
+                let mut seen: HashSet<u64> = HashSet::new();
+                for l in 0..n {
+                    if let Some(Value::Num(v)) = other(l)
+                        && (self.kind == S::RankSmallest && v < mine
+                            || self.kind == S::RankLargest && v > mine)
+                    {
+                        seen.insert(v.to_bits());
+                    }
+                }
+                Some(Value::Num(seen.len() as f64 + 1.0))
+            }
+            _ => {
+                // Labels that stand nowhere beside these are passed over.
+                let there = |l: &u32| {
+                    let mut path = own[axis].to_vec();
+                    path[k] = *l;
+                    self.group(axis, &path).is_some()
+                };
+                let to = match self.against {
+                    Against::Previous => (0..label).rev().find(there),
+                    Against::Next => (label + 1..n).find(there),
+                    Against::Labels(_) => match self.base.filter(there) {
+                        Some(l) => Some(l),
+                        None => return Some(Value::Err(ErrKind::NA)),
+                    },
+                };
+                let percent = self.kind != S::Difference;
+                let Some(to) = to else {
+                    return (self.kind == S::PercentOf).then_some(Value::Num(1.0));
+                };
+                if to == label && self.kind != S::PercentOf {
+                    return None;
+                }
+                let base = other(to);
+                match (value(&here), value(&base)) {
+                    (Err(e), _) | (_, Err(e)) => Some(e),
+                    (Ok(a), Ok(b)) if !percent => Some(Value::Num(a - b)),
+                    _ if base.is_none() => None,
+                    _ if here.is_none() => Some(Value::Err(ErrKind::Null)),
+                    (_, Ok(0.0)) => Some(Value::Err(ErrKind::Div0)),
+                    (Ok(a), Ok(b)) if self.kind == S::PercentOf => Some(Value::Num(a / b)),
+                    (Ok(a), Ok(b)) => Some(Value::Num((a - b) / b)),
+                }
+            }
+        }
+    }
+}
+
 impl Builder<'_> {
+    /// Counts the work of adding up: that of one round, and that of all
+    /// rounds together.
+    fn add_up(&mut self, work: u64) -> Result<(), String> {
+        self.pivot_work = self.pivot_work.saturating_add(work);
+        self.sorting.pivot_work = self.sorting.pivot_work.saturating_add(work);
+        let most = self.limits.cells.saturating_mul(4);
+        if self.pivot_work > most || self.sorting.pivot_work > most.saturating_mul(4) {
+            return Err("there is too much to add up".into());
+        }
+        Ok(())
+    }
+
     /// The value of a cell of the plan. `None` if it is not known.
     pub(super) fn plan_value(&self, sheet: usize, row: u32, col: u32) -> Option<Value> {
         if !self.unknown.is_empty() && self.unknown.contains(&(sheet, row, col)) {
@@ -362,6 +618,7 @@ impl Builder<'_> {
             labels,
             leaves,
             paths,
+            groups,
         })
     }
 
@@ -408,10 +665,7 @@ impl Builder<'_> {
         let fields = fields.filter_map(|f| p.fields.iter().position(|x| x == f));
         let long = self.label_bytes(&p.source, fields, last) / 8;
         let work = work.saturating_add(long);
-        self.pivot_work = self.pivot_work.saturating_add(work);
-        if self.pivot_work > self.limits.cells.saturating_mul(4) {
-            return Err("there is too much to add up".into());
-        }
+        self.add_up(work)?;
         let counted = self.counted(p, last).ok_or_else(unknown)?;
         let axis = |fields: &[String]| self.axis(p, fields, last, &counted).ok_or_else(unknown);
         let rows = axis(&p.rows)?;
@@ -588,6 +842,22 @@ impl Builder<'_> {
                 }
             }
         }
+        let shows: Vec<Option<ShownAs>> = (p.values.iter().enumerate())
+            .map(|(j, v)| {
+                let show = v.show.as_ref()?;
+                Some(ShownAs::new(
+                    p,
+                    show,
+                    v.function,
+                    j,
+                    [&rows, &cols],
+                    &tallies,
+                ))
+            })
+            .collect();
+        // Those that go along a field look at all its labels.
+        let along: u64 = shows.iter().flatten().map(ShownAs::steps).sum();
+        self.add_up(along.saturating_mul((lines.len() * columns.len()) as u64))?;
         for (i, l) in lines.iter().enumerate() {
             let row = top + heads + i as u32;
             if l.grand {
@@ -612,11 +882,13 @@ impl Builder<'_> {
             }
             let a = rows.group(l);
             for (c, across) in column_groups.iter().enumerate() {
-                let Some(t) = tallies.get(&(a, *across)) else {
-                    continue;
-                };
+                let t = tallies.get(&(a, *across));
                 for (j, v) in p.values.iter().enumerate() {
-                    if let Some(number) = t[j].result(v.function) {
+                    let number = match &shows[j] {
+                        Some(s) => s.shown([l, &columns[c]]),
+                        None => t.and_then(|t| t[j].result(v.function)),
+                    };
+                    if let Some(number) = number {
                         let content = match number {
                             Value::Num(n) => Content::Number(n),
                             Value::Err(e) => Content::Error(e),

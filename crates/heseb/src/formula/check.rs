@@ -500,9 +500,9 @@ fn look(
     // Names bound by LET and LAMBDA anywhere in the formula.
     let mut bound: HashSet<String> = HashSet::new();
     expr.walk(|e| {
-        bound.extend(bound_names(e).map(str::to_ascii_lowercase));
+        bound.extend(bound_names(e).map(str::to_lowercase));
     });
-    let is_bound = |n: &str| !bound.is_empty() && bound.contains(&n.to_ascii_lowercase());
+    let is_bound = |n: &str| !bound.is_empty() && bound.contains(&n.to_lowercase());
     let sheet_names: Vec<&str> = if hints {
         eng.sheets.iter().map(|s| s.name.as_str()).collect()
     } else {

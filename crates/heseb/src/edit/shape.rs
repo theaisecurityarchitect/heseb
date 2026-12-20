@@ -230,20 +230,41 @@ struct Names<'n> {
     texts: Cell<usize>,
 }
 
-/// Whether a text holds a word by itself. Both are in small letters.
-fn holds(text: &str, word: &str) -> bool {
-    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\');
-    let mut from = 0;
-    while let Some(i) = text[from..].find(word) {
-        let (a, b) = (from + i, from + i + word.len());
-        let before = text[..a].chars().next_back().is_some_and(part);
-        let behind = text[b..].chars().next().is_some_and(part);
-        if !before && !behind {
-            return true;
-        }
-        from = b;
+/// A formula as a file has it. Says whether brackets were put around it.
+fn read_stored(text: &str) -> Option<(Expr, bool)> {
+    let body = text.trim();
+    let body = body.strip_prefix('=').unwrap_or(body);
+    if body.len() > 4 * MAX_FORMULA_LEN {
+        None
+    } else {
+        parse_stored(body).ok().map(|e| (e, false)).or_else(|| {
+            // Names hold several ranges without brackets around them.
+            let e = parse_stored(&format!("({body})")).ok()?;
+            Some((e, true))
+        })
     }
-    false
+}
+
+/// The names a formula reads, in small letters, each once.
+fn named_in(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Some((mut e, _)) = read_stored(text) {
+        e.walk_mut(&mut |e| {
+            if let Expr::Name(n) = e {
+                out.insert(n.to_lowercase());
+            }
+        });
+    }
+    out
+}
+
+/// The words of a formula in small letters: whatever may be a name in it.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let part = |c: char| match c.is_ascii() {
+        true => c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?'),
+        false => !c.is_whitespace(),
+    };
+    text.split(move |c| !part(c)).filter(|w| !w.is_empty())
 }
 
 impl Names<'_> {
@@ -264,22 +285,12 @@ impl Names<'_> {
             });
         let words = !(self.gone.is_empty() && self.tables.is_empty()) && {
             let low = text.to_lowercase();
-            self.tables.keys().any(|t| holds(&low, t)) || self.gone.iter().any(|t| holds(&low, t))
+            words(&low).any(|w| self.tables.contains_key(w) || self.gone.contains(w))
         };
         if !sheets && !words {
             return None;
         }
-        let body = text.trim();
-        let body = body.strip_prefix('=').unwrap_or(body);
-        let read = if body.len() > 4 * MAX_FORMULA_LEN {
-            None
-        } else {
-            parse_stored(body).ok().map(|e| (e, false)).or_else(|| {
-                // Names hold several ranges without brackets around them.
-                let e = parse_stored(&format!("({body})")).ok()?;
-                Some((e, true))
-            })
-        };
+        let read = read_stored(text);
         let Some((mut e, inner)) = read else {
             // Where it names other workbooks, it need not be read.
             let low = text.to_lowercase();
@@ -993,7 +1004,8 @@ impl Work<'_, '_> {
         let text = self.book.pkg.read_text(&part)?;
         let defined = defined(&text).map_err(|e| format!("the part {part} cannot be read: {e}"))?;
         // Names that name what is gone are gone, and so on.
-        loop {
+        let mut more: Vec<String> = Vec::new();
+        {
             let names = Names {
                 sheets: &sheets,
                 to: &to,
@@ -1005,18 +1017,27 @@ impl Work<'_, '_> {
                 unread: Cell::new(0),
                 texts: Cell::new(0),
             };
-            let mut more: Vec<String> = Vec::new();
             for d in defined.iter().filter(|d| d.scope.is_none()) {
-                let low = d.name.to_lowercase();
                 names.text(&d.refers);
-                if names.broke.get() && !lost.contains(&low) {
-                    more.push(low);
+                if names.broke.get() {
+                    more.push(d.name.to_lowercase());
                 }
             }
-            if more.is_empty() {
-                break;
+        }
+        if !more.is_empty() {
+            let mut by: HashMap<String, Vec<&Defined>> = HashMap::new();
+            for d in defined.iter().filter(|d| d.scope.is_none()) {
+                for n in named_in(&d.refers) {
+                    by.entry(n).or_default().push(d);
+                }
             }
-            lost.extend(more);
+            while let Some(low) = more.pop() {
+                if let Some(all) = by.get(&low) {
+                    let all = all.iter().map(|d| d.name.to_lowercase());
+                    more.extend(all.filter(|n| *n != low && !lost.contains(n)));
+                }
+                lost.insert(low);
+            }
         }
         let names = |i: Option<usize>| Names {
             sheets: &sheets,
@@ -1263,14 +1284,14 @@ impl Work<'_, '_> {
             .chain(self.book.tables.iter().map(|t| &t.name))
             .map(|n| n.to_lowercase())
             .collect();
-        let mut next = 0u32;
+        let mut ids = patch::Ids::default();
         for t in &self.book.tables {
             let text = self.book.pkg.read_text(&t.part)?;
             let mut r = Reader::new(&text);
             while let Ok(Some((token, _))) = r.next_token() {
                 if let Token::Start { attrs, .. } = token {
-                    let id = attr(attrs, "id").and_then(|v| v.parse::<u32>().ok());
-                    next = next.max(id.unwrap_or(0));
+                    let id = attr(attrs, "id").and_then(|v| v.trim().parse::<u32>().ok());
+                    id.into_iter().for_each(|id| ids.keep(id));
                     break;
                 }
             }
@@ -1296,14 +1317,14 @@ impl Work<'_, '_> {
                         break name;
                     }
                 };
-                next = next.saturating_add(1);
+                let id = ids.next(i32::MAX as u32);
                 let text = self.book.pkg.read_text(part)?;
                 let new = patch::set_attributes(
                     &text,
                     0,
                     "table",
                     &[
-                        ("id", &next.to_string()),
+                        ("id", &id.to_string()),
                         ("name", &name),
                         ("displayName", &name),
                     ],
@@ -1510,7 +1531,8 @@ impl Work<'_, '_> {
         let mut new: Vec<(Span<usize>, String)> = Vec::new();
         let mut view: Vec<(Span<usize>, String, String, bool)> = Vec::new();
         let mut r = Reader::new(text);
-        let (mut top, mut next_id) = (0u32, 0u32);
+        let mut top = 0u32;
+        let mut ids = patch::Ids::default();
         let mut prefix = String::new();
         while let Some((t, span)) = r.next_token().map_err(bad)? {
             let Token::Start { name, attrs, empty } = t else {
@@ -1522,7 +1544,7 @@ impl Work<'_, '_> {
                 "sheet" if depth == 2 => {
                     sheet_tags.push((name.to_owned(), attrs.to_owned()));
                     let id = attr(attrs, "sheetId").and_then(|v| v.trim().parse::<u32>().ok());
-                    next_id = next_id.max(id.unwrap_or(0));
+                    id.into_iter().for_each(|id| ids.keep(id));
                 }
                 "workbookView" if depth == 2 => {
                     view.push((span, name.to_owned(), attrs.to_owned(), empty));
@@ -1561,7 +1583,8 @@ impl Work<'_, '_> {
             list.push_str(&format!("<{tag} name=\"{}\"", escape_attr(&e.name)));
             let own = e.from.is_some() && !e.copy;
             if !own {
-                next_id = next_id.saturating_add(1);
+                // Excel knows no higher ones.
+                let next_id = ids.next(65_534);
                 list.push_str(&format!(" sheetId=\"{next_id}\""));
             }
             if e.state != "visible" {
@@ -1648,7 +1671,7 @@ impl Work<'_, '_> {
                 let here = d.scope == Some(from);
                 let double = || {
                     let mut all = defined.iter().filter(|o| o.scope == Some(from));
-                    all.any(|o| o.name.eq_ignore_ascii_case(&d.name))
+                    all.any(|o| crate::formula::value::same_name(&o.name, &d.name))
                 };
                 // A name of the workbook for cells of the sheet gets one of
                 // the same name on the copy for the cells there.

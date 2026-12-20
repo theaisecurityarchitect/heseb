@@ -781,7 +781,7 @@ impl Work<'_, '_> {
             let hit = si.is_some_and(|si| {
                 names
                     .keys()
-                    .any(|k| k.0 == si && k.1.eq_ignore_ascii_case(&name))
+                    .any(|k| k.0 == si && crate::formula::value::same_name(k.1, &name))
             });
             if hit {
                 Change::gone()
@@ -998,13 +998,13 @@ impl Work<'_, '_> {
             .map(|t| t.name.to_lowercase())
             .chain(self.book.names.iter().map(|n| n.name.to_lowercase()))
             .collect();
-        let mut id = 0u32;
+        let mut ids = patch::Ids::default();
         for t in self.book.tables.clone() {
             let text = self.book.pkg.read_text(&t.part)?;
             let root =
                 tops(&text).map_err(|e| format!("the part {} cannot be read: {e}", t.part))?;
             let own = attr(root.attrs, "id").and_then(|v| v.trim().parse::<u32>().ok());
-            id = id.max(own.unwrap_or(0));
+            own.into_iter().for_each(|id| ids.keep(id));
         }
         let mut links = Vec::new();
         for (i, t) in ask.tables.iter().enumerate() {
@@ -1167,7 +1167,7 @@ impl Work<'_, '_> {
             if !self.problems.is_empty() {
                 continue;
             }
-            id += 1;
+            let id = ids.next(i32::MAX as u32);
             let part = self.table_part(&name, id, r, t, style.as_deref(), &columns, &totals)?;
             links.push((format!("{RELATION}/table"), part.clone(), false));
             self.book.tables.push(crate::book::BookTable {

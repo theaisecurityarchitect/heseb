@@ -269,7 +269,7 @@ impl Builder<'_> {
         let tables = &self.sheets[si].tables;
         let found = tables
             .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(table.trim()));
+            .position(|t| crate::formula::value::same_name(&t.name, table.trim()));
         let Some(ti) = found else {
             let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
             let hint =

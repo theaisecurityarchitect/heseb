@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range, quote_sheet};
 use crate::book::relationships;
 use crate::build::{
-    ChartRange, Content, DEGREE, Dash, FilterOp, FilterRule, FilterValue, PivotLabel, PivotLine,
-    PivotLineKind, Plan, PlanChart, PlanPivot, PlanSeries, PlanShape, PlanSheet, PlanTable,
-    PlanTheme,
+    Against, ChartRange, Content, DEGREE, Dash, FilterOp, FilterRule, FilterValue, PivotLabel,
+    PivotLine, PivotLineKind, Plan, PlanChart, PlanPivot, PlanSeries, PlanShape, PlanSheet,
+    PlanTable, PlanTheme,
 };
 use crate::caches::{Caches, Cells, Shown};
 use crate::edit::patch::{cell_text, number_text};
 use crate::formula::Value;
+use crate::formula::functions::pivot::Label;
 use crate::model::{ChartKind, Labels, LineEnd, Stacking};
 use crate::package::{Package, PackageLimits};
 use crate::steps::Steps;
@@ -787,6 +788,87 @@ fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
     Ok(xml)
 }
 
+/// The values of a pivot table that are shown as something else than their
+/// number.
+fn shown_as(p: &PlanPivot, xml: &str) -> Result<String, String> {
+    use crate::model::PivotShow as S;
+    let lost = || "a pivot table was written in an unknown form".to_owned();
+    let mut parts = xml.split("<dataField ");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for (part, v) in parts.zip(&p.values) {
+        out.push_str("<dataField ");
+        let Some(show) = &v.show else {
+            out.push_str(part);
+            continue;
+        };
+        let (attrs, rest) = part.split_once("/>").ok_or_else(lost)?;
+        // The names of the first ones are from 2007, those of the others
+        // from 2010.
+        let (old, new) = match show.kind {
+            S::PercentOfTotal => ("percentOfTotal", ""),
+            S::PercentOfRow => ("percentOfRow", ""),
+            S::PercentOfColumn => ("percentOfCol", ""),
+            S::PercentOf => ("percent", ""),
+            S::Difference => ("difference", ""),
+            S::PercentDifference => ("percentDiff", ""),
+            S::RunningTotal => ("runTotal", ""),
+            S::Index => ("index", ""),
+            S::PercentOfParentRow => ("", "percentOfParentRow"),
+            S::PercentOfParentColumn => ("", "percentOfParentCol"),
+            S::PercentOfParent => ("", "percentOfParent"),
+            S::RunningPercent => ("", "percentOfRunningTotal"),
+            S::RankSmallest => ("", "rankAscending"),
+            S::RankLargest => ("", "rankDescending"),
+        };
+        let item = match &show.against {
+            Against::Previous => 1_048_828,
+            Against::Next => 1_048_829,
+            Against::Labels(all) => {
+                // Its place among the labels in the order shown.
+                let shape = p.shape.as_ref();
+                let labels = shape.and_then(|s| s.labels.iter().find(|l| Some(l.0) == show.along));
+                let label = |l: &PivotLabel| match &l.content {
+                    Content::Number(n) => Label::of(&Value::Num(*n)),
+                    Content::Text(t) => Label::of(&Value::text(t)),
+                    Content::Bool(b) => Label::Bool(*b),
+                    Content::Error(e) => Label::Error(*e),
+                    _ => Label::Blank,
+                };
+                let at = labels.and_then(|l| l.1.iter().position(|l| all.contains(&label(l))));
+                at.ok_or("a pivot table compares with a label it was not filled with")?
+            }
+        };
+        let compares = matches!(
+            show.kind,
+            S::PercentOf | S::Difference | S::PercentDifference
+        );
+        let mut attrs = attrs
+            .replace(" baseField=\"0\"", "")
+            .replace(" baseItem=\"0\"", "");
+        if !old.is_empty() {
+            attrs.push_str(&format!(" showDataAs=\"{old}\""));
+        }
+        let field = show.along.unwrap_or(0);
+        let item = if compares { item } else { 0 };
+        attrs.push_str(&format!(" baseField=\"{field}\" baseItem=\"{item}\""));
+        // The number format comes last.
+        if let Some(at) = attrs.find(" numFmtId=") {
+            let end = at + attrs[at + 11..].find('"').ok_or_else(lost)? + 12;
+            let format = attrs[at..end].to_owned();
+            attrs.replace_range(at..end, "");
+            attrs.push_str(&format);
+        }
+        out.push_str(&attrs);
+        if new.is_empty() {
+            out.push_str("/>");
+        } else {
+            out.push_str(&format!("><extLst><ext uri=\"{{E15A36E0-9728-4e99-A89B-3F7291B0FE68}}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:dataField pivotShowAs=\"{new}\"/></ext></extLst></dataField>"));
+        }
+        out.push_str(rest);
+    }
+    Ok(out)
+}
+
 /// The lines of a pivot table as a list.
 fn pivot_lines(name: &str, lines: &[PivotLine], values: usize) -> String {
     let item = |v: usize| match v {
@@ -1092,7 +1174,8 @@ pub(super) fn finish(
         || super::newer::any(plan);
     let own_name = |i: usize, p: &PlanPivot| p.name != format!("PivotTable{}", i + 1);
     let mut all = plan.sheets.iter().flat_map(|s| &s.pivots).enumerate();
-    let pivots = all.any(|(i, p)| p.body.is_some() || own_name(i, p));
+    let shown = |p: &PlanPivot| p.values.iter().any(|v| v.show.is_some());
+    let pivots = all.any(|(i, p)| p.body.is_some() || own_name(i, p) || shown(p));
     let comments = super::comments::any(plan);
     let marks = plan.sheets.iter().any(has_marks);
     let more = plan.theme.is_set() || splits || tables || charts || shapes || shades.any();
@@ -1166,6 +1249,34 @@ pub(super) fn finish(
                 .ok()
                 .flatten()
                 .ok_or("a pivot table was written in an unknown form")?;
+            pkg.write(&part, xml.into_bytes());
+        }
+        if p.values.iter().any(|v| v.show.is_some()) {
+            let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
+            let mut xml = shown_as(p, &pkg.read_text(&part)?)?;
+            if xml.contains("<x14:dataField ") {
+                // Excel reads what is from 2010 only in tables of that time.
+                let set = [("updatedVersion", "4"), ("createdVersion", "4")];
+                let new = crate::edit::patch::set_attributes(&xml, 0, "pivotTableDefinition", &set);
+                xml = new
+                    .ok()
+                    .flatten()
+                    .ok_or("a pivot table was written in an unknown form")?;
+                let mut all = relationships(&mut pkg, &part)?.into_iter();
+                if let Some((_, _, source)) =
+                    all.find(|(_, kind, _)| kind.ends_with("/pivotCacheDefinition"))
+                {
+                    let set = [("createdVersion", "4"), ("refreshedVersion", "4")];
+                    let text = pkg.read_text(&source)?;
+                    let new =
+                        crate::edit::patch::set_attributes(&text, 0, "pivotCacheDefinition", &set);
+                    let new = new
+                        .ok()
+                        .flatten()
+                        .ok_or("the source of a pivot table was written in an unknown form")?;
+                    pkg.write(&source, new.into_bytes());
+                }
+            }
             pkg.write(&part, xml.into_bytes());
         }
         if let Some(body) = p.body {

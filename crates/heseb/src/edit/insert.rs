@@ -548,7 +548,12 @@ fn moved_boxes(
         "Anchor" if at.parent == "ClientData" => Change::text(at.text.and_then(|t| {
             let mut n: Vec<i64> = t
                 .split(',')
-                .map(|w| w.trim().parse().ok())
+                .map(|w| {
+                    w.trim()
+                        .parse()
+                        .ok()
+                        .filter(|n: &i64| n.unsigned_abs() < 1 << 40)
+                })
                 .collect::<Option<_>>()?;
             let first = u32::try_from(*n.get(2)?).ok()?;
             let of = row.unwrap_or(first);

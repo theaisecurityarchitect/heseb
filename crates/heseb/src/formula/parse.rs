@@ -480,7 +480,10 @@ struct Settle<'a> {
 
 impl Settle<'_> {
     fn bound(&self, n: &str) -> Option<&String> {
-        self.scope.iter().rev().find(|s| s.eq_ignore_ascii_case(n))
+        self.scope
+            .iter()
+            .rev()
+            .find(|s| crate::formula::value::same_name(s, n))
     }
 
     /// `want` says that a function may be meant by its name alone.

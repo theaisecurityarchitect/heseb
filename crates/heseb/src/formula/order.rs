@@ -9,6 +9,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 use super::value::{Value, plain_letters, same_start};
 
@@ -68,7 +69,10 @@ pub fn check_texts(a: &str, b: &str, order: Ordering, asked: Asked) -> u64 {
         if mac != Some(order) {
             note();
         }
-        return seen / 4;
+        return match a.is_ascii() && b.is_ascii() {
+            true => seen / 4,
+            false => seen * 3,
+        };
     }
     // Only upper and lower case may be what differs first.
     let (mut x, mut y) = (a.chars(), b.chars());
@@ -308,7 +312,25 @@ const DESCRIBED: &str = " !\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
 
 /// The place of a sign in the order that is described, if it is named there.
 pub fn described(c: char) -> Option<u32> {
-    DESCRIBED.chars().position(|s| s == c).map(|i| i as u32)
+    let at = c.is_ascii().then(|| DESCRIBED.find(c)).flatten()?;
+    Some(at as u32)
+}
+
+/// The place of a sign in the order of Excel for the Mac, if it is known.
+fn sign(c: char) -> Option<u32> {
+    // By character, one more than the place, so that none of them is looked
+    // for in a long text.
+    static PLACES: OnceLock<Vec<u8>> = OnceLock::new();
+    let places = PLACES.get_or_init(|| {
+        let most = SIGNS.chars().max().map_or(0, |c| c as usize);
+        let mut places = vec![0; most + 1];
+        for (i, c) in SIGNS.chars().enumerate() {
+            places[c as usize] = i as u8 + 1;
+        }
+        places
+    });
+    let place = *places.get(c as usize)?;
+    place.checked_sub(1).map(u32::from)
 }
 
 const DIGITS: u32 = 1000;
@@ -330,8 +352,8 @@ fn place(c: char) -> u32 {
         'а'..='я' => CYRILLIC + at - 0x430,
         'ё' => CYRILLIC + 5,
         '가'..='힣' => HANGUL + at,
-        _ => match SIGNS.chars().position(|s| s == c) {
-            Some(i) => i as u32,
+        _ => match sign(c) {
+            Some(i) => i,
             None if at >= 0x590 && c.is_alphabetic() && !is_mark(c) => FOREIGN + at,
             None => OTHER + at,
         },

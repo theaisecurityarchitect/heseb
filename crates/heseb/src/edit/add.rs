@@ -184,7 +184,7 @@ impl Work<'_, '_> {
         for (name, spec) in &mut edit.names {
             if let EditCellSpec::Full(c) = spec {
                 let def = self.book.names.iter();
-                let def = def.filter(|n| n.name.eq_ignore_ascii_case(name.trim()));
+                let def = def.filter(|n| crate::formula::value::same_name(&n.name, name.trim()));
                 let at = def.min_by_key(|n| n.scope.is_some());
                 let at = at.and_then(|d| cells_meant(&self.book, d));
                 todo.push((format!("/names/{}", esc(name)), at, c));
@@ -264,7 +264,7 @@ impl Work<'_, '_> {
                 continue;
             };
             let def = self.book.names.iter();
-            let def = def.filter(|n| n.name.eq_ignore_ascii_case(name.trim()));
+            let def = def.filter(|n| crate::formula::value::same_name(&n.name, name.trim()));
             let at = def.min_by_key(|n| n.scope.is_some());
             if let Some((si, r)) = at.and_then(|d| cells_meant(&self.book, d)) {
                 // Names have moved with their cells.

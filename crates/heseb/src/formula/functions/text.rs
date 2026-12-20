@@ -207,6 +207,14 @@ fn lower(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// Excel finds a capital sigma also in the small one that ends a word, though
+/// it does not take the two small ones for the same.
+fn last_sigma(text: &str, capital: bool) {
+    if capital && text.contains('ς') {
+        order::note();
+    }
+}
+
 impl<'a> Hay<'a> {
     fn new(text: &'a str, insensitive: bool) -> Self {
         if !insensitive {
@@ -506,11 +514,13 @@ fn before_after(cx: &mut Cx, a: &[Value], before: bool) -> R<Value> {
         });
     }
     let hay = Hay::new(&text, insensitive);
+    let capital = insensitive && delims.iter().any(|d| d.contains('Σ'));
     let delims: Vec<String> = delims
         .into_iter()
         .map(|d| if insensitive { lower(&d) } else { d })
         .collect();
     let hits = cuts(cx, &hay, &delims)?;
+    last_sigma(&text, capital);
     let n = instance.unsigned_abs() as usize;
     let pos = if n <= hits.len() {
         Some(if instance > 0 {
@@ -717,7 +727,7 @@ pub const FUNCS: &[FuncDef] = &[
             let wanted: String = order::folded(&needle, false).collect();
             cx.eng.tick(text.len() as u64 / 2 + 1)?;
             let low = lower(rest);
-            if wild && signs != low
+            if wild && (signs != low || wanted != needle)
                 || rest.contains(order::is_radical)
                 || needle.contains(order::is_radical)
                 || !wild && signs.matches(&wanted).count() != low.matches(&needle).count()
@@ -1053,6 +1063,7 @@ pub const FUNCS: &[FuncDef] = &[
         };
         let split = |s: &str, ds: &[String]| -> R<Vec<String>> {
             let hay = Hay::new(s, insensitive);
+            last_sigma(s, insensitive && ds.iter().any(|d| d.contains('Σ')));
             let ds: Vec<String> = ds
                 .iter()
                 .map(|d| if insensitive { lower(d) } else { d.clone() })

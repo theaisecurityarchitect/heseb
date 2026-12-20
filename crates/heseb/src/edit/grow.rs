@@ -2838,6 +2838,7 @@ fn anchors(xml: &str, sheet: &SheetIndex) -> Result<Vec<Range>, crate::xml::XmlE
             [a, b].map(|k| {
                 attr(attrs, k)
                     .and_then(|v| v.trim().parse::<i64>().ok())
+                    .filter(|v| v.unsigned_abs() < 1 << 40)
                     .unwrap_or(0)
             })
         };
@@ -2868,7 +2869,8 @@ fn anchors(xml: &str, sheet: &SheetIndex) -> Result<Vec<Range>, crate::xml::XmlE
                     .iter()
                     .position(|k| *k == n)
                     .unwrap_or(0);
-                let v = r.text()?.trim().parse::<i64>().unwrap_or(0);
+                let v = r.text()?.trim().parse::<i64>().ok();
+                let v = v.filter(|v| v.unsigned_abs() < 1 << 40).unwrap_or(0);
                 if to {
                     t.to.get_or_insert([0; 4])[i] = v;
                 } else {

@@ -264,7 +264,7 @@ impl Work<'_, '_> {
         let mut texts: Vec<(String, String)> = Vec::new();
         for name in parts {
             let all = self.book.pkg.names();
-            let found = all.filter(|n| n.eq_ignore_ascii_case(&name));
+            let found = all.filter(|n| crate::formula::value::same_name(n, &name));
             let Some(part) = found.map(str::to_owned).next() else {
                 continue;
             };

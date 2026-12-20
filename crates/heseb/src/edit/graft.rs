@@ -1328,7 +1328,10 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
                 }
                 let old = attr(at.attrs, "priority").filter(|_| at.name == "cfRule");
                 match old.and_then(|v| v.trim().parse::<i64>().ok()) {
-                    Some(n) => Change::attr("priority", (n + before as i64).to_string()),
+                    Some(n) => {
+                        let n = n.saturating_add(before as i64).min(i64::from(i32::MAX));
+                        Change::attr("priority", n.to_string())
+                    }
                     None => Change::default(),
                 }
             });
@@ -1507,11 +1510,12 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
         }
         let ids = relate(&mut self.w.book.pkg, &part, &add)?;
         let ids: HashMap<&str, &String> = links.iter().map(|l| l.id.as_str()).zip(&ids).collect();
-        let mut next = 1u32;
+        let mut given = patch::Ids::default();
+        given.keep(1);
         patch::map_elements(&text, &mut |at| {
             let id = attr(at.attrs, "id").filter(|_| at.name == "cNvPr");
             if let Some(id) = id.and_then(|v| v.trim().parse::<u32>().ok()) {
-                next = next.max(id);
+                given.keep(id);
             }
             Change::default()
         })
@@ -1525,15 +1529,15 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
             let moved = patch::map_elements(piece, &mut |at| {
                 let mut c = Change::default();
                 if at.name == "cNvPr" {
-                    next = next.saturating_add(1);
-                    c.attrs.push(("id", next.to_string()));
+                    let id = given.next(i32::MAX as u32);
+                    c.attrs.push(("id", id.to_string()));
                     let name = attr(at.attrs, "name").unwrap_or_default();
                     if slicer && at.parent == "nvGraphicFramePr" {
                         // It is called as the slicer, whose name is its own.
                         return c;
                     }
                     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-                    c.attrs.push(("name", format!("{stem}{}", next - 1)));
+                    c.attrs.push(("name", format!("{stem}{}", id - 1)));
                 }
                 for k in ["r:id", "r:embed", "r:link"] {
                     let new = attr(at.attrs, k).and_then(|v| ids.get(&*v).copied());
@@ -1572,6 +1576,14 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
             Some((_, p)) => opened(self.w.book.pkg.read_text(p)?).map_err(bad)?,
             None => String::new(),
         };
+        let mut old_ids: HashSet<String> = HashSet::new();
+        if own_talk.is_some() {
+            patch::map_elements(&old_talk, &mut |at| {
+                old_ids.extend(attr(at.attrs, "id").map(|i| i.to_lowercase()));
+                Change::default()
+            })
+            .map_err(bad)?;
+        }
         if talk.is_some() {
             // Their numbers are there once only.
             let mut n = 0u32;
@@ -1584,7 +1596,7 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
                     Change::default()
                 })
                 .map_err(bad)?;
-                if !ids.iter().any(|i| old_talk.contains(i.as_str())) {
+                if !ids.iter().any(|i| old_ids.contains(&i.to_lowercase())) {
                     said = new;
                     notes = new_marks(&notes, &salt);
                     break;

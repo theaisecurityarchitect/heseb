@@ -621,7 +621,10 @@ impl Printer<'_> {
                 let _ = write!(out, "{}", r.area);
             }
             Expr::Name(n) => {
-                if self.dialect == Dialect::File && scopes.iter().any(|s| s.eq_ignore_ascii_case(n))
+                if self.dialect == Dialect::File
+                    && scopes
+                        .iter()
+                        .any(|s| crate::formula::value::same_name(s, n))
                 {
                     out.push_str("_xlpm.");
                 }

@@ -851,6 +851,7 @@ impl Work<'_, '_> {
             let n = || {
                 at.text
                     .and_then(|t| t.trim().parse::<i64>().ok())
+                    .filter(|v| v.unsigned_abs() < 1 << 40)
                     .unwrap_or(0)
             };
             match (at.name, place) {
@@ -859,7 +860,10 @@ impl Work<'_, '_> {
                     now.to.get_or_insert_default()[i] = n();
                 }
                 ("ext", _) if at.depth == 2 => {
-                    let get = |k| attr(at.attrs, k).and_then(|v| v.trim().parse::<i64>().ok());
+                    let get = |k| {
+                        let v = attr(at.attrs, k)?.trim().parse::<i64>().ok()?;
+                        (v.unsigned_abs() < 1 << 40).then_some(v)
+                    };
                     now.size = get("cx").zip(get("cy"));
                 }
                 ("slicer", _) => {

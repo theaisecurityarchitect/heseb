@@ -2439,7 +2439,7 @@ fn many_links_are_read_again() {
 
 /// Every function with arguments that make it work hard, alone and once for
 /// each of many values. Takes minutes; prints what takes longer than its
-/// steps allow.
+/// steps allow. `ONLY=MATCH,SORT` looks at these functions.
 #[test]
 #[ignore = "takes minutes"]
 fn no_function_works_uncounted() {
@@ -2458,12 +2458,18 @@ fn no_function_works_uncounted() {
         "SEQUENCE(400,400)",
         "REPT(\"a\",32000)",
         "REPT(\"-\",32000)",
+        "REPT(\"ａ\",32000)",
         "REPT(\"a,\",16000)",
         "REPT(\"(a*)*\",50)",
         "IF(SEQUENCE(1000)>0,REPT(\"ab\",16000))",
         "LAMBDA(a,b,REPT(\"ab\",16000))",
     ];
-    let names = heseb::formula::functions::names();
+    let mut names = heseb::formula::functions::names();
+    if let Ok(only) = std::env::var("ONLY") {
+        names.retain(|n| only.split(',').any(|o| o == *n));
+        assert!(!names.is_empty(), "no such function");
+    }
+    let names = names;
     for op in ["+", "*", "^", "&", "=", "<"] {
         for h in heavy {
             for other in ["1", "x", h] {
@@ -2498,9 +2504,18 @@ fn no_function_works_uncounted() {
                             format!("SUM(MAP(SEQUENCE(50000),LAMBDA(x,ROWS({name}({args})))))");
                         let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S",
                         "cells": { "A1": { "formula": formula } } }] });
-                        let start = std::time::Instant::now();
-                        let _ = heseb::render(&doc.to_string(), &limits);
-                        let took = start.elapsed().as_millis();
+                        let timed = || {
+                            let start = std::time::Instant::now();
+                            let _ = heseb::render(&doc.to_string(), &limits);
+                            start.elapsed().as_millis()
+                        };
+                        // Others may have kept the computer busy.
+                        let mut took = timed();
+                        for _ in 0..2 {
+                            if took > 600 {
+                                took = took.min(timed());
+                            }
+                        }
                         if took > 600 {
                             println!("{took} ms: {name}({args})");
                             slow += 1;

@@ -50,7 +50,9 @@ pub use extras::{
 };
 pub use filter::{FilterOp, FilterRule, FilterValue, PlanFilter};
 pub use newer::PlanNewChart;
-pub use pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, PlanPivotValue};
+pub use pivot::{
+    Against, PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, PlanPivotValue, PlanShow,
+};
 pub use slicers::{PlanSlicer, SlicerOf};
 
 /// The bounds a workbook has to stay within.
@@ -665,6 +667,12 @@ struct Sorting {
     learned: BTreeMap<String, Vec<Vec<Value>>>,
     /// The same after the rows were put in order by what was learned.
     found: BTreeMap<String, Vec<Vec<Value>>>,
+    /// The steps of calculation all passes took.
+    steps: [u64; 2],
+    /// When they have to end.
+    until: Option<Instant>,
+    /// The steps all passes took to add up pivot tables.
+    pivot_work: u64,
 }
 
 /// A table sorted by columns that are calculated.
@@ -1201,7 +1209,12 @@ impl Builder<'_> {
             return None;
         }
         // `N` alone is the function only where no name is called so.
-        let is_name = |n: &str| self.wb.names.keys().any(|k| k.eq_ignore_ascii_case(n));
+        let is_name = |n: &str| {
+            self.wb
+                .names
+                .keys()
+                .any(|k| crate::formula::value::same_name(k, n))
+        };
         match parse_with(body, &is_name) {
             Ok(e) => Some(e),
             Err(e) => {
@@ -1311,7 +1324,11 @@ impl Builder<'_> {
                         })
                 }
                 Some(Expr::Name(n))
-                    if self.wb.names.keys().any(|k| k.eq_ignore_ascii_case(n))
+                    if self
+                        .wb
+                        .names
+                        .keys()
+                        .any(|k| crate::formula::value::same_name(k, n))
                         || self.eng.name(n, si as u32).is_some() =>
                 {
                     Some(n.clone())
@@ -2734,7 +2751,7 @@ impl Builder<'_> {
             };
             let here = match &r.sheet {
                 None => true,
-                Some(SheetRef::One(s)) => s.eq_ignore_ascii_case(sheet),
+                Some(SheetRef::One(s)) => crate::formula::value::same_name(s, sheet),
                 Some(SheetRef::Span(..)) => false,
             };
             let a = &mut r.area.range;
@@ -2954,11 +2971,14 @@ impl Builder<'_> {
                 let mut n = self.tables;
                 loop {
                     let candidate = format!("Table{n}");
-                    let free = !wb.names.keys().any(|k| k.eq_ignore_ascii_case(&candidate))
+                    let free = !wb
+                        .names
+                        .keys()
+                        .any(|k| crate::formula::value::same_name(k, &candidate))
                         && !wb.sheets.iter().flat_map(|s| &s.tables).any(|o| {
                             o.name
                                 .as_deref()
-                                .is_some_and(|x| x.eq_ignore_ascii_case(&candidate))
+                                .is_some_and(|x| crate::formula::value::same_name(x, &candidate))
                         });
                     if free && self.taken_names.insert(candidate.to_lowercase()) {
                         break candidate;
@@ -3735,7 +3755,11 @@ impl Builder<'_> {
         }
         self.eng.max_steps = self.limits.calc_steps;
         self.eng.max_filled = self.limits.cells as usize;
-        self.eng.deadline = self.limits.calc_time.map(|d| Instant::now() + d);
+        // All passes share what there is.
+        let until = || self.limits.calc_time.map(|d| Instant::now() + d);
+        self.sorting.until = self.sorting.until.or_else(until);
+        self.eng.deadline = self.sorting.until;
+        self.eng.spend(self.sorting.steps);
         for (si, s) in self.sheets.iter().enumerate() {
             let rows = s.rows.iter().filter(|(_, r)| r.hidden);
             self.eng.sheets[si].hidden_rows = rows.map(|(r, _)| (*r, false)).collect();
@@ -3777,6 +3801,7 @@ impl Builder<'_> {
 
         self.end_pivots();
         self.learn_order();
+        self.sorting.steps = self.eng.spent();
 
         // Results.
         let mut left_out = 0u64;

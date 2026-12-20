@@ -1092,6 +1092,26 @@ keyword! {
 }
 
 keyword! {
+    /// What is shown instead of the number itself.
+    pub enum PivotShow {
+        PercentOfTotal = "percent-of-total",
+        PercentOfRow = "percent-of-row",
+        PercentOfColumn = "percent-of-column",
+        PercentOfParentRow = "percent-of-parent-row",
+        PercentOfParentColumn = "percent-of-parent-column",
+        PercentOfParent = "percent-of-parent",
+        PercentOf = "percent-of",
+        Difference = "difference",
+        PercentDifference = "percent-difference",
+        RunningTotal = "running-total",
+        RunningPercent = "running-percent",
+        RankSmallest = "rank-smallest",
+        RankLargest = "rank-largest",
+        Index = "index",
+    }
+}
+
+keyword! {
     /// How a pivot table lays out its row fields.
     pub enum PivotLayout { Compact = "compact", Outline = "outline", Tabular = "tabular" }
 }
@@ -1107,6 +1127,12 @@ object! {
         pub name: Option<String>,
         /// The number format, as for a cell.
         pub format: Option<String>,
+        /// What is shown instead of the number itself: "percent-of-total", "percent-of-row", "percent-of-column", "percent-of-parent-row", "percent-of-parent-column", "index", or along a field "percent-of-parent", "running-total", "running-percent", "rank-smallest", "rank-largest", "difference", "percent-difference", "percent-of".
+        pub show_as: Option<PivotShow>,
+        /// For "show_as": the field in "rows" or "columns" along which it is counted. Needed if there are several.
+        pub along: Option<String>,
+        /// For "difference", "percent-difference" and "percent-of": the label compared with, or "previous" (by default) or "next".
+        pub from: Option<Value>,
     }
     required(field)
 }

@@ -372,6 +372,9 @@ pub struct Engine {
     pub circles: Vec<Circle>,
     /// Steps taken.
     steps: Cell<u64>,
+    /// The steps taken to find what reads some cells. They have a budget of
+    /// their own, so that this is known also after a long calculation.
+    asked: Cell<u64>,
     /// The most steps allowed.
     pub max_steps: u64,
     /// When the calculation must be over.
@@ -838,6 +841,17 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// What was spent so far, to go on with in another engine.
+    pub fn spent(&self) -> [u64; 2] {
+        [self.steps.get(), self.asked.get()]
+    }
+
+    /// Goes on with what another engine spent.
+    pub fn spend(&self, [steps, asked]: [u64; 2]) {
+        self.steps.set(steps);
+        self.asked.set(asked);
     }
 
     /// The steps taken so far.
@@ -1521,8 +1535,14 @@ impl Engine {
     /// Every formula that reads any of these cells, directly or through
     /// other formulas, in rising order. In doubt a formula is among them.
     pub fn readers_of(&self, cells: &[(u32, Range)]) -> Vec<u32> {
-        let all = || (0..self.formulas.len() as u32).collect();
-        self.steps.set(0);
+        let steps = self.steps.replace(self.asked.get());
+        let found = self.find_readers(cells);
+        self.asked.set(self.steps.replace(steps));
+        found.unwrap_or_else(|| (0..self.formulas.len() as u32).collect())
+    }
+
+    /// `None` if there is too much to look at.
+    fn find_readers(&self, cells: &[(u32, Range)]) -> Option<Vec<u32>> {
         let mut found: Vec<bool> = vec![false; self.formulas.len()];
         let mut todo: Vec<u32> = Vec::new();
         let mut areas = Vec::new();
@@ -1539,7 +1559,7 @@ impl Engine {
                     .any(|(s, r)| *s == a.sheet && r.overlaps(&a.range))
             };
             if self.tick((areas.len() * cells.len()) as u64).is_err() {
-                return all();
+                return None;
             }
             if !known || cx.wanders(&fm.expr) || areas.iter().any(reads) {
                 found[i] = true;
@@ -1581,7 +1601,7 @@ impl Engine {
                 while node > 0 {
                     if let Some(here) = tree.get_mut(&(fm.sheet, node)) {
                         if self.tick(here.len() as u64).is_err() {
-                            return all();
+                            return None;
                         }
                         // Whoever is found is not looked for again.
                         here.retain(|&(c1, c2, r)| {
@@ -1596,13 +1616,12 @@ impl Engine {
                     node /= 2;
                 }
                 if self.tick(1).is_err() {
-                    return all();
+                    return None;
                 }
             }
         }
-        (0..self.formulas.len() as u32)
-            .filter(|i| found[*i as usize])
-            .collect()
+        let all = 0..self.formulas.len() as u32;
+        Some(all.filter(|i| found[*i as usize]).collect())
     }
 
     /// The formulas a formula names outright.

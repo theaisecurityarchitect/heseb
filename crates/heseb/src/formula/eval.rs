@@ -169,7 +169,7 @@ impl<'e> Cx<'e> {
             .scope
             .iter()
             .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(n))
+            .find(|(k, _)| crate::formula::value::same_name(k, n))
         {
             return Ok(v.clone());
         }
@@ -1299,7 +1299,7 @@ impl<'e> Cx<'e> {
                 Expr::Name(n) => self
                     .scope
                     .iter()
-                    .rposition(|(k, _)| k.eq_ignore_ascii_case(n))
+                    .rposition(|(k, _)| crate::formula::value::same_name(k, n))
                     .and_then(|i| self.scope.get(i + 1))
                     .is_some_and(|(k, _)| k == LEFT_OUT),
                 _ => false,

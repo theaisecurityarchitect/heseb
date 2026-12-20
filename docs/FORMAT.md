@@ -794,10 +794,36 @@ Excel.
 | `at` | The cell of the top left corner. Filter fields stand there, and the table two rows below them. |
 | `rows`, `columns`, `filters` | The fields down the side, across the top, and those that filter the whole table, by their headers. A field stands in one place. |
 | `filter` | The labels that count, by field: `{ "Region": { "only": ["East", "West"] } }`. `null` stands for empty cells. |
-| `values` | The fields summed up: a header, or `{ "field", "function", "name", "format" }`. The functions are `sum`, `count`, `average`, `max`, `min`, `product`, `count-numbers`, `stdev`, `stdevp`, `var`, `varp`. |
+| `values` | The fields summed up: a header, or `{ "field", "function", "name", "format", "show_as" }`. The functions are `sum`, `count`, `average`, `max`, `min`, `product`, `count-numbers`, `stdev`, `stdevp`, `var`, `varp`. |
 | `style` | `light1` to `light28`, `medium1` to `medium28`, `dark1` to `dark28`, or `none`. |
 | `layout` | `compact`, `outline` or `tabular`. |
 | `row_totals`, `column_totals` | Whether each row and each column ends with a total. |
+
+With `show_as` a value shows something else than its number, such as its part
+of the whole:
+
+```json
+"values": [
+  { "field": "Amount", "name": "Total" },
+  { "field": "Amount", "name": "Part", "show_as": "percent-of-total" },
+  { "field": "Amount", "name": "Change", "show_as": "percent-difference", "along": "Year", "from": "previous" }
+]
+```
+
+| `show_as` | What is shown |
+| --- | --- |
+| `percent-of-total`, `percent-of-row`, `percent-of-column` | The part of the grand total, or of the total of the row or the column. |
+| `percent-of-parent-row`, `percent-of-parent-column` | The part of the group around it. |
+| `percent-of-parent` | The part of the group of the field `along`. |
+| `difference`, `percent-difference`, `percent-of` | How it compares with another label of the field `along`: `from` is the label, or `previous`, which holds if it is left out, or `next`. |
+| `running-total`, `running-percent` | What has come together up to this label of `along`, as a number or as a part. |
+| `rank-smallest`, `rank-largest` | The place among the labels of `along`. |
+| `index` | The weight of the cell: cell × grand total ÷ (total of the row × total of the column). |
+
+`along` is a field in `rows` or `columns`, and may be left out if there is
+only one. Parts have the format `0.00%` unless `format` says otherwise. Places
+that have nothing to compare with stay empty, as in Excel. What
+`GETPIVOTDATA` gives for such a value is left to Excel.
 
 Heseb works out the numbers and puts them into the cells, so that programs
 that do not calculate pivot tables show them too. **Excel works them out again

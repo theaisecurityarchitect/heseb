@@ -5,7 +5,7 @@
 //! takes its place.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::color::ThemeColor;
 use crate::package::Package;
@@ -19,6 +19,8 @@ struct Stand {
     plain: BTreeSet<u32>,
     /// What stands for a shade.
     shades: Vec<(u32, ThemeColor, i32)>,
+    /// The same the other way round.
+    by: HashMap<(ThemeColor, i32), u32>,
     /// The colours that cannot stand for one.
     taken: BTreeSet<u32>,
 }
@@ -60,7 +62,7 @@ pub(super) fn plain(rgb: u32) -> u32 {
 /// The colour that stands for a shade.
 pub(super) fn shade(theme: ThemeColor, share: i32) -> u32 {
     STAND.with_borrow_mut(|s| {
-        if let Some((n, ..)) = s.shades.iter().find(|(_, t, a)| (*t, *a) == (theme, share)) {
+        if let Some(n) = s.by.get(&(theme, share)) {
             return *n;
         }
         let mut n = s.shades.last().map_or(FIRST, |(n, ..)| n + 1);
@@ -68,6 +70,7 @@ pub(super) fn shade(theme: ThemeColor, share: i32) -> u32 {
             n += 1;
         }
         s.shades.push((n, theme, share));
+        s.by.insert((theme, share), n);
         n
     })
 }
