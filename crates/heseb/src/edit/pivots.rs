@@ -19,7 +19,7 @@ use crate::decode::Cx;
 use crate::files::Files;
 use crate::formula::Value;
 use crate::formula::parse::parse;
-use crate::model::{Pivot, PivotFunction, Sheet, Slicer, Workbook};
+use crate::model::{Pivot, PivotFunction, Sheet, Slicer, Timeline, Workbook};
 use crate::numfmt;
 use crate::package::{Package, PackageLimits};
 use crate::style::StyleProps;
@@ -28,7 +28,7 @@ use crate::xml::{XmlError, attr, attr_local, escape_attr};
 /// The pivot tables and slicers to add, by the sheet that gets them.
 #[derive(Default, Clone)]
 pub(super) struct Asked {
-    sheets: BTreeMap<String, (Vec<Pivot>, Vec<Slicer>)>,
+    sheets: BTreeMap<String, (Vec<Pivot>, Vec<Slicer>, Vec<Timeline>)>,
     lang: Option<String>,
     region: Option<String>,
     currency: Option<String>,
@@ -46,19 +46,25 @@ impl Asked {
             ..Self::default()
         };
         edit.add.retain(|name, a| {
-            if a.pivots.is_empty() && a.slicers.is_empty() {
+            if a.pivots.is_empty() && a.slicers.is_empty() && a.timelines.is_empty() {
                 return true;
             }
             let pivots = std::mem::take(&mut a.pivots);
             let slicers = std::mem::take(&mut a.slicers);
-            out.sheets.insert(name.clone(), (pivots, slicers));
+            let timelines = std::mem::take(&mut a.timelines);
+            out.sheets
+                .insert(name.clone(), (pivots, slicers, timelines));
             *a != super::EditAdd::default()
         });
         out
     }
 
     /// The slicers of copied sheets, which are made anew for the copies.
-    pub(super) fn copies(edit: &Edit, all: Vec<(String, Slicer)>) -> Self {
+    pub(super) fn copies(
+        edit: &Edit,
+        all: Vec<(String, Slicer)>,
+        timed: Vec<(String, Timeline)>,
+    ) -> Self {
         let mut out = Self::of(&mut Edit {
             lang: edit.lang.clone(),
             region: edit.region.clone(),
@@ -72,27 +78,49 @@ impl Asked {
                 out.sheets.entry(sheet).or_default().1.push(s);
             }
         }
+        for (sheet, t) in timed {
+            let gone = edit.remove.get(&sheet).map(|r| &r.timelines);
+            if gone != Some(&super::Which::All) {
+                out.sheets.entry(sheet).or_default().2.push(t);
+            }
+        }
         out
     }
 
     /// Each of them by itself.
     pub(super) fn singly(&self) -> Vec<Self> {
-        let each = self.sheets.iter();
-        let each = each.flat_map(|(n, (_, l))| l.iter().map(move |s| (n, s)));
-        each.map(|(name, s)| Self {
-            sheets: BTreeMap::from([(name.clone(), (Vec::new(), vec![s.clone()]))]),
-            ..self.clone()
-        })
-        .collect()
+        let mut out = Vec::new();
+        for (name, (_, slicers, timelines)) in &self.sheets {
+            for s in slicers {
+                out.push(Self {
+                    sheets: BTreeMap::from([(
+                        name.clone(),
+                        (Vec::new(), vec![s.clone()], Vec::new()),
+                    )]),
+                    ..self.clone()
+                });
+            }
+            for t in timelines {
+                out.push(Self {
+                    sheets: BTreeMap::from([(
+                        name.clone(),
+                        (Vec::new(), Vec::new(), vec![t.clone()]),
+                    )]),
+                    ..self.clone()
+                });
+            }
+        }
+        out
     }
 
     /// What its slicers are for, for a message.
     pub(super) fn named(&self) -> String {
-        let all = self
-            .sheets
-            .iter()
-            .flat_map(|(n, (_, l))| l.iter().map(move |s| (n, s)));
-        let all = all.map(|(n, s)| format!("\"{}\" on \"{n}\"", s.column));
+        let all = self.sheets.iter().flat_map(|(n, (_, l, t))| {
+            (l.iter().map(|s| &s.column))
+                .chain(t.iter().map(|t| &t.column))
+                .map(move |c| (n, c))
+        });
+        let all = all.map(|(n, c)| format!("\"{c}\" on \"{n}\""));
         all.collect::<Vec<_>>().join(", ")
     }
 
@@ -221,13 +249,15 @@ impl Work<'_, '_> {
         Ok(out)
     }
 
-    /// The names of the slicers, in small letters.
+    /// The names of the slicers and timelines, in small letters.
     fn old_names(&mut self) -> Result<HashSet<String>, String> {
         let mut out = HashSet::new();
         let parts: Vec<String> = self.book.sheets.iter().map(|s| s.part.clone()).collect();
         for part in parts {
-            for (_, name, _) in listed(&mut self.book.pkg, &part, "/slicer")? {
-                out.insert(name.to_lowercase());
+            for kind in ["/slicer", "/timeline"] {
+                for (_, name, _) in listed(&mut self.book.pkg, &part, kind)? {
+                    out.insert(name.to_lowercase());
+                }
             }
         }
         Ok(out)
@@ -310,7 +340,7 @@ impl Work<'_, '_> {
             })
             .collect();
         let mut near = Vec::new();
-        for (name, (pivots, slicers)) in &asked.sheets {
+        for (name, (pivots, slicers, timelines)) in &asked.sheets {
             let path = format!("/add/{}", esc(name));
             let Some(si) = self.sheet_named(name, &path) else {
                 continue;
@@ -318,8 +348,13 @@ impl Work<'_, '_> {
             let s = &mut wb.sheets[si];
             s.pivots.extend(pivots.iter().cloned());
             s.slicers.extend(slicers.iter().cloned());
-            for l in slicers {
-                let at = l.at.as_deref().and_then(|a| CellRef::parse(a.trim()));
+            s.timelines.extend(timelines.iter().cloned());
+            let places = slicers
+                .iter()
+                .map(|l| &l.at)
+                .chain(timelines.iter().map(|t| &t.at));
+            for at in places {
+                let at = at.as_deref().and_then(|a| CellRef::parse(a.trim()));
                 let at = at.unwrap_or(CellRef::new(0, 0));
                 near.push((si, at.row, at.col));
             }
@@ -341,6 +376,9 @@ impl Work<'_, '_> {
             .map(|p| (p.name.trim().to_lowercase(), p.name.clone()));
         host.pivots = names_of.collect();
         host.ready = self.old_slicers(&wb, &pivots, &tabs, looks)?;
+        let timed = self.old_timelines(&wb, &pivots, &tabs, looks)?;
+        host.ready_timed = timed.ready;
+        host.caches.extend(timed.together);
         if !self.problems.is_empty() {
             return Ok(None);
         }
@@ -523,10 +561,16 @@ impl Work<'_, '_> {
                 }
             }
         }
-        // Slicers may name columns that stand nowhere in the table.
+        // Slicers and timelines may name columns that stand nowhere in the
+        // table.
         if from_1904 {
-            let named = wb.sheets.iter().flat_map(|s| &s.slicers);
-            let named: HashSet<String> = named.map(|l| l.column.trim().to_lowercase()).collect();
+            let named = (wb.sheets.iter().flat_map(|s| &s.slicers).map(|l| &l.column)).chain(
+                wb.sheets
+                    .iter()
+                    .flat_map(|s| &s.timelines)
+                    .map(|t| &t.column),
+            );
+            let named: HashSet<String> = named.map(|c| c.trim().to_lowercase()).collect();
             for (&sheet, ranges) in &wanted {
                 let Some(index) = &self.sheets[sheet] else {
                     continue;
@@ -801,10 +845,17 @@ impl Work<'_, '_> {
             tabs,
             tables: Vec::new(),
             done: (made.plan.sheets.iter().flat_map(|s| &s.slicers))
-                .filter(|l| matches!(l.of, SlicerOf::Old { .. }))
+                .filter(|l| {
+                    matches!(
+                        l.of,
+                        SlicerOf::Old { .. } | SlicerOf::Timeline { old: Some(_), .. }
+                    )
+                })
                 .map(|l| l.cache.clone())
                 .collect(),
-            old: self.old_caches()?.into_iter().map(|c| c.name).collect(),
+            old: (self.old_caches()?.into_iter().map(|c| c.name))
+                .chain(self.old_timed()?.into_iter().map(|t| t.name))
+                .collect(),
         };
         for s in &made.plan.sheets {
             for t in &s.tables {
@@ -865,7 +916,7 @@ pub(super) fn listed(
         let text = pkg.read_text(&r.target)?;
         patch::map_elements(&text, &mut |at| {
             match at.name {
-                "pivotTableDefinition" | "slicer" => {
+                "pivotTableDefinition" | "slicer" | "timeline" => {
                     let name = attr(at.attrs, "name").unwrap_or_default();
                     out.push((r.target.clone(), name.into_owned(), None));
                 }
@@ -950,7 +1001,7 @@ impl Graft<'_, '_, '_, '_> {
                 let inner = &mini[list.all.clone()];
                 for e in tops(inner).map_err(bad)?.all {
                     let piece = &inner[e.all.clone()];
-                    if piece.contains("slicerCache ") {
+                    if piece.contains("slicerCache ") || piece.contains("timelineCacheRef ") {
                         lists.push(piece.to_owned());
                     }
                 }
@@ -960,7 +1011,8 @@ impl Graft<'_, '_, '_, '_> {
         for list in &mut lists {
             let mut ids: HashMap<String, Option<String>> = HashMap::new();
             patch::map_elements(list, &mut |at| {
-                if let Some(id) = attr(at.attrs, "r:id").filter(|_| at.name == "slicerCache") {
+                let cache = matches!(at.name, "slicerCache" | "timelineCacheRef");
+                if let Some(id) = attr(at.attrs, "r:id").filter(|_| cache) {
                     ids.insert(id.into_owned(), None);
                 }
                 Change::default()
@@ -994,7 +1046,8 @@ impl Graft<'_, '_, '_, '_> {
                 }
             }
             let moved = patch::map_elements(list, &mut |at| {
-                let id = attr(at.attrs, "r:id").filter(|_| at.name == "slicerCache");
+                let cache = matches!(at.name, "slicerCache" | "timelineCacheRef");
+                let id = attr(at.attrs, "r:id").filter(|_| cache);
                 match id.map(|id| ids.get(&*id).cloned().flatten()) {
                     Some(Some(new)) => Change::attr("r:id", new),
                     Some(None) => Change::gone(),
@@ -1016,7 +1069,7 @@ impl Graft<'_, '_, '_, '_> {
                     let tab = number(at.attrs, "tabId").and_then(|t| n.tabs.get(t as usize - 1));
                     tab.map_or_else(Change::default, |t| Change::attr("tabId", t.to_string()))
                 }
-                "tabular" => match renumbered(at.attrs, "pivotCacheId") {
+                "tabular" | "state" => match renumbered(at.attrs, "pivotCacheId") {
                     Some(id) => Change::attr("pivotCacheId", id),
                     None => Change::default(),
                 },

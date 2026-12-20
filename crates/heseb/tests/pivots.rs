@@ -368,6 +368,31 @@ fn days_from_1904_stay_days() {
 }
 
 #[test]
+fn timelines_count_days_from_1904_too() {
+    // A new pivot table without a filter of its days, and one there is.
+    let change = json!({ "heseb": 1, "add": {
+        "Empty": { "pivots": [{ "name": "Days", "source": "Sales", "at": "C3", "rows": ["Item"],
+            "values": ["Amount"] }],
+            "timelines": [{ "pivot": "Days", "column": "Day", "at": "H3" }] },
+        "Old": { "timelines": [{ "pivot": "First", "column": "Day", "at": "F20" }] } } });
+    let early = changed(&host(true), change);
+    let all = parts(&early.xlsx);
+    let caches: Vec<&String> = (all.iter())
+        .filter(|(n, _)| n.starts_with("xl/timelineCaches/"))
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(caches.len(), 2);
+    for c in caches {
+        assert!(
+            c.contains(
+                "<bounds startDate=\"2030-01-01T00:00:00\" endDate=\"2031-01-01T00:00:00\"/>"
+            ),
+            "{c}"
+        );
+    }
+}
+
+#[test]
 fn how_many_are_added_is_bounded() {
     let one = json!({ "source": "Sales", "at": "C3", "rows": ["Region"], "values": ["Amount"] });
     let many = vec![one; Limits::default().pivots + 1];

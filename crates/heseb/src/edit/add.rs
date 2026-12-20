@@ -22,7 +22,7 @@ use crate::formula::engine::TableInfo;
 use crate::formula::parse::parse_stored;
 use crate::model::{
     Cell, CellSpec, Chart, Conditional, Image, Pivot, Shape, Sheet, Slicer, Sparkline, TextBox,
-    Validation, Workbook,
+    Timeline, Validation, Workbook,
 };
 use crate::object;
 use crate::package::{Package, PackageLimits};
@@ -52,6 +52,8 @@ object! {
         pub pivots: Vec<Pivot>,
         /// Buttons that filter a table of the sheet, or pivot tables that are added with them.
         pub slicers: Vec<Slicer>,
+        /// Bars of dates that filter pivot tables that are added with them.
+        pub timelines: Vec<Timeline>,
     }
 }
 
@@ -80,6 +82,8 @@ object! {
         pub pivots: Which,
         /// Slicers, by the names "inspect" gives. What they let through stays as it is.
         pub slicers: Which,
+        /// Timelines, by the names "inspect" gives. What they let through stays as it is.
+        pub timelines: Which,
     }
 }
 

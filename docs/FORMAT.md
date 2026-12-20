@@ -773,6 +773,39 @@ What the `filter` of the pivot tables lets through is what the slicer shows as
 chosen, so all of one slicer have the same `filter` for its column. Two
 slicers for the same column of a pivot table name the same pivot tables.
 
+## Timelines
+
+```json
+"timelines": [
+  { "pivot": ["Revenue", "Orders"], "column": "Day", "at": "H2",
+    "level": "quarters", "title": "When?", "style": "light2" }
+]
+```
+
+A timeline is a bar of dates over which people choose the days a pivot table
+counts, from one day to another. `pivot` names one pivot table or several of
+the same source, as for slicers; `column` is a column of the source that holds
+dates, also one that stands nowhere in the pivot table. Empty cells may be among
+them, other texts and numbers not. `level` is what the bar shows: `years`,
+`quarters`, `months` (unless given) or `days`. `width` and `height` are in
+pixels (480 by 144 unless given), `title` is a text or `false`, `style` is
+`light1` to `light6` or `dark1` to `dark6`. A timeline is shown by Excel since
+2013; other programs show a box with the name of the column.
+
+The days chosen are those the pivot tables' `filter` names for the column, and
+only as `between`, by whole days:
+
+```json
+"filter": { "Day": { "when": "between", "min": { "date": "2026-01-01" }, "max": { "date": "2026-03-31" } } }
+```
+
+A time on the last day counts, as in Excel. Without a `filter` all days count.
+The days begin on 1 March 1900, as Excel counts them, and in a workbook that
+counts from 1904 on 1 January 1904. The pivot tables of one timeline choose
+the same days. A pivot table has one timeline for a column, and no slicer for
+it as well, but may have timelines for several columns; the other filters of
+the table work after the days are chosen, as a `top` filter does. Pivot tables with a timeline are written for Excel 2013 and later.
+
 ## Pivot tables
 
 ```json

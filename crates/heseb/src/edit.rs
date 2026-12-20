@@ -60,6 +60,7 @@ mod rows;
 mod shape;
 mod slicers;
 mod styles;
+mod timelines;
 mod unpivot;
 
 pub use add::{EditAdd, EditRemove, Which};
@@ -417,6 +418,8 @@ struct Work<'a, 'l> {
     opened: Vec<(usize, Range)>,
     /// The slicers of copied sheets, to be made anew for the copies.
     slicers_again: Vec<(String, crate::model::Slicer)>,
+    /// The timelines of copied sheets.
+    timelines_again: Vec<(String, crate::model::Timeline)>,
     /// Columns of tables that get another name when all else is done.
     renamed: Vec<columns::Renamed>,
     /// Whether that is being done.
@@ -1929,13 +1932,14 @@ pub fn edit_with_files(
         mut tail,
         opened,
         slicers,
+        timelines,
         renamed,
     } = first;
     filters.opened = opened;
     let mut steps = Vec::new();
     let mut copies = Vec::new();
-    if !slicers.is_empty() {
-        let all = pivots::Asked::copies(&whole, slicers);
+    if !slicers.is_empty() || !timelines.is_empty() {
+        let all = pivots::Asked::copies(&whole, slicers, timelines);
         if !all.is_empty() {
             copies = all.singly();
             steps.push(Step::Pivots(all));
@@ -1978,7 +1982,7 @@ pub fn edit_with_files(
                 edited.warnings.push(Problem {
                     path: "/sheets".into(),
                     message: format!(
-                        "the slicer for {name} is not on the copy of its sheet: {why}"
+                        "the slicer or timeline for {name} is not on the copy of its sheet: {why}"
                     ),
                     hint: Some("insert it there in Excel".into()),
                 });
@@ -2020,8 +2024,9 @@ struct Ran {
     tail: Vec<Problem>,
     /// The rows that filters hid which are gone.
     opened: Vec<(usize, Range)>,
-    /// The slicers of copied sheets.
+    /// The slicers and timelines of copied sheets.
     slicers: Vec<(String, crate::model::Slicer)>,
+    timelines: Vec<(String, crate::model::Timeline)>,
     /// The columns of tables that get another name.
     renamed: Vec<columns::Renamed>,
 }
@@ -2075,6 +2080,7 @@ fn run(
         copied: Vec::new(),
         opened: Vec::new(),
         slicers_again: Vec::new(),
+        timelines_again: Vec::new(),
         renamed: Vec::new(),
         renaming: matches!(step, Step::Columns(_)),
         refiltered: (edit.tables.iter())
@@ -3222,6 +3228,7 @@ fn run(
         tail,
         opened: w.opened,
         slicers: w.slicers_again,
+        timelines: w.timelines_again,
         renamed: w.renamed,
     })
 }

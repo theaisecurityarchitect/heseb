@@ -28,7 +28,7 @@ const LAYOUT: &str = "layout";
 
 /// What "add" leaves to "add-chart" and "add-pivot".
 const CHARTS: &[&str] = &["charts", "sparklines"];
-const PIVOTS: &[&str] = &["pivots", "slicers"];
+const PIVOTS: &[&str] = &["pivots", "slicers", "timelines"];
 
 const PARTS: &[Part] = &[
     Part {
@@ -72,9 +72,9 @@ const PARTS: &[Part] = &[
     },
     Part {
         name: "pivot",
-        about: "pivot tables over a table, and slicers for both",
+        about: "pivot tables over a table, slicers for both, and timelines",
         workbook: &[],
-        sheet: &["tables", "pivots", "slicers"],
+        sheet: &["tables", "pivots", "slicers", "timelines"],
         looks: false,
         example: include_str!("parts/pivot.json"),
     },

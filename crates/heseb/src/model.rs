@@ -1521,6 +1521,36 @@ object! {
     required(column)
 }
 
+keyword! {
+    /// The parts of the dates a timeline shows.
+    pub enum TimelineLevel { Years = "years", Quarters = "quarters", Months = "months", Days = "days" }
+}
+
+object! {
+    /// A timeline: a bar of dates that filters pivot tables by a column of dates. What the "filter" of the pivot tables lets through for that column, "between" two dates, is what it shows as chosen. Excel 2013 and newer show it.
+    pub struct Timeline {
+        /// The name of a pivot table of any sheet, or of several with the same source, which it filters together.
+        pub pivot: OneOrMany<String>,
+        /// The name of the column of dates.
+        pub column: String,
+        /// The cell its top left corner stands in. By default A1.
+        pub at: Option<String>,
+        /// The width in pixels.
+        pub width: f64 = 480.0,
+        /// The height in pixels.
+        pub height: f64 = 144.0,
+        /// The title: a text, or false for none. By default the name of the column.
+        pub title: SlicerTitle,
+        /// What it shows: "years", "quarters", "months" (by default) or "days".
+        pub level: Option<TimelineLevel>,
+        /// The look: "light1" to "light6" or "dark1" to "dark6".
+        pub style: Option<String>,
+        /// A description for people who cannot see it.
+        pub alt: Option<String>,
+    }
+    required(pivot, column)
+}
+
 /// Whether and how a sheet is hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Hidden {
@@ -1580,6 +1610,8 @@ object! {
         pub shapes: Vec<Shape>,
         /// Slicers: buttons that filter the tables of this sheet, or pivot tables of any.
         pub slicers: Vec<Slicer>,
+        /// Timelines: bars of dates that filter pivot tables of any sheet.
+        pub timelines: Vec<Timeline>,
         /// Pivot tables.
         pub pivots: Vec<Pivot>,
         /// Rules for what people may type into cells.

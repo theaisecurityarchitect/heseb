@@ -1,7 +1,7 @@
 //! Slicers of tables and of pivot tables. The writer does not know them: it puts a box in their
 //! place, which stays in the file for programs that do not know them either.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::build::{PivotLabel, Plan, PlanSlicer, SlicerOf};
 use crate::edit::patch::{coded, set_attributes};
@@ -19,6 +19,11 @@ const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?
 /// A text in an attribute in which `_x000a_` would stand for a line break.
 fn attr_text(text: &str) -> String {
     escape_attr(&coded(text)).into_owned()
+}
+
+/// Whether it is a timeline.
+fn is_timeline(s: &PlanSlicer) -> bool {
+    matches!(s.of, SlicerOf::Timeline { .. })
 }
 
 pub(super) fn any(plan: &Plan) -> bool {
@@ -43,6 +48,12 @@ pub(super) fn anchor(s: &PlanSlicer, xml: &str) -> Option<String> {
         "<xdr:twoCellAnchor editAs=\"oneCell\">",
         1,
     );
+    if is_timeline(s) {
+        return Some(format!(
+            "{before}<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:tsle=\"http://schemas.microsoft.com/office/drawing/2012/timeslicer\" Requires=\"tsle\"><xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{id}\" name=\"{name}\"{alt}/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/drawing/2012/timeslicer\"><tsle:timeslicer name=\"{name}\"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback>{shape}</mc:Fallback></mc:AlternateContent>{}",
+            &xml[end..]
+        ));
+    }
     let needs = if of_pivots(s) {
         "a14=\"http://schemas.microsoft.com/office/drawing/2010/main\""
     } else {
@@ -88,10 +99,10 @@ fn labels(id: u32, labels: &[PivotLabel]) -> String {
 }
 
 /// Says of a pivot table that it is of the first version of Excel with
-/// slicers.
-fn renew(pkg: &mut Package<'_>, pivot: usize) -> Result<(), String> {
+/// slicers, or with timelines.
+fn renew(pkg: &mut Package<'_>, pivot: usize, version: &str) -> Result<(), String> {
     let part = format!("xl/pivotTables/pivotTable{pivot}.xml");
-    let set = [("updatedVersion", "4"), ("createdVersion", "4")];
+    let set = [("updatedVersion", version), ("createdVersion", version)];
     let xml = set_attributes(&pkg.read_text(&part)?, 0, "pivotTableDefinition", &set);
     let xml = xml
         .ok()
@@ -177,7 +188,8 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
         tables += s.tables.len();
         let sheet = format!("xl/worksheets/sheet{}.xml", i + 1);
         for pivots in [true, false] {
-            let here = || s.slicers.iter().filter(move |l| of_pivots(l) == pivots);
+            let here =
+                || (s.slicers.iter()).filter(move |l| !is_timeline(l) && of_pivots(l) == pivots);
             if here().next().is_none() {
                 continue;
             }
@@ -212,7 +224,7 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
             pkg.write(&sheet, xml.into_bytes());
         }
         for l in &s.slicers {
-            if !written.insert(&l.cache) {
+            if is_timeline(l) || !written.insert(&l.cache) {
                 continue;
             }
             let caches = written.len();
@@ -248,6 +260,7 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
                     content.push_str("</items></tabular></data>");
                     content
                 }
+                SlicerOf::Timeline { .. } => continue,
                 SlicerOf::Pivots { pivots, field } => {
                     let mut content = String::from("<pivotTables>");
                     for (sheet, pivot) in pivots {
@@ -289,8 +302,9 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
         }
     }
     for pivot in renewed {
-        renew(pkg, pivot)?;
+        renew(pkg, pivot, "4")?;
     }
+    timelines(plan, pkg, &mut types)?;
     let book = "xl/workbook.xml";
     let [pivots, tables] = names;
     if !pivots.is_empty() {
@@ -310,5 +324,190 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
     let types_part = "[Content_Types].xml";
     let xml = before_end(&pkg.read_text(types_part)?, &types)?;
     pkg.write(types_part, xml.into_bytes());
+    Ok(())
+}
+
+/// Puts the timelines of a plan into the file: one list for each sheet that
+/// has some, what each remembers, and the days it chooses as a filter of
+/// its pivot tables.
+fn timelines(plan: &Plan, pkg: &mut Package<'_>, types: &mut String) -> Result<(), String> {
+    let lost = || "a pivot table was written in an unknown form".to_owned();
+    let pivots_before =
+        |sheet: usize| -> usize { plan.sheets[..sheet].iter().map(|s| s.pivots.len()).sum() };
+    let mut lists = 0;
+    let mut caches = String::new();
+    let mut written: HashSet<&str> = HashSet::new();
+    let mut renewed: BTreeSet<usize> = BTreeSet::new();
+    // The days each pivot table counts, by the number of its part.
+    let mut filters: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (i, s) in plan.sheets.iter().enumerate() {
+        let here: Vec<&PlanSlicer> = s.slicers.iter().filter(|l| is_timeline(l)).collect();
+        if here.is_empty() {
+            continue;
+        }
+        lists += 1;
+        let path = format!("xl/timelines/timeline{lists}.xml");
+        let mut list = format!(
+            "{HEAD}<timelines xmlns=\"{X15}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        );
+        for l in &here {
+            let SlicerOf::Timeline { timed, level, .. } = &l.of else {
+                continue;
+            };
+            let level = match level {
+                crate::model::TimelineLevel::Years => 0,
+                crate::model::TimelineLevel::Quarters => 1,
+                crate::model::TimelineLevel::Months => 2,
+                crate::model::TimelineLevel::Days => 3,
+            };
+            let caption = match &l.title {
+                Some(t) => format!(" caption=\"{}\"", attr_text(t)),
+                None => format!(" caption=\"{}\" showHeader=\"0\"", attr_text(&l.column)),
+            };
+            let scroll = timed.moment(timed.days.map_or(timed.bounds.0, |d| d.0));
+            list.push_str(&format!(
+                "<timeline name=\"{}\" cache=\"{}\"{caption} level=\"{level}\" selectionLevel=\"{level}\" scrollPosition=\"{scroll}\" style=\"{}\"/>",
+                attr_text(&l.name),
+                attr_text(&l.cache),
+                l.style
+            ));
+        }
+        list.push_str("</timelines>");
+        pkg.write(&path, list.into_bytes());
+        types.push_str(&format!(
+            "<Override PartName=\"/{path}\" ContentType=\"application/vnd.ms-excel.timeline+xml\"/>"
+        ));
+        let sheet = format!("xl/worksheets/sheet{}.xml", i + 1);
+        relate(
+            pkg,
+            &sheet,
+            "rIdTimelines",
+            "http://schemas.microsoft.com/office/2011/relationships/timeline",
+            &format!("../timelines/timeline{lists}.xml"),
+        )?;
+        let ext = format!(
+            "<ext uri=\"{{7E03D99C-DC04-49d9-9315-930204A7B6E9}}\" xmlns:x15=\"{X15}\"><x15:timelineRefs><x15:timelineRef xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rIdTimelines\"/></x15:timelineRefs></ext>"
+        );
+        let xml = extend(&pkg.read_text(&sheet)?, &ext)?;
+        pkg.write(&sheet, xml.into_bytes());
+        for l in here {
+            let SlicerOf::Timeline {
+                pivots, timed, old, ..
+            } = &l.of
+            else {
+                continue;
+            };
+            if !written.insert(&l.cache) {
+                continue;
+            }
+            let n = written.len();
+            let mut content = String::from("<pivotTables>");
+            // Those of the workbook show what they filter already.
+            for (tab, name) in old.iter().flat_map(|o| &o.0) {
+                content.push_str(&format!(
+                    "<pivotTable tabId=\"{tab}\" name=\"{}\"/>",
+                    attr_text(name)
+                ));
+            }
+            for (sheet, pivot) in pivots {
+                let number = pivots_before(*sheet) + pivot + 1;
+                renewed.insert(number);
+                content.push_str(&format!(
+                    "<pivotTable tabId=\"{}\" name=\"{}\"/>",
+                    sheet + 1,
+                    attr_text(&plan.sheets[*sheet].pivots[*pivot].name)
+                ));
+                if let Some((from, to)) = timed.days {
+                    let mine = filters.entry(number).or_default();
+                    mine.push(format!(
+                        "<filter fld=\"{}\" type=\"dateBetween\" evalOrder=\"-1\" id=\"{}\" name=\"{}\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"{}\"/><customFilter operator=\"lessThanOrEqual\" val=\"{}\"/></customFilters></filterColumn></autoFilter><extLst><ext uri=\"{{0605FD5F-26C8-4aeb-8148-2DB25E43C511}}\" xmlns:x15=\"{X15}\"><x15:pivotFilter useWholeDay=\"1\"/></ext></extLst></filter>",
+                        timed.field,
+                        mine.len() + 1,
+                        attr_text(&l.column),
+                        timed.stored(from),
+                        timed.stored(to)
+                    ));
+                }
+            }
+            content.push_str("</pivotTables>");
+            let id = match (old, pivots.first()) {
+                (Some(o), _) => o.1,
+                (None, Some((sheet, pivot))) => numbered(pkg, pivots_before(*sheet) + pivot + 1)?,
+                (None, None) => return Err(lost()),
+            };
+            let (kind, chosen) = match timed.days {
+                Some((from, to)) => (
+                    "dateBetween",
+                    format!(
+                        "<selection startDate=\"{}\" endDate=\"{}\"/>",
+                        timed.moment(from),
+                        timed.moment(to)
+                    ),
+                ),
+                None => ("unknown", String::new()),
+            };
+            content.push_str(&format!(
+                "<state minimalRefreshVersion=\"6\" lastRefreshVersion=\"6\" pivotCacheId=\"{id}\" filterType=\"{kind}\">{chosen}<bounds startDate=\"{}\" endDate=\"{}\"/></state>",
+                timed.moment(timed.bounds.0),
+                timed.moment(timed.bounds.1)
+            ));
+            let path = format!("xl/timelineCaches/timelineCache{n}.xml");
+            let xml = format!(
+                "{HEAD}<timelineCacheDefinition xmlns=\"{X15}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" sourceName=\"{}\">{content}</timelineCacheDefinition>",
+                attr_text(&l.cache),
+                attr_text(&l.column),
+            );
+            pkg.write(&path, xml.into_bytes());
+            types.push_str(&format!(
+                "<Override PartName=\"/{path}\" ContentType=\"application/vnd.ms-excel.timelineCache+xml\"/>"
+            ));
+            let id = format!("rIdTimelineCache{n}");
+            relate(
+                pkg,
+                "xl/workbook.xml",
+                &id,
+                "http://schemas.microsoft.com/office/2011/relationships/timelineCache",
+                &format!("timelineCaches/timelineCache{n}.xml"),
+            )?;
+            caches.push_str(&format!("<x15:timelineCacheRef r:id=\"{id}\"/>"));
+        }
+    }
+    for (number, all) in filters {
+        let part = format!("xl/pivotTables/pivotTable{number}.xml");
+        let xml = pkg.read_text(&part)?;
+        // The filters stand right after the look.
+        let at = xml.find("<pivotTableStyleInfo").ok_or_else(lost)?;
+        let at = at + xml[at..].find("/>").ok_or_else(lost)? + 2;
+        let xml = format!(
+            "{}<filters count=\"{}\">{}</filters>{}",
+            &xml[..at],
+            all.len(),
+            all.concat(),
+            &xml[at..]
+        );
+        pkg.write(&part, xml.into_bytes());
+    }
+    for pivot in renewed {
+        renew(pkg, pivot, "6")?;
+        // And its source.
+        let part = format!("xl/pivotTables/pivotTable{pivot}.xml");
+        let source = relationships(pkg, &part)?
+            .into_iter()
+            .find(|(_, kind, _)| kind.ends_with("/pivotCacheDefinition"))
+            .map(|(_, _, target)| target)
+            .ok_or_else(lost)?;
+        let set = [("createdVersion", "6"), ("refreshedVersion", "6")];
+        let xml = set_attributes(&pkg.read_text(&source)?, 0, "pivotCacheDefinition", &set);
+        let xml = xml.ok().flatten().ok_or_else(lost)?;
+        pkg.write(&source, xml.into_bytes());
+    }
+    if !caches.is_empty() {
+        let book = "xl/workbook.xml";
+        let ext = format!(
+            "<ext uri=\"{{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}}\" xmlns:x15=\"{X15}\"><x15:timelineCacheRefs>{caches}</x15:timelineCacheRefs></ext>"
+        );
+        let xml = extend(&pkg.read_text(book)?, &ext)?;
+        pkg.write(book, xml.into_bytes());
+    }
     Ok(())
 }

@@ -23,6 +23,20 @@ pub enum SlicerOf {
         /// The field, as a place in those of the source.
         field: usize,
     },
+    /// Pivot tables filtered by a timeline, all with the same source.
+    Timeline {
+        /// Each as its sheet and its index into those of the sheet, in
+        /// rising order.
+        pivots: Vec<(usize, usize)>,
+        /// Pivot tables an existing workbook has instead, as for `Old`: the
+        /// number of the sheet and the name of each, and the number by which
+        /// timelines know the source.
+        old: Option<(Vec<(u32, String)>, u32)>,
+        /// The field and the days chosen.
+        timed: super::PlanTimed,
+        /// What it shows.
+        level: crate::model::TimelineLevel,
+    },
     /// Pivot tables an existing workbook has, as its file counts them.
     Old {
         /// The number of the sheet and the name of each.
@@ -127,7 +141,9 @@ impl Builder<'_> {
                     }
                     continue;
                 }
-                let Some((pivots, field)) = self.slicer_pivots(s, &places, &path) else {
+                let Some((pivots, field)) =
+                    self.slicer_pivots(&s.pivot.0, &s.column, &places, "a slicer", &path)
+                else {
                     continue;
                 };
                 let (a, b) = pivots[0];
@@ -170,23 +186,26 @@ impl Builder<'_> {
         }
     }
 
-    /// The pivot tables a slicer filters and the field it does it by.
-    fn slicer_pivots(
+    /// The pivot tables a slicer or a timeline filters and the field it
+    /// does it by.
+    pub(super) fn slicer_pivots(
         &mut self,
-        s: &Slicer,
+        names: &[String],
+        column: &str,
         places: &HashMap<String, (usize, usize)>,
+        what: &str,
         path: &str,
     ) -> Option<(Vec<(usize, usize)>, usize)> {
-        if s.pivot.0.len() > self.limits.pivots {
+        if names.len() > self.limits.pivots {
             self.err(
                 &format!("{path}/pivot"),
-                format!("a slicer names up to {} pivot tables", self.limits.pivots),
+                format!("{what} names up to {} pivot tables", self.limits.pivots),
                 None,
             );
             return None;
         }
         let mut pivots: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for want in &s.pivot.0 {
+        for want in names {
             let Some(at) = places.get(&super::pivot::name_key(want)) else {
                 let names = self.sheets.iter().flat_map(|s| &s.pivots);
                 let mut names: Vec<&str> = names.map(|p| p.name.as_str()).collect();
@@ -205,13 +224,13 @@ impl Builder<'_> {
         let pivots: Vec<(usize, usize)> = pivots.into_iter().collect();
         let (a, b) = *pivots.first()?;
         let first = &self.sheets[a].pivots[b];
-        let want = s.column.trim().to_lowercase();
+        let want = column.trim().to_lowercase();
         let Some(&field) = first.names.get(&want) else {
             let names: Vec<&str> = first.fields.iter().map(String::as_str).collect();
-            let hint = suggest(&s.column, &names);
+            let hint = suggest(column, &names);
             let message = format!(
-                "the source of the pivot table \"{}\" has no column \"{}\"",
-                first.name, s.column
+                "the source of the pivot table \"{}\" has no column \"{column}\"",
+                first.name
             );
             self.err(&format!("{path}/column"), message, hint);
             return None;
@@ -220,7 +239,7 @@ impl Builder<'_> {
     }
 
     /// Whether one slicer can filter these pivot tables. Says why if not.
-    fn alike(&mut self, pivots: &[(usize, usize)], field: usize, path: &str) -> bool {
+    pub(super) fn alike(&mut self, pivots: &[(usize, usize)], field: usize, path: &str) -> bool {
         let all = || pivots.iter().map(|(a, b)| &self.sheets[*a].pivots[*b]);
         let choice = |p: &PlanPivot| p.chosen.iter().position(|c| c.0 == field);
         let Some(first) = all().next() else {
@@ -331,53 +350,8 @@ impl Builder<'_> {
             );
             return None;
         }
-        let style = match s.style.as_deref().map(str::trim) {
-            None => "SlicerStyleLight1".to_owned(),
-            Some(w) => {
-                let lower = w.to_ascii_lowercase();
-                let tone = [("light", "Light"), ("dark", "Dark")]
-                    .into_iter()
-                    .find_map(|(p, tone)| Some((tone, lower.strip_prefix(p)?)));
-                match tone {
-                    Some((tone, n)) if matches!(n, "1" | "2" | "3" | "4" | "5" | "6") => {
-                        format!("SlicerStyle{tone}{n}")
-                    }
-                    _ => {
-                        self.err(
-                            &format!("{path}/style"),
-                            format!("\"{w}\" is not a look of slicers"),
-                            Some("write \"light1\" to \"light6\" or \"dark1\" to \"dark6\"".into()),
-                        );
-                        return None;
-                    }
-                }
-            }
-        };
-        let title = match &s.title {
-            SlicerTitle::Column => Some(label.clone()),
-            SlicerTitle::None => None,
-            SlicerTitle::Text(t) if t.trim().is_empty() => {
-                self.err(
-                    &format!("{path}/title"),
-                    "the title is empty",
-                    Some("write \"title\": false for a slicer without one".into()),
-                );
-                return None;
-            }
-            SlicerTitle::Text(t) => {
-                if utf16_len(t) > 255
-                    || !t.chars().all(|c| allowed_char(c) && c != '\n' && c != '\t')
-                {
-                    self.err(
-                        &format!("{path}/title"),
-                        "a title has up to 255 characters on one line",
-                        None,
-                    );
-                    return None;
-                }
-                Some(t.clone())
-            }
-        };
+        let style = self.slicer_style(s.style.as_deref(), "SlicerStyle", "slicers", path)?;
+        let title = self.slicer_title(&s.title, &label, path)?;
         for (key, side) in [("width", s.width), ("height", s.height)] {
             if !(8.0..=MAX_SIDE).contains(&side) {
                 self.err(
@@ -400,40 +374,13 @@ impl Builder<'_> {
             },
             path,
         )?;
-        // The name of a column may hold what a name of the workbook may not.
-        let plain: String = label
-            .chars()
-            .map(|c| if plain_sign(c) { c } else { '_' })
-            .take(100)
-            .collect();
         // A table is known by its place on its sheet.
         let key = match of {
             SlicerOf::Table { .. } => (si, of.clone()),
-            SlicerOf::Pivots { .. } | SlicerOf::Old { .. } => (0, of.clone()),
+            _ => (0, of.clone()),
         };
         let together = self.slicer_caches.get(&key).cloned();
-        let mut n = 0;
-        let (name, cache) = loop {
-            let (name, cache) = if n == 0 {
-                (label.clone(), format!("Slicer_{plain}"))
-            } else {
-                (format!("{label} {n}"), format!("Slicer_{plain}{n}"))
-            };
-            // Nor should one read like a code for a character.
-            let clear = |s: String| match coded(&s) == s {
-                true => s,
-                false => s.replace("_x", "_X"),
-            };
-            let (name, cache) = (clear(name), clear(cache));
-            n += 1;
-            if !self.taken_slicers.contains(&name.to_lowercase())
-                && (together.is_some() || !self.taken_names.contains(&cache.to_lowercase()))
-            {
-                break (name, together.unwrap_or(cache));
-            }
-        };
-        self.taken_slicers.insert(name.to_lowercase());
-        self.taken_names.insert(cache.to_lowercase());
+        let (name, cache) = self.slicer_names(&label, "Slicer_", together);
         self.slicer_caches.insert(key, cache.clone());
         Some(PlanSlicer {
             name,
@@ -446,5 +393,110 @@ impl Builder<'_> {
             style,
             body,
         })
+    }
+
+    /// The look of a slicer or a timeline as Excel names it, such as
+    /// `SlicerStyleLight1`.
+    pub(super) fn slicer_style(
+        &mut self,
+        style: Option<&str>,
+        prefix: &str,
+        what: &str,
+        path: &str,
+    ) -> Option<String> {
+        let Some(w) = style.map(str::trim) else {
+            return Some(format!("{prefix}Light1"));
+        };
+        let lower = w.to_ascii_lowercase();
+        let tone = [("light", "Light"), ("dark", "Dark")]
+            .into_iter()
+            .find_map(|(p, tone)| Some((tone, lower.strip_prefix(p)?)));
+        match tone {
+            Some((tone, n)) if matches!(n, "1" | "2" | "3" | "4" | "5" | "6") => {
+                Some(format!("{prefix}{tone}{n}"))
+            }
+            _ => {
+                self.err(
+                    &format!("{path}/style"),
+                    format!("\"{w}\" is not a look of {what}"),
+                    Some("write \"light1\" to \"light6\" or \"dark1\" to \"dark6\"".into()),
+                );
+                None
+            }
+        }
+    }
+
+    /// The title of a slicer or a timeline, if one is shown.
+    pub(super) fn slicer_title(
+        &mut self,
+        title: &SlicerTitle,
+        label: &str,
+        path: &str,
+    ) -> Option<Option<String>> {
+        match title {
+            SlicerTitle::Column => Some(Some(label.to_owned())),
+            SlicerTitle::None => Some(None),
+            SlicerTitle::Text(t) if t.trim().is_empty() => {
+                self.err(
+                    &format!("{path}/title"),
+                    "the title is empty",
+                    Some("write \"title\": false for none".into()),
+                );
+                None
+            }
+            SlicerTitle::Text(t) => {
+                if utf16_len(t) > 255
+                    || !t.chars().all(|c| allowed_char(c) && c != '\n' && c != '\t')
+                {
+                    self.err(
+                        &format!("{path}/title"),
+                        "a title has up to 255 characters on one line",
+                        None,
+                    );
+                    return None;
+                }
+                Some(Some(t.clone()))
+            }
+        }
+    }
+
+    /// A name for a slicer or a timeline that no other has, and the name of
+    /// what it remembers, which is a defined name as well: `together` if it
+    /// remembers it with others.
+    pub(super) fn slicer_names(
+        &mut self,
+        label: &str,
+        prefix: &str,
+        together: Option<String>,
+    ) -> (String, String) {
+        // The name of a column may hold what a name of the workbook may not.
+        let plain: String = label
+            .chars()
+            .map(|c| if plain_sign(c) { c } else { '_' })
+            .take(100)
+            .collect();
+        let mut n = 0;
+        let (name, cache) = loop {
+            let (name, cache) = if n == 0 {
+                (label.to_owned(), format!("{prefix}{plain}"))
+            } else {
+                (format!("{label} {n}"), format!("{prefix}{plain}{n}"))
+            };
+            // Nor should one read like a code for a character.
+            let clear = |s: String| match coded(&s) == s {
+                true => s,
+                false => s.replace("_x", "_X"),
+            };
+            let (name, cache) = (clear(name), clear(cache));
+            n += 1;
+            if !self.taken_slicers.contains(&name.to_lowercase())
+                && (together.is_some() || !self.taken_names.contains(&cache.to_lowercase()))
+            {
+                break (name, together.clone().unwrap_or(cache));
+            }
+        };
+        self.taken_slicers.insert(name.to_lowercase());
+        self.taken_names.insert(cache.to_lowercase());
+        (name, cache)
     }
 }

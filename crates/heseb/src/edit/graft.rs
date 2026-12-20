@@ -817,7 +817,11 @@ pub(super) fn listed(
         })
         .map_err(|e| format!("the part {} cannot be read: {e}", r.target))?;
     }
-    for (kind, word) in [("/pivotTable", "pivots"), ("/slicer", "slicers")] {
+    for (kind, word) in [
+        ("/pivotTable", "pivots"),
+        ("/slicer", "slicers"),
+        ("/timeline", "timelines"),
+    ] {
         for (_, name, at) in super::pivots::listed(pkg, part, kind)? {
             let mut one = serde_json::Map::new();
             one.insert("name".into(), name.into());
@@ -1416,9 +1420,10 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
             let inner = &new[list.all.clone()];
             for e in tops(inner).map_err(bad)?.all {
                 let mut piece = marked(&inner[e.all]);
-                if piece.contains("slicerList") {
+                if piece.contains("slicerList") || piece.contains("timelineRefs") {
                     let mut ids: HashMap<String, String> = HashMap::new();
-                    for l in links.iter().filter(|l| l.kind.ends_with("/slicer")) {
+                    let floats = |k: &str| k.ends_with("/slicer") || k.ends_with("/timeline");
+                    for l in links.iter().filter(|l| floats(&l.kind)) {
                         if !piece.contains(&format!("\"{}\"", l.id)) {
                             continue;
                         }

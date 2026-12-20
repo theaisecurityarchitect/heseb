@@ -63,6 +63,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Slicers of pivot tables, one for several of them too (seen in Excel, where they work)
 - [x] Values of pivot tables shown as parts, running totals, ranks and differences (compared with Excel)
 - [x] Calculated fields of pivot tables, also reading each other, worked out from the sums as Excel does, with filters, shown-as values, slicers and `GETPIVOTDATA` (about 2,100 cells compared with Excel after it filled the tables again, also added to an existing workbook)
+- [x] Timelines over the dates of pivot tables, one for several of them too, choosing whole days, with other filters, groups and calculated fields, also added to existing workbooks, to the pivot tables they have, to copied sheets and to workbooks that count days from 1904, and taken out (about 1,400 cells compared with Excel after it filled the tables again; Excel keeps them joined)
 - [x] Fields of pivot tables grouped: dates by years, quarters, months, days, hours, minutes, seconds or so many days, numbers by steps, with filters, slicers and comparisons on the groups (1,900 cells compared with Excel after it filled the tables again, also added to existing workbooks and to those that count days from 1904)
 - [x] Sparklines
 

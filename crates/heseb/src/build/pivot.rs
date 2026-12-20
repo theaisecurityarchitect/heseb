@@ -84,6 +84,8 @@ pub struct PlanPivot {
     pub chosen: Vec<(usize, HashSet<Label>)>,
     /// The fields, as places in `fields`, that slicers filter it by.
     pub slicers: Vec<usize>,
+    /// The fields that timelines filter it by, and the days chosen.
+    pub timed: Vec<PlanTimed>,
     /// The fields summed up.
     pub values: Vec<PlanPivotValue>,
     /// The look: the tone (`Light`, `Medium`, `Dark`) and its number;
@@ -542,10 +544,15 @@ impl Builder<'_> {
                 n
             }
         };
-        let asked = asked.get(&name_key(&name)).into_iter().flatten();
-        let slicers: BTreeSet<usize> = asked
-            .filter_map(|c| names.get(c).copied())
+        let asked = || asked.get(&name_key(&name)).into_iter().flatten();
+        let slicers: BTreeSet<usize> = asked()
+            .filter(|c| !c.1)
+            .filter_map(|c| names.get(&c.0).copied())
             .filter(|f| !is_calc(*f))
+            .collect();
+        let timed: BTreeSet<usize> = asked()
+            .filter(|c| c.1)
+            .filter_map(|c| names.get(&c.0).copied())
             .collect();
         let mut filtered: Vec<(usize, &FilterColumn, String)> = Vec::new();
         for (name, rule) in &p.filter {
@@ -556,8 +563,8 @@ impl Builder<'_> {
             };
             let problem = if filtered.iter().any(|x| x.0 == f) {
                 "this field is filtered already"
-            } else if !used.contains_key(&f) && !slicers.contains(&f) {
-                "only a field in \"rows\", \"columns\" or \"filters\", or one with a slicer, can be filtered"
+            } else if !used.contains_key(&f) && !slicers.contains(&f) && !timed.contains(&f) {
+                "only a field in \"rows\", \"columns\" or \"filters\", or one with a slicer or a timeline, can be filtered"
             } else {
                 filtered.push((f, rule, fp));
                 continue;
@@ -595,6 +602,27 @@ impl Builder<'_> {
         }
         let mut chosen = Vec::new();
         let mut missing = lacking;
+        // The days timelines choose count first, as in Excel.
+        let mut timelines = Vec::new();
+        for &f in &timed {
+            let at = filtered.iter().position(|x| x.0 == f);
+            let rule = at.map(|i| filtered[i].1);
+            let tp = match at {
+                Some(i) => filtered[i].2.clone(),
+                None => format!("{path}/timeline"),
+            };
+            let field = (f, fields[f].as_str());
+            let (t, choice) =
+                self.pivot_timed(&source, field, sources, rule, last, &mut missing, &tp)?;
+            if let Some(choice) = choice {
+                chosen.push((f, choice.labels));
+                missing.extend(choice.missing);
+            }
+            if let Some(i) = at {
+                filtered.remove(i);
+            }
+            timelines.push(t);
+        }
         // What is decided by the numbers comes last.
         filtered.sort_by_key(|(_, rule, _)| rule.by.is_some() || ranks(rule));
         for (f, rule, fp) in filtered {
@@ -641,6 +669,7 @@ impl Builder<'_> {
             filters: placed[2].iter().map(|&f| fields[f].clone()).collect(),
             chosen,
             slicers: slicers.into_iter().collect(),
+            timed: timelines,
             values,
             style,
             layout: p.layout,
@@ -1134,16 +1163,16 @@ const fn in_percent(kind: PivotShow) -> bool {
 
 /// What a filter of a field of a pivot table lets through.
 #[derive(Default)]
-struct Choice {
-    labels: HashSet<Label>,
+pub(super) struct Choice {
+    pub(super) labels: HashSet<Label>,
     /// The first label that is not there: its path, what is wrong and a
     /// hint.
-    missing: Option<Missing>,
+    pub(super) missing: Option<Missing>,
 }
 
 impl Choice {
     /// A pivot table shows at least one label of each field.
-    fn of(labels: HashSet<Label>, name: &str, path: &str) -> Self {
+    pub(super) fn of(labels: HashSet<Label>, name: &str, path: &str) -> Self {
         let missing = labels.is_empty().then(|| {
             (
                 path.to_owned(),
@@ -1172,8 +1201,9 @@ pub(super) fn name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-/// The columns slicers ask for, by the names of the pivot tables.
-pub(super) type Asked = HashMap<String, BTreeSet<String>>;
+/// The columns slicers and timelines ask for, by the names of the pivot
+/// tables, and whether a timeline does.
+pub(super) type Asked = HashMap<String, BTreeSet<(String, bool)>>;
 
 /// What the function `GETPIVOTDATA` has to know of a pivot table.
 pub(super) fn pivot_info(si: usize, p: &PlanPivot, waits: bool) -> PivotInfo {

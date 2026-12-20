@@ -162,8 +162,9 @@ them a copy stands behind its sheet and a new one at the end.
   rules, pivot tables and the area to print. What named the sheet itself names
   the copy there. Its tables get names of their own, `Sales2` after `Sales`, and
   a name of the workbook for cells of the sheet gets one of the same name that
-  holds on the copy, as in Excel. Slicers come along and filter the copies of
-  their tables and pivot tables; timelines do not, with a warning. A sheet with
+  holds on the copy, as in Excel. Slicers and timelines come along and filter
+  the copies of their tables and pivot tables; one whose pivot tables stand on
+  another sheet filters those, together with the one there is. A sheet with
   a table that takes its rows from a query cannot be copied.
 - A sheet is removed only if nothing that stays reads its cells. Formulas in
   cells that do can be given a new content in the same instructions; rules,
@@ -405,7 +406,7 @@ have come in or gone, and charts show what the cells then are.
 - New looks that depend on values count before those the sheet has.
 - A file in the strict form of the standard gets none of it.
 
-### `add`: pivot tables and slicers
+### `add`: pivot tables, slicers and timelines
 
 ```json
 { "heseb": 1, "add": { "Summary": {
@@ -430,6 +431,15 @@ file lists, and a field without a list is refused. Excel has no slicers for
 fields a pivot table calculates, and those for data models and cubes have to
 be inserted in Excel. A sheet has to be there already; `sheets` can add one in
 the same change.
+
+`timelines` filter pivot tables that come in with them, or ones the workbook
+has, with every word of [Timelines](FORMAT.md#timelines). On one that is
+there, a timeline shows the days the pivot table counts: all of them, or
+those its filter of the column lets through between two days; its numbers
+stay. A pivot table that filters the column otherwise, by labels it hides or
+by another kind of filter, is refused, and so are columns the file does not
+know to hold only dates. A column of a pivot table has one slicer or one
+timeline; another timeline for the same pivot tables shows the same days.
 
 ### `layout`: merged cells, tables, view, protection, print
 
@@ -472,9 +482,11 @@ Formulas can name a new table from the next change on.
 `true` means all of a kind. `charts`, `images`, `text_boxes` and `shapes` go
 by the title or the name `inspect` gives; a name that is not there, or is
 there twice, is an error. `notes` (and comments), `links`, `validations`,
-`conditional` and `sparklines` go by their cells. `pivots` and `slicers` go by
-their names; a pivot table takes its cells along, and the slicers that filter
-nothing else, with a warning. Of a rule for more cells the rest stays. The places are those of the finished sheet. What is taken
+`conditional` and `sparklines` go by their cells. `pivots`, `slicers` and `timelines` go by
+their names; a pivot table takes its cells along, and the slicers and timelines
+that filter nothing else, with a warning. A pivot table whose timeline goes
+counts all days again once Excel refreshes it; until then its cells keep the
+numbers of the days the timeline chose, and a warning says so. Of a rule for more cells the rest stays. The places are those of the finished sheet. What is taken
 out goes before anything is added, so a chart can be replaced in one change,
 and nothing of it is left in the file.
 

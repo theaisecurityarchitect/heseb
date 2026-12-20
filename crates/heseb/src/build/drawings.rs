@@ -665,7 +665,7 @@ impl Builder<'_> {
             self.err(
                 path,
                 format!(
-                    "a workbook has up to {} pictures, text boxes, shapes and slicers",
+                    "a workbook has up to {} pictures, text boxes, shapes, slicers and timelines",
                     self.limits.drawings
                 ),
                 None,

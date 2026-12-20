@@ -229,6 +229,26 @@ impl Builder<'_> {
         text.trim().to_owned()
     }
 
+    /// The first and the last date of a column, or what else it holds.
+    pub(super) fn date_span(
+        &self,
+        source: &ChartRange,
+        (f, name): (usize, &str),
+        last: u32,
+    ) -> Result<(f64, f64), String> {
+        let (seen, kind) = self.group_values(source, f, last);
+        match (seen, kind) {
+            (_, GroupKind::Other(row)) => Err(format!(
+                "\"{name}\" holds something else than a date in {}{}",
+                col_name(source.range.c1 + f as u32),
+                row + 1
+            )),
+            (_, GroupKind::Mixed) => Err(format!("\"{name}\" holds dates and other numbers")),
+            (Some(s), GroupKind::Dates) => Ok((s.least, s.most)),
+            _ => Err(format!("\"{name}\" holds no dates")),
+        }
+    }
+
     /// Reads a column that is put together. Says what is in the way.
     fn group_values(&self, source: &ChartRange, f: usize, last: u32) -> (Option<Seen>, GroupKind) {
         let col = source.range.c1 + f as u32;

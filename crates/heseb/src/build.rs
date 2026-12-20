@@ -43,6 +43,7 @@ mod pivot_calc;
 mod pivot_fill;
 mod pivot_group;
 mod pivot_settle;
+mod pivot_time;
 mod slicers;
 pub use comments::{MAX_COMMENTS, MAX_NOTE, PlanComment, Said};
 pub use drawings::{DEGREE, Dash, PlanImage, PlanShape, PlanTextBox};
@@ -57,6 +58,8 @@ pub use pivot::{
 };
 pub use pivot_calc::PlanCalc;
 pub use pivot_group::{GroupBy, PlanGroup};
+pub use pivot_time::PlanTimed;
+pub(crate) use pivot_time::year_start;
 pub use slicers::{PlanSlicer, SlicerOf};
 
 /// The bounds a workbook has to stay within.
@@ -652,6 +655,8 @@ struct Builder<'a> {
     joins: bool,
     /// The slicers that filter pivot tables of an existing workbook.
     ready: HashMap<(usize, usize), (SlicerOf, String)>,
+    /// The timelines that do.
+    ready_timed: HashMap<(usize, usize), (SlicerOf, String)>,
     /// Cells of an existing workbook whose values nobody knows.
     unknown: HashSet<(usize, u32, u32)>,
     sorting: &'a mut Sorting,
@@ -710,6 +715,8 @@ pub(crate) struct Host {
     /// The slicers that filter pivot tables it has, by their sheet and place,
     /// with the header of the column.
     pub(crate) ready: HashMap<(usize, usize), (SlicerOf, String)>,
+    /// The same for timelines.
+    pub(crate) ready_timed: HashMap<(usize, usize), (SlicerOf, String)>,
 }
 
 /// A cell of an existing workbook that is read.
@@ -864,6 +871,7 @@ fn build_once(
         joins: host.is_some(),
         unknown: HashSet::new(),
         ready: HashMap::new(),
+        ready_timed: HashMap::new(),
         files,
         bare: HashMap::new(),
         stripped: false,
@@ -2015,6 +2023,7 @@ impl Builder<'_> {
             self.sheet_pivots(si);
         }
         self.pivot_slicers();
+        self.pivot_timelines();
         self.fill_pivots();
         self.all_comments();
         for si in 0..wb.sheets.len() {
@@ -2096,6 +2105,7 @@ impl Builder<'_> {
         self.eng.from_1904 = host.from_1904;
         self.host_pivots = host.pivots;
         self.ready = host.ready;
+        self.ready_timed = host.ready_timed;
         self.taken_slicers = host.slicers;
         self.slicer_caches = host.caches.into_iter().collect();
         for t in host.tables {

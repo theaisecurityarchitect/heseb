@@ -102,7 +102,13 @@ impl Builder<'_> {
             // A slicer with more names is refused later.
             for name in s.pivot.0.iter().take(self.limits.pivots) {
                 let columns = asked.entry(pivot::name_key(name)).or_default();
-                columns.insert(s.column.trim().to_lowercase());
+                columns.insert((s.column.trim().to_lowercase(), false));
+            }
+        }
+        for t in wb.sheets.iter().flat_map(|s| &s.timelines) {
+            for name in t.pivot.0.iter().take(self.limits.pivots) {
+                let columns = asked.entry(pivot::name_key(name)).or_default();
+                columns.insert((t.column.trim().to_lowercase(), true));
             }
         }
         'sheets: for (si, s) in wb.sheets.iter().enumerate() {
@@ -428,7 +434,10 @@ impl Builder<'_> {
         for si in 0..self.sheets.len() {
             for i in 0..self.sheets[si].pivots.len() {
                 let mut p = self.sheets[si].pivots[i].clone();
-                let filtered = !p.chosen.is_empty() || !p.slicers.is_empty() || p.own_fields();
+                let filtered = !p.chosen.is_empty()
+                    || !p.slicers.is_empty()
+                    || !p.timed.is_empty()
+                    || p.own_fields();
                 let done = self.pivot_fills.remove(&pivot::name_key(&p.name));
                 let fill = match done {
                     Some(f) => Ok(f.fill),

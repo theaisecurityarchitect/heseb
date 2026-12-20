@@ -18,9 +18,16 @@ use crate::decode::suggest;
 use crate::formula::Value;
 use crate::formula::ast::ErrKind;
 use crate::formula::functions::pivot::Label;
-use crate::model::{Slicer, SlicerTitle, Workbook};
+use crate::model::{Slicer, SlicerTitle, Timeline, TimelineLevel, Workbook};
 use crate::numfmt;
 use crate::xml::{XmlError, attr};
+
+/// A slicer or a timeline of a copied sheet, in the words of the
+/// instructions.
+pub(super) enum Said {
+    Slicer(Slicer),
+    Timeline(Timeline),
+}
 
 /// A pivot table of the workbook.
 #[derive(Debug, Clone)]
@@ -29,9 +36,9 @@ pub(super) struct OldPivot {
     pub(super) part: String,
     pub(super) name: String,
     /// The part that holds what it sums up.
-    cache: String,
+    pub(super) cache: String,
     /// The cells it sums up.
-    source: Option<(usize, Range)>,
+    pub(super) source: Option<(usize, Range)>,
 }
 
 /// The most labels of a field with a slicer.
@@ -215,65 +222,15 @@ impl Work<'_, '_> {
         looks: &mut StyleBook,
     ) -> Result<HashMap<(usize, usize), (SlicerOf, String)>, String> {
         let mut out = HashMap::new();
-        let lower = |s: &str| s.trim().to_lowercase();
         for (si, sheet) in wb.sheets.iter().enumerate() {
             for (i, s) in sheet.slicers.iter().enumerate() {
                 let path = format!("/add/{}/slicers/{i}", esc(&sheet.name));
                 if s.table.is_some() || s.pivot.0.is_empty() {
                     continue;
                 }
-                let mut found: Vec<&OldPivot> = Vec::new();
-                let mut new = 0;
-                for want in s.pivot.0.iter().take(self.limits.pivots) {
-                    let want = lower(want);
-                    let mut all: Vec<&OldPivot> =
-                        old.iter().filter(|p| lower(&p.name) == want).collect();
-                    // With the name of its sheet, as in a formula.
-                    if let (true, Some((on, name))) = (all.is_empty(), want.rsplit_once('!')) {
-                        let bare = on.strip_prefix('\'').and_then(|o| o.strip_suffix('\''));
-                        let on = bare.map_or_else(|| on.to_owned(), |o| o.replace("''", "'"));
-                        all = (old.iter())
-                            .filter(|p| lower(&p.name) == name)
-                            .filter(|p| lower(&self.book.sheets[p.sheet].name) == on)
-                            .collect();
-                    }
-                    match all[..] {
-                        [] => new += 1,
-                        [one] => found.push(one),
-                        _ => match all.iter().find(|p| p.sheet == si) {
-                            Some(one) => found.push(one),
-                            None => {
-                                let message = format!(
-                                    "several sheets have a pivot table named \"{}\"",
-                                    all[0].name
-                                );
-                                let hint = "put the slicer on the sheet of the one that is meant, or name that sheet as well, such as \"Sheet!Name\"";
-                                self.err(&format!("{path}/pivot"), message, Some(hint.into()));
-                            }
-                        },
-                    }
-                }
-                if found.is_empty() || !self.problems.is_empty() {
+                let Some(found) = self.find_old(&s.pivot.0, si, old, &path) else {
                     continue;
-                }
-                found.sort_by(|a, b| (a.sheet, &a.part).cmp(&(b.sheet, &b.part)));
-                found.dedup_by(|a, b| a.part == b.part);
-                let other = found.iter().find(|p| p.cache != found[0].cache);
-                if new > 0 || other.is_some() {
-                    let message = match other {
-                        Some(p) => format!(
-                            "the pivot tables \"{}\" and \"{}\" do not share their source in the file",
-                            found[0].name, p.name
-                        ),
-                        None => format!(
-                            "the workbook has \"{}\" already, and the others are new",
-                            found[0].name
-                        ),
-                    };
-                    let hint = "give each a slicer of its own";
-                    self.err(&format!("{path}/pivot"), message, Some(hint.into()));
-                    continue;
-                }
+                };
                 let others = old.iter().filter(|p| p.cache == found[0].cache);
                 let others: Vec<String> = others.map(|p| p.part.clone()).collect();
                 let one = self.old_slicer(&found, &others, &s.column, tabs, &path, looks)?;
@@ -281,6 +238,70 @@ impl Work<'_, '_> {
             }
         }
         Ok(out)
+    }
+
+    /// The pivot tables of the workbook a slicer or a timeline names, or
+    /// `None` if they are new, or if something is wrong, which is said.
+    pub(super) fn find_old<'o>(
+        &mut self,
+        names: &[String],
+        si: usize,
+        old: &'o [OldPivot],
+        path: &str,
+    ) -> Option<Vec<&'o OldPivot>> {
+        let lower = |s: &str| s.trim().to_lowercase();
+        let mut found: Vec<&OldPivot> = Vec::new();
+        let mut new = 0;
+        for want in names.iter().take(self.limits.pivots) {
+            let want = lower(want);
+            let mut all: Vec<&OldPivot> = old.iter().filter(|p| lower(&p.name) == want).collect();
+            // With the name of its sheet, as in a formula.
+            if let (true, Some((on, name))) = (all.is_empty(), want.rsplit_once('!')) {
+                let bare = on.strip_prefix('\'').and_then(|o| o.strip_suffix('\''));
+                let on = bare.map_or_else(|| on.to_owned(), |o| o.replace("''", "'"));
+                all = (old.iter())
+                    .filter(|p| lower(&p.name) == name)
+                    .filter(|p| lower(&self.book.sheets[p.sheet].name) == on)
+                    .collect();
+            }
+            match all[..] {
+                [] => new += 1,
+                [one] => found.push(one),
+                _ => match all.iter().find(|p| p.sheet == si) {
+                    Some(one) => found.push(one),
+                    None => {
+                        let message = format!(
+                            "several sheets have a pivot table named \"{}\"",
+                            all[0].name
+                        );
+                        let hint = "put it on the sheet of the one that is meant, or name that sheet as well, such as \"Sheet!Name\"";
+                        self.err(&format!("{path}/pivot"), message, Some(hint.into()));
+                    }
+                },
+            }
+        }
+        if found.is_empty() || !self.problems.is_empty() {
+            return None;
+        }
+        found.sort_by(|a, b| (a.sheet, &a.part).cmp(&(b.sheet, &b.part)));
+        found.dedup_by(|a, b| a.part == b.part);
+        let other = found.iter().find(|p| p.cache != found[0].cache);
+        if new > 0 || other.is_some() {
+            let message = match other {
+                Some(p) => format!(
+                    "the pivot tables \"{}\" and \"{}\" do not share their source in the file",
+                    found[0].name, p.name
+                ),
+                None => format!(
+                    "the workbook has \"{}\" already, and the others are new",
+                    found[0].name
+                ),
+            };
+            let hint = "give each one of its own";
+            self.err(&format!("{path}/pivot"), message, Some(hint.into()));
+            return None;
+        }
+        Some(found)
     }
 
     fn old_slicer(
@@ -545,7 +566,7 @@ impl Work<'_, '_> {
 
     /// The labels of a column of a source in the order of the cells, and
     /// whether some are not known.
-    fn labels_in(
+    pub(super) fn labels_in(
         &mut self,
         sheet: usize,
         r: Range,
@@ -598,7 +619,7 @@ impl Work<'_, '_> {
 
     /// The number by which slicers know a source; it gets one if it has
     /// none.
-    fn source_number(&mut self, part: &str, text: &mut String) -> Result<u32, String> {
+    pub(super) fn source_number(&mut self, part: &str, text: &mut String) -> Result<u32, String> {
         let bad = |e: XmlError| format!("the part {part} cannot be read: {e}");
         let mut own = None;
         patch::map_elements(text, &mut |at| {
@@ -703,21 +724,48 @@ impl Work<'_, '_> {
     /// The slicers of a sheet in the words of the instructions, for a copy of
     /// it. Tables are called as on the sheet itself. Where the pivot tables
     /// stand on another sheet, that is given as well.
-    pub(super) fn slicers_said(
-        &mut self,
-        si: usize,
-    ) -> Result<Vec<(Slicer, Option<usize>)>, String> {
+    pub(super) fn slicers_said(&mut self, si: usize) -> Result<Vec<(Said, Option<usize>)>, String> {
         let part = self.book.sheets[si].part.clone();
         let parts: Vec<String> = rels(&mut self.book.pkg, &part)?
             .into_iter()
-            .filter(|r| !r.external && r.kind.ends_with("/slicer"))
+            .filter(|r| {
+                !r.external && (r.kind.ends_with("/slicer") || r.kind.ends_with("/timeline"))
+            })
             .map(|r| r.target)
             .filter(|t| self.book.pkg.has(t))
             .collect();
-        let mut found: Vec<(String, String, Slicer)> = Vec::new();
+        // Slicers, and timelines with what they show.
+        let mut found: Vec<(String, String, Slicer, Option<Option<TimelineLevel>>)> = Vec::new();
         for part in parts {
             let text = self.book.pkg.read_text(&part)?;
             patch::map_elements(&text, &mut |at| {
+                if at.name == "timeline" && at.depth == 1 && found.len() < MAX_COPIED {
+                    let get = |k: &str| attr(at.attrs, k).map(|v| crate::book::unescape_x(&v));
+                    let style = get("style").and_then(|s| {
+                        let s = s.strip_prefix("TimeSlicerStyle")?.to_ascii_lowercase();
+                        (s.starts_with("light") || s.starts_with("dark")).then_some(s)
+                    });
+                    let title = match get("showHeader").as_deref() {
+                        Some("0" | "false") => SlicerTitle::None,
+                        _ => get("caption").map_or(SlicerTitle::Column, SlicerTitle::Text),
+                    };
+                    let level = match number(at.attrs, "level") {
+                        Some(0) => Some(TimelineLevel::Years),
+                        Some(1) => Some(TimelineLevel::Quarters),
+                        Some(3) => Some(TimelineLevel::Days),
+                        _ => Some(TimelineLevel::Months),
+                    };
+                    let one = Slicer {
+                        style,
+                        title,
+                        width: 480.0,
+                        height: 144.0,
+                        ..Slicer::default()
+                    };
+                    let name = get("name").unwrap_or_default();
+                    found.push((name, get("cache").unwrap_or_default(), one, Some(level)));
+                    return Change::default();
+                }
                 if at.name != "slicer" || found.len() >= MAX_COPIED {
                     return Change::default();
                 }
@@ -740,7 +788,7 @@ impl Work<'_, '_> {
                     ..Slicer::default()
                 };
                 let name = get("name").unwrap_or_default();
-                found.push((name, get("cache").unwrap_or_default(), one));
+                found.push((name, get("cache").unwrap_or_default(), one, None));
                 Change::default()
             })
             .map_err(|e| format!("the part {part} cannot be read: {e}"))?;
@@ -763,14 +811,23 @@ impl Work<'_, '_> {
             let columns = ids.columns.into_iter().zip(t.columns).collect();
             tables.insert(ids.id, (t.name, columns));
         }
+        let timed: Vec<super::pivots::OldCache> = (self.old_timed()?.into_iter())
+            .map(|t| super::pivots::OldCache {
+                name: t.name,
+                table: None,
+                column: t.column,
+                pivots: t.pivots,
+            })
+            .collect();
         let spots = self.spots(&part)?;
         let sheet = self.sheets[si].as_ref();
         let sizes = sheet.map(super::looks::sizes).transpose();
         let sizes = sizes.map_err(|e| format!("a sheet cannot be read: {e}"))?;
         let mut out = Vec::new();
-        for (name, cache, mut one) in found {
+        for (name, cache, mut one, level) in found {
             let mut elsewhere = None;
-            let Some(c) = caches.iter().find(|c| c.name == cache) else {
+            let pool = if level.is_some() { &timed } else { &caches };
+            let Some(c) = pool.iter().find(|c| c.name == cache) else {
                 continue;
             };
             match c.table {
@@ -828,7 +885,21 @@ impl Work<'_, '_> {
                     one.height = (h as f64 / EMU).clamp(20.0, 10_000.0).round();
                 }
             }
-            out.push((one, elsewhere));
+            let said = match level {
+                Some(level) => Said::Timeline(Timeline {
+                    pivot: one.pivot,
+                    column: one.column,
+                    at: one.at,
+                    width: one.width,
+                    height: one.height,
+                    title: one.title,
+                    level,
+                    style: one.style,
+                    alt: None,
+                }),
+                None => Said::Slicer(one),
+            };
+            out.push((said, elsewhere));
         }
         Ok(out)
     }
@@ -866,7 +937,7 @@ impl Work<'_, '_> {
                     };
                     now.size = get("cx").zip(get("cy"));
                 }
-                ("slicer", _) => {
+                ("slicer" | "timeslicer", _) => {
                     let name = attr(at.attrs, "name").unwrap_or_default();
                     now.name = crate::book::unescape_x(&name);
                     out.push(now.clone());

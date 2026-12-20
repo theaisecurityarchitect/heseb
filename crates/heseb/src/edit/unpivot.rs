@@ -38,6 +38,8 @@ struct Cache {
     name: String,
     part: String,
     pivots: Vec<(u32, String)>,
+    /// The column it filters by.
+    source: String,
 }
 
 impl Shown {
@@ -57,7 +59,9 @@ impl Work<'_, '_> {
     pub(super) fn unpivot(&mut self, edit: &Edit) -> Result<Vec<Key>, String> {
         let mut cleared = Vec::new();
         let wanted = |w: &Which| *w != Which::None;
-        if !(edit.remove.values()).any(|r| wanted(&r.pivots) || wanted(&r.slicers)) {
+        if !(edit.remove.values())
+            .any(|r| wanted(&r.pivots) || wanted(&r.slicers) || wanted(&r.timelines))
+        {
             return Ok(cleared);
         }
         let shown = self.slicers_shown()?;
@@ -84,13 +88,18 @@ impl Work<'_, '_> {
                     .filter(|c| c.formula.is_none() && super::grow::filled(c));
                 cleared.extend(filled.map(|c| (si, c.row, c.col)));
             }
-            let mine: Vec<&str> = (shown.iter())
-                .filter(|s| s.sheet == si && !s.time)
-                .map(|s| s.name.as_str())
-                .collect();
-            let picked = self.named_things(&ask.slicers, &mine, &format!("{path}/slicers"));
-            gone.slicers
-                .extend(picked.into_iter().map(|i| (false, low(mine[i]))));
+            for (time, which, key) in [
+                (false, &ask.slicers, "slicers"),
+                (true, &ask.timelines, "timelines"),
+            ] {
+                let mine: Vec<&str> = (shown.iter())
+                    .filter(|s| s.sheet == si && s.time == time)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                let picked = self.named_things(which, &mine, &format!("{path}/{key}"));
+                gone.slicers
+                    .extend(picked.into_iter().map(|i| (time, low(mine[i]))));
+            }
         }
         if !self.problems.is_empty() {
             return Ok(cleared);
@@ -120,6 +129,18 @@ impl Work<'_, '_> {
         if gone.pivots.is_empty() && gone.slicers.is_empty() {
             return Ok(cleared);
         }
+        // Excel lets the days a timeline chose go with it.
+        for c in caches.iter().filter(|c| c.part.contains("/timelineCache")) {
+            let mut mine = shown.iter().filter(|s| s.cache == c.name).peekable();
+            if mine.peek().is_none() || !mine.all(|s| gone.slicers.contains(&s.key())) {
+                continue;
+            }
+            for (tab, name) in c.pivots.iter().filter(|p| !lost.contains(*p)) {
+                if let Some(si) = tabs.iter().position(|t| t == tab) {
+                    self.untime(si, name, &c.source)?;
+                }
+            }
+        }
         let mut graft = Graft::new(self, None)?;
         graft.take_pivots(&gone, &lost, &shown, &caches)?;
         graft.finish()?;
@@ -133,6 +154,82 @@ impl Work<'_, '_> {
             }
         }
         Ok(cleared)
+    }
+
+    /// Takes out of a pivot table the days a timeline that goes chose, as
+    /// Excel does, and asks Excel to fill it again.
+    fn untime(&mut self, si: usize, name: &str, source: &str) -> Result<(), String> {
+        let sheet = self.book.sheets[si].part.clone();
+        let found = listed(&mut self.book.pkg, &sheet, "/pivotTable")?;
+        let Some((part, ..)) = found.into_iter().find(|p| p.1 == name) else {
+            return Ok(());
+        };
+        let Some(cache) = rels(&mut self.book.pkg, &part)?
+            .into_iter()
+            .find(|r| !r.external && r.kind.ends_with("/pivotCacheDefinition"))
+            .map(|r| r.target)
+        else {
+            return Ok(());
+        };
+        fn bad(part: &str) -> impl Fn(XmlError) -> String + '_ {
+            move |e| format!("the part {part} cannot be read: {e}")
+        }
+        let text = self.book.pkg.read_text(&cache)?;
+        let mut fields = Vec::new();
+        patch::map_elements(&text, &mut |at| {
+            if at.name == "cacheField" && at.depth == 2 {
+                let name = attr(at.attrs, "name").unwrap_or_default();
+                fields.push(crate::book::unescape_x(&name));
+            }
+            Change::default()
+        })
+        .map_err(bad(&cache))?;
+        let Some(field) = fields.iter().position(|f| f == source) else {
+            return Ok(());
+        };
+        let table = self.book.pkg.read_text(&part)?;
+        let (mut cut, mut left) = (0, 0);
+        let new = patch::map_elements(&table, &mut |at| {
+            // Those of the table, not those inside one.
+            if at.name != "filter" || at.depth != 2 {
+                return Change::default();
+            }
+            let date = attr(at.attrs, "type").is_some_and(|t| t.starts_with("date"));
+            if date && number(at.attrs, "fld") == Some(field as u32) {
+                cut += 1;
+                Change::gone()
+            } else {
+                left += 1;
+                Change::default()
+            }
+        })
+        .map_err(bad(&part))?;
+        let Some(table) = new.filter(|_| cut > 0) else {
+            return Ok(());
+        };
+        let table = match left {
+            0 => without_hollow(table, &["filters"]).map_err(bad(&part))?,
+            n => patch::set_attributes(&table, 1, "filters", &[("count", &n.to_string())])
+                .ok()
+                .flatten()
+                .unwrap_or(table),
+        };
+        self.book.pkg.write(&part, table.into_bytes());
+        let set = [("refreshOnLoad", "1")];
+        if let Some(new) = patch::set_attributes(&text, 0, "pivotCacheDefinition", &set)
+            .ok()
+            .flatten()
+        {
+            self.book.pkg.write(&cache, new.into_bytes());
+        }
+        self.warn(
+            "/remove",
+            format!(
+                "the pivot table \"{name}\" loses the days its timeline chose; its cells keep the numbers of those days until it is refreshed in Excel"
+            ),
+            None,
+        );
+        Ok(())
     }
 
     /// Those of some things that are named.
@@ -209,11 +306,14 @@ impl Work<'_, '_> {
                 name: String::new(),
                 part: r.target.clone(),
                 pivots: Vec::new(),
+                source: String::new(),
             };
             patch::map_elements(&text, &mut |at| {
                 let name = attr(at.attrs, "name").unwrap_or_default().into_owned();
                 if at.depth == 0 {
                     one.name = name;
+                    let source = attr(at.attrs, "sourceName").unwrap_or_default();
+                    one.source = crate::book::unescape_x(&source);
                 } else if at.name == "pivotTable" {
                     one.pivots
                         .push((number(at.attrs, "tabId").unwrap_or(0), name));
