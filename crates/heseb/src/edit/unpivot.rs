@@ -130,6 +130,7 @@ impl Work<'_, '_> {
             return Ok(cleared);
         }
         // Excel lets the days a timeline chose go with it.
+        let mut untimed: Vec<(String, String)> = Vec::new();
         for c in caches.iter().filter(|c| c.part.contains("/timelineCache")) {
             let mut mine = shown.iter().filter(|s| s.cache == c.name).peekable();
             if mine.peek().is_none() || !mine.all(|s| gone.slicers.contains(&s.key())) {
@@ -137,13 +138,16 @@ impl Work<'_, '_> {
             }
             for (tab, name) in c.pivots.iter().filter(|p| !lost.contains(*p)) {
                 if let Some(si) = tabs.iter().position(|t| t == tab) {
-                    self.untime(si, name, &c.source)?;
+                    if let Some(cache) = self.untime(si, name, &c.source)? {
+                        untimed.push((cache, name.clone()));
+                    }
                 }
             }
         }
         let mut graft = Graft::new(self, None)?;
         graft.take_pivots(&gone, &lost, &shown, &caches)?;
         graft.finish()?;
+        self.refill(&untimed)?;
         for si in 0..self.book.sheets.len() {
             let changed = gone.pivots.contains_key(&si)
                 || (shown.iter()).any(|s| s.sheet == si && gone.slicers.contains(&s.key()));
@@ -158,18 +162,18 @@ impl Work<'_, '_> {
 
     /// Takes out of a pivot table the days a timeline that goes chose, as
     /// Excel does, and asks Excel to fill it again.
-    fn untime(&mut self, si: usize, name: &str, source: &str) -> Result<(), String> {
+    fn untime(&mut self, si: usize, name: &str, source: &str) -> Result<Option<String>, String> {
         let sheet = self.book.sheets[si].part.clone();
         let found = listed(&mut self.book.pkg, &sheet, "/pivotTable")?;
         let Some((part, ..)) = found.into_iter().find(|p| p.1 == name) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(cache) = rels(&mut self.book.pkg, &part)?
             .into_iter()
             .find(|r| !r.external && r.kind.ends_with("/pivotCacheDefinition"))
             .map(|r| r.target)
         else {
-            return Ok(());
+            return Ok(None);
         };
         fn bad(part: &str) -> impl Fn(XmlError) -> String + '_ {
             move |e| format!("the part {part} cannot be read: {e}")
@@ -185,7 +189,7 @@ impl Work<'_, '_> {
         })
         .map_err(bad(&cache))?;
         let Some(field) = fields.iter().position(|f| f == source) else {
-            return Ok(());
+            return Ok(None);
         };
         let table = self.book.pkg.read_text(&part)?;
         let (mut cut, mut left) = (0, 0);
@@ -205,7 +209,7 @@ impl Work<'_, '_> {
         })
         .map_err(bad(&part))?;
         let Some(table) = new.filter(|_| cut > 0) else {
-            return Ok(());
+            return Ok(None);
         };
         let table = match left {
             0 => without_hollow(table, &["filters"]).map_err(bad(&part))?,
@@ -222,13 +226,62 @@ impl Work<'_, '_> {
         {
             self.book.pkg.write(&cache, new.into_bytes());
         }
-        self.warn(
-            "/remove",
-            format!(
-                "the pivot table \"{name}\" loses the days its timeline chose; its cells keep the numbers of those days until it is refreshed in Excel"
-            ),
-            None,
-        );
+        Ok(Some(cache))
+    }
+
+    /// Lets Excel fill the pivot tables anew that lost the days of their
+    /// timelines, and says which. It does so when it opens the file only if
+    /// no slicer or timeline knows their source by its number any more.
+    fn refill(&mut self, untimed: &[(String, String)]) -> Result<(), String> {
+        if untimed.is_empty() {
+            return Ok(());
+        }
+        const NUMBERED: &str = "{725AE2AE-9491-48be-B2B4-4EB974FC3084}";
+        let book = self.book.workbook_part.clone();
+        let mut used: HashSet<u32> = HashSet::new();
+        for r in rels(&mut self.book.pkg, &book)? {
+            let kind = r.kind.ends_with("/slicerCache") || r.kind.ends_with("/timelineCache");
+            if r.external || !kind || !self.book.pkg.has(&r.target) {
+                continue;
+            }
+            let text = self.book.pkg.read_text(&r.target)?;
+            patch::map_elements(&text, &mut |at| {
+                used.extend(number(at.attrs, "pivotCacheId"));
+                Change::default()
+            })
+            .map_err(|e| format!("the part {} cannot be read: {e}", r.target))?;
+        }
+        for (cache, name) in untimed {
+            let bad = |e: XmlError| format!("the part {cache} cannot be read: {e}");
+            let text = self.book.pkg.read_text(cache)?;
+            let mut own = None;
+            patch::map_elements(&text, &mut |at| {
+                own = own.or(number(at.attrs, "pivotCacheId").filter(|_| at.depth > 0));
+                Change::default()
+            })
+            .map_err(bad)?;
+            let free = own.is_none_or(|id| !used.contains(&id));
+            if free {
+                let left = patch::remove_elements(&text, &mut |n, attrs| {
+                    n == "ext" && attr(attrs, "uri").is_some_and(|u| u == NUMBERED)
+                })
+                .map_err(bad)?;
+                if let Some(left) = left {
+                    let left = without_hollow(left, &["extLst"]).map_err(bad)?;
+                    self.book.pkg.write(cache, left.into_bytes());
+                }
+            }
+            let message = if free {
+                format!(
+                    "the pivot table \"{name}\" loses the days its timeline chose; Excel fills it anew when it opens the file, and other programs show the numbers of those days"
+                )
+            } else {
+                format!(
+                    "the pivot table \"{name}\" loses the days its timeline chose; its cells keep the numbers of those days until it is refreshed in Excel, as a slicer or a timeline still filters its source"
+                )
+            };
+            self.warn("/remove", message, None);
+        }
         Ok(())
     }
 

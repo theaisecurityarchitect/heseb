@@ -710,6 +710,9 @@ pub(crate) struct Host {
     /// slicers in small letters.
     pub(crate) pivots: BTreeMap<String, String>,
     pub(crate) slicers: HashSet<String>,
+    /// The names of what its slicers and timelines remember, in small
+    /// letters, which no new one may have.
+    pub(crate) remembered: HashSet<String>,
     /// What its slicers of tables remember, by the sheet and the column.
     pub(crate) caches: Vec<((usize, SlicerOf), String)>,
     /// The slicers that filter pivot tables it has, by their sheet and place,
@@ -2107,6 +2110,7 @@ impl Builder<'_> {
         self.ready = host.ready;
         self.ready_timed = host.ready_timed;
         self.taken_slicers = host.slicers;
+        self.taken_names.extend(host.remembered);
         self.slicer_caches = host.caches.into_iter().collect();
         for t in host.tables {
             self.taken_names.insert(t.name.to_lowercase());

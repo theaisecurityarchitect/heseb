@@ -364,6 +364,10 @@ impl Work<'_, '_> {
         }
         let mut host = self.host(&near, &HashSet::new())?;
         host.slicers = self.old_names()?;
+        host.remembered = (self.old_caches()?.into_iter().map(|c| c.name))
+            .chain(self.old_timed()?.into_iter().map(|t| t.name))
+            .map(|n| n.to_lowercase())
+            .collect();
         let shifted = self.sources(&wb, &mut host.sheets, looks)?;
         if !self.problems.is_empty() {
             return Ok(None);

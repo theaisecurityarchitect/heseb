@@ -50,7 +50,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Tables with filters, totals, striping; filter buttons on ranges
 - [x] Filters on ranges with their conditions set, and the rows hidden
 - [x] Filters of tables with conditions; sorting by columns with given
-      values; subtotals that leave out hidden rows
+      values, also by calculated columns and over rows with formulas of their own; subtotals that leave out hidden rows (compared with Excel)
 - [x] Frozen panes, zoom
 - [x] Split views
 - [x] Data validation: lists, ranges, messages
@@ -59,7 +59,8 @@ An item is ticked when it works, is tested and is documented.
 - [x] Pivot tables with their numbers stored in the file
 - [x] Items and lines of pivot tables described in full, so that other programs tell totals from other lines
 - [x] Slicers of tables (opened in Excel, where they work)
-- [x] Filters of the fields of pivot tables, and names for them
+- [x] Filters of the fields of pivot tables, and names for them; filters by conditions on labels and values and by the top ones (compared with Excel)
+- [x] Formulas that read the cells of pivot tables have their results, and pivot tables sum up the cells of others (compared with Excel)
 - [x] Slicers of pivot tables, one for several of them too (seen in Excel, where they work)
 - [x] Values of pivot tables shown as parts, running totals, ranks and differences (compared with Excel)
 - [x] Calculated fields of pivot tables, also reading each other, worked out from the sums as Excel does, with filters, shown-as values, slicers and `GETPIVOTDATA` (about 2,100 cells compared with Excel after it filled the tables again, also added to an existing workbook)
@@ -69,7 +70,8 @@ An item is ticked when it works, is tested and is documented.
 
 ## 5. Charts and pictures
 - [x] Charts: column, bar, line, area, pie, doughnut, scatter, radar, stock, combined
-- [x] Bubble charts
+- [x] Bubble charts, with negative sizes and scaled bubbles
+- [x] Charts whose cells a name works out, also following the changes of a workbook
 - [x] Waterfalls, treemaps, sunbursts, histograms, pareto charts, box plots and funnels (each seen drawn in Excel 16.118 for Mac)
 - [x] Axes, titles, legends, labels, trend lines, own colours
 - [x] Charts in the colours of a theme of one's own
@@ -95,7 +97,8 @@ An item is ticked when it works, is tested and is documented.
 - [x] Looks of cells and columns, widths and heights of an existing XLSX changed
 - [x] Charts, pictures, boxes, shapes, rules, small charts, notes, comments and links added to sheets of an existing XLSX and taken out of them (opened in Excel)
 - [x] Filters with conditions set on sheets and tables of an existing XLSX, with the rows they hide and the sums of what is seen; tables with totals or without a header laid over cells (compared with Excel)
-- [x] Pivot tables and slicers added to sheets of an existing XLSX, slicers also for the pivot tables it has, and both taken out (opened in Excel)
+- [x] Pivot tables and slicers added to sheets of an existing XLSX, slicers also for the pivot tables it has, for their grouped fields and for data from other files, and both taken out (opened in Excel)
+- [x] Columns of tables of an existing XLSX renamed, and everything that names them follows (compared with Excel)
 - [x] Sheets of an existing XLSX laid out anew: merged cells, tables over cells, view, tab colour, protection, filter buttons, print (opened in Excel)
 - [x] What stands below a table moved down when it grows
 - [x] Change an existing XLSX by JSON instructions and leave everything else in it untouched

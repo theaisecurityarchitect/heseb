@@ -117,13 +117,14 @@ impl Work<'_, '_> {
             there.push((c.column, c.pivots, "slicer", c.name));
         }
         // The pivot tables and columns that get one, and the slicers asked
-        // for with them.
-        let mut taken: HashSet<(String, String)> = HashSet::new();
-        for sheet in &wb.sheets {
+        // for with them, by the number of the sheet and the name.
+        let mut taken: HashSet<(u32, String, String)> = HashSet::new();
+        for (si, sheet) in wb.sheets.iter().enumerate() {
             for s in sheet.slicers.iter().filter(|s| s.table.is_none()) {
-                for p in &s.pivot.0 {
-                    let p = p.rsplit('!').next().unwrap_or(p);
-                    taken.insert((p.trim().to_lowercase(), s.column.trim().to_lowercase()));
+                for p in self.named_quietly(&s.pivot.0, si, old) {
+                    let tab = tabs.get(p.sheet).copied().unwrap_or(0);
+                    let column = s.column.trim().to_lowercase();
+                    taken.insert((tab, p.name.trim().to_lowercase(), column));
                 }
             }
         }
@@ -155,15 +156,16 @@ impl Work<'_, '_> {
                 // One timeline or slicer for a column of a pivot table.
                 let mut clash = None;
                 for p in &found {
-                    let key = (p.name.trim().to_lowercase(), column.clone());
                     let tab = tabs.get(p.sheet).copied().unwrap_or(0);
-                    let had = there.iter().find(|(c, pivots, _, _)| {
-                        c.trim().to_lowercase() == column
+                    let key = (tab, p.name.trim().to_lowercase(), column.clone());
+                    let had = there.iter().find(|(c, pivots, kind, name)| {
+                        let shared = *kind == "timeline" && together.as_ref() == Some(name);
+                        !shared
+                            && c.trim().to_lowercase() == column
                             && pivots
                                 .iter()
-                                .any(|(t, n)| *t == tab && n.trim().to_lowercase() == key.0)
+                                .any(|(t, n)| *t == tab && n.trim().to_lowercase() == key.1)
                     });
-                    let had = had.filter(|_| together.is_none());
                     if let Some((_, _, kind, _)) = had {
                         clash = Some(format!(
                             "the pivot table \"{}\" has a {kind} for this column already",
@@ -198,6 +200,35 @@ impl Work<'_, '_> {
             }
         }
         Ok(out)
+    }
+
+    /// The pivot tables of the workbook some names mean, as far as they
+    /// are clear; what is not is said elsewhere.
+    fn named_quietly<'o>(
+        &self,
+        names: &[String],
+        si: usize,
+        old: &'o [OldPivot],
+    ) -> Vec<&'o OldPivot> {
+        let lower = |s: &str| s.trim().to_lowercase();
+        let mut out = Vec::new();
+        for want in names.iter().take(self.limits.pivots) {
+            let want = lower(want);
+            let mut all: Vec<&OldPivot> = old.iter().filter(|p| lower(&p.name) == want).collect();
+            if let (true, Some((on, name))) = (all.is_empty(), want.rsplit_once('!')) {
+                let bare = on.strip_prefix('\'').and_then(|o| o.strip_suffix('\''));
+                let on = bare.map_or_else(|| on.to_owned(), |o| o.replace("''", "'"));
+                all = (old.iter())
+                    .filter(|p| lower(&p.name) == name)
+                    .filter(|p| lower(&self.book.sheets[p.sheet].name) == on)
+                    .collect();
+            }
+            match all[..] {
+                [one] => out.push(one),
+                _ => out.extend(all.iter().find(|p| p.sheet == si)),
+            }
+        }
+        out
     }
 
     fn old_timeline(
@@ -421,7 +452,7 @@ impl Work<'_, '_> {
 /// a filter, or another filter of the field.
 fn choice(xml: &str, field: u32, from_1904: bool) -> Result<Chosen, XmlError> {
     let mut fields = 0u32;
-    let (mut other, mut between, mut mine) = (false, false, false);
+    let (mut other, mut between, mut mine, mut whole) = (false, false, false, false);
     let (mut from, mut to): (Option<f64>, Option<f64>) = (None, None);
     patch::map_elements(xml, &mut |at| {
         match (at.name, at.depth) {
@@ -442,6 +473,12 @@ fn choice(xml: &str, field: u32, from_1904: bool) -> Result<Chosen, XmlError> {
                     other |= !between;
                 }
             }
+            ("customFilters", _) if mine => {
+                other |= !attr(at.attrs, "and").is_some_and(|v| v == "1" || v == "true");
+            }
+            ("pivotFilter", _) if mine => {
+                whole = attr(at.attrs, "useWholeDay").is_some_and(|v| v == "1" || v == "true");
+            }
             ("customFilter", _) if mine => {
                 let val = attr(at.attrs, "val").and_then(|v| v.trim().parse::<f64>().ok());
                 match (attr(at.attrs, "operator").as_deref(), val) {
@@ -459,6 +496,10 @@ fn choice(xml: &str, field: u32, from_1904: bool) -> Result<Chosen, XmlError> {
     }
     if !between {
         return Ok(Chosen::All);
+    }
+    // A timeline chooses whole days.
+    if !whole {
+        return Ok(Chosen::Other);
     }
     let (shift, lowest) = if from_1904 {
         (FROM_1904, FROM_1904)

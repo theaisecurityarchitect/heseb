@@ -222,6 +222,15 @@ impl Work<'_, '_> {
         looks: &mut StyleBook,
     ) -> Result<HashMap<(usize, usize), (SlicerOf, String)>, String> {
         let mut out = HashMap::new();
+        let timed = if wb
+            .sheets
+            .iter()
+            .any(|s| s.slicers.iter().any(|l| l.table.is_none()))
+        {
+            self.old_timed()?
+        } else {
+            Vec::new()
+        };
         for (si, sheet) in wb.sheets.iter().enumerate() {
             for (i, s) in sheet.slicers.iter().enumerate() {
                 let path = format!("/add/{}/slicers/{i}", esc(&sheet.name));
@@ -231,6 +240,26 @@ impl Work<'_, '_> {
                 let Some(found) = self.find_old(&s.pivot.0, si, old, &path) else {
                     continue;
                 };
+                // A column of a pivot table has a slicer or a timeline.
+                let column = s.column.trim().to_lowercase();
+                let timeline = found.iter().find(|p| {
+                    let tab = tabs.get(p.sheet).copied().unwrap_or(0);
+                    let name = p.name.trim().to_lowercase();
+                    timed.iter().any(|t| {
+                        t.column.trim().to_lowercase() == column
+                            && (t.pivots.iter())
+                                .any(|(a, b)| *a == tab && b.trim().to_lowercase() == name)
+                    })
+                });
+                if let Some(p) = timeline {
+                    let message = format!(
+                        "the pivot table \"{}\" has a timeline for this column",
+                        p.name
+                    );
+                    let hint = "a column of a pivot table has one slicer or one timeline";
+                    self.err(&format!("{path}/column"), message, Some(hint.into()));
+                    continue;
+                }
                 let others = old.iter().filter(|p| p.cache == found[0].cache);
                 let others: Vec<String> = others.map(|p| p.part.clone()).collect();
                 let one = self.old_slicer(&found, &others, &s.column, tabs, &path, looks)?;

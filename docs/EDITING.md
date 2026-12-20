@@ -485,8 +485,10 @@ there twice, is an error. `notes` (and comments), `links`, `validations`,
 `conditional` and `sparklines` go by their cells. `pivots`, `slicers` and `timelines` go by
 their names; a pivot table takes its cells along, and the slicers and timelines
 that filter nothing else, with a warning. A pivot table whose timeline goes
-counts all days again once Excel refreshes it; until then its cells keep the
-numbers of the days the timeline chose, and a warning says so. Of a rule for more cells the rest stays. The places are those of the finished sheet. What is taken
+counts all days again: Excel fills it anew when it opens the file, while other
+programs show the numbers of the days the timeline chose. Where a slicer or
+another timeline still filters its source, Excel does that only once the
+pivot table is refreshed. A warning says which. Of a rule for more cells the rest stays. The places are those of the finished sheet. What is taken
 out goes before anything is added, so a chart can be replaced in one change,
 and nothing of it is left in the file.
 

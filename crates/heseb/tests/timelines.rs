@@ -466,3 +466,110 @@ fn timelines_come_along_with_copied_sheets() {
         );
     }
 }
+
+/// The workbook with some of its parts changed.
+fn altered(xlsx: &[u8], change: impl Fn(&str, String) -> String) -> Vec<u8> {
+    let parts: Vec<(String, Vec<u8>)> = fixture::unzip(xlsx)
+        .into_iter()
+        .map(|(name, bytes)| {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let new = change(&name, text);
+            (name, new.into_bytes())
+        })
+        .collect();
+    fixture::zip_of(&parts)
+}
+
+#[test]
+fn timelines_of_a_workbook_are_respected() {
+    let host = heseb::render(
+        &json!({ "heseb": 1, "lang": "de", "sheets": [data(),
+            { "name": "S", "pivots": [
+                { "name": "P", "source": "Data!A1:D8", "at": "A3", "rows": ["Region"], "values": ["Qty"] },
+                { "name": "Q", "source": "Data!A1:D8", "at": "D3", "rows": ["Kind"], "values": ["Qty"] }],
+              "timelines": [{ "pivot": "P", "column": "Day", "at": "G3" }] }] })
+        .to_string(),
+        &Limits::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    // A slicer for the column of a timeline.
+    let change =
+        json!({ "heseb": 1, "add": { "S": { "slicers": [{ "pivot": "P", "column": "Day" }] } } });
+    let problems = edit_refused(&host.xlsx, &change);
+    assert!(
+        problems.contains("has a timeline for this column"),
+        "{problems}"
+    );
+
+    // What a timeline remembers keeps its name, also without a defined name
+    // for it.
+    let bare = altered(&host.xlsx, |name, text| match name {
+        "xl/workbook.xml" => text.replace(
+            "<definedName name=\"NativeTimeline_Day\">#N/A</definedName>",
+            "",
+        ),
+        _ => text,
+    });
+    let change = json!({ "heseb": 1, "add": { "S": { "timelines": [{ "pivot": "Q", "column": "Day", "at": "G12" }] } } });
+    let parts = fixture::unzip(&edited(&bare, &change).xlsx);
+    let caches = all_of(&parts, "xl/timelineCaches/");
+    assert_eq!(caches.len(), 2);
+    assert!(
+        caches.iter().any(|c| c.contains("name=\"Q\"")),
+        "{caches:?}"
+    );
+
+    // Pivot tables of the same name on two sheets each get one.
+    let copied = edited(
+        &host.xlsx,
+        &json!({ "heseb": 1, "sheets": [{ "copy": "S", "as": "S2" }] }),
+    );
+    let change = json!({ "heseb": 1, "add": {
+        "S": { "timelines": [{ "pivot": "S!Q", "column": "Day", "at": "G20" }] },
+        "S2": { "timelines": [{ "pivot": "S2!Q", "column": "Day", "at": "G20" }] } } });
+    let parts = fixture::unzip(&edited(&copied.xlsx, &change).xlsx);
+    assert_eq!(all_of(&parts, "xl/timelineCaches/").len(), 4);
+
+    // A filter of days that are not whole, and one that is.
+    let filtered = |whole: &str| {
+        altered(&host.xlsx, |name, text| {
+            match name {
+            "xl/pivotTables/pivotTable2.xml" => text.replace(
+                "<pivotTableStyleInfo",
+                &format!("<filters count=\"1\"><filter fld=\"2\" type=\"dateBetween\" evalOrder=\"-1\" id=\"1\" name=\"Day\"><autoFilter ref=\"A1\"><filterColumn colId=\"0\"><customFilters and=\"1\"><customFilter operator=\"greaterThanOrEqual\" val=\"46023\"/><customFilter operator=\"lessThanOrEqual\" val=\"46112\"/></customFilters></filterColumn></autoFilter>{whole}</filter></filters><pivotTableStyleInfo"),
+            ),
+            _ => text,
+        }
+        })
+    };
+    let change = json!({ "heseb": 1, "add": { "S": { "timelines": [{ "pivot": "Q", "column": "Day", "at": "G12" }] } } });
+    let problems = edit_refused(&filtered(""), &change);
+    assert!(
+        problems.contains("otherwise than by the days between two dates"),
+        "{problems}"
+    );
+    let whole = "<extLst><ext uri=\"{0605FD5F-26C8-4aeb-8148-2DB25E43C511}\" xmlns:x15=\"http://schemas.microsoft.com/office/spreadsheetml/2010/11/main\"><x15:pivotFilter useWholeDay=\"1\"/></ext></extLst>";
+    let parts = fixture::unzip(&edited(&filtered(whole), &change).xlsx);
+    let caches = all_of(&parts, "xl/timelineCaches/").concat();
+    assert!(
+        caches.contains(
+            "<selection startDate=\"2026-01-01T00:00:00\" endDate=\"2026-03-31T00:00:00\"/>"
+        ),
+        "{caches}"
+    );
+
+    // One that cannot be read.
+    let broken = altered(&host.xlsx, |name, text| match name {
+        "xl/timelineCaches/timelineCache1.xml" => "<timelineCacheDefinition name=\"a\"><x".into(),
+        _ => text,
+    });
+    let change = json!({ "heseb": 1, "add": { "S": { "slicers": [{ "pivot": "Q", "column": "Kind", "at": "J3" }] } } });
+    match heseb::edit::edit(&broken, &change.to_string(), &Limits::default()) {
+        Err(e) => assert!(
+            e.to_string().contains("timelineCache1.xml cannot be read"),
+            "{e}"
+        ),
+        Ok(_) => panic!("a broken part was not noticed"),
+    }
+}
