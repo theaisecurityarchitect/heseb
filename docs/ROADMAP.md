@@ -42,7 +42,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Regular expressions, and `GROUPBY` and `PIVOTBY` in their plain forms
 - [x] `GROUPBY` and `PIVOTBY` with subtotals, shares and several functions, compared with results Excel stored in 87 formulas
 - [x] `GETPIVOTDATA` for the pivot tables Heseb fills
-- [ ] `FORECAST.ETS…`: Excel's search for the parameters is not published, so these stay with Excel
+- [x] `FORECAST.ETS` and its relatives: Excel's way is not published and was worked out from its answers; over 6,000 formulas give the same to ten digits and none another. What is not certain stays with Excel: some seasons it would find by itself, and times at uneven distances
 - [x] Results compared with those Excel stored in 352 workbooks of other people: 40,000 formulas are the same, each of the 12 that differ is explained (older versions of Excel, another language, errors stored in an older way)
 - [ ] The same for every function: those that none of these workbooks uses are checked against the documentation and independent calculations only
 
@@ -60,7 +60,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Items and lines of pivot tables described in full, so that other programs tell totals from other lines
 - [x] Slicers of tables (opened in Excel, where they work)
 - [x] Filters of the fields of pivot tables, and names for them
-- [x] Slicers of pivot tables, one for several of them too (the parts of the file are checked; not yet seen in Excel)
+- [x] Slicers of pivot tables, one for several of them too (seen in Excel, where they work)
 - [x] Sparklines
 
 ## 5. Charts and pictures
@@ -68,7 +68,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Bubble charts
 - [x] Axes, titles, legends, labels, trend lines, own colours
 - [x] Charts in the colours of a theme of one's own
-- [ ] Every kind of chart seen drawn in Excel (so far those of the examples; the others were seen in LibreOffice)
+- [x] Every kind of chart seen drawn in Excel (16.118 for Mac, 32 charts)
 - [x] Pictures (PNG, JPEG, GIF, BMP) and text boxes
 - [x] Other shapes: lines, arrows, rectangles, ovals and more, with text
 - [x] Shapes turned by an angle

@@ -13,6 +13,7 @@ mod database;
 mod datetime;
 mod dist;
 mod engineering;
+mod ets;
 mod finance;
 mod group;
 mod info;
@@ -175,10 +176,6 @@ const UNSUPPORTED: &[&str] = &[
     "DBCS",
     "EUROCONVERT",
     "FILTERXML",
-    "FORECAST.ETS",
-    "FORECAST.ETS.CONFINT",
-    "FORECAST.ETS.SEASONALITY",
-    "FORECAST.ETS.STAT",
     "IMAGE",
     "INFO",
     "JIS",
@@ -225,6 +222,7 @@ fn table() -> &'static HashMap<&'static str, FuncDef> {
             regexp::FUNCS,
             group::FUNCS,
             pivot::FUNCS,
+            ets::FUNCS,
         ] {
             for def in group {
                 m.insert(def.name, *def);

@@ -266,8 +266,10 @@ left to Excel, which calculates everything again when it opens the file:
 - functions that ask a server or read something outside the cells: the
   `CUBE…` functions, `WEBSERVICE`, `IMAGE`, `STOCKHISTORY`, `RTD`,
   `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, `CELL`
-- the `FORECAST.ETS…` functions,
-  `FILTERXML`, `EUROCONVERT`, and the functions for
+- `FORECAST.ETS` and its relatives when they are to find the season by
+  themselves and it is not plain (give the season: `12` for months, `0` for
+  none), and for times at uneven distances
+- `FILTERXML`, `EUROCONVERT`, and the functions for
   Japanese and Thai text
 - `VDB` from the middle of a period, `CONVERT` with the units `u` and `eV`,
   and `LINEST` and its relatives when the variables depend on each other

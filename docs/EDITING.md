@@ -380,9 +380,6 @@ call themselves, before or after Heseb.
 - In a workbook that counts dates from 1904, formulas that turn days into
   numbers or back, such as `YEAR` and `DATE`, are not calculated here; those
   the changes touch are left to Excel.
-- Whether Excel opens the written files without a message has not been
-  checked on this project's own machine: the checks so far read the files
-  back, test their XML and look at them in Quick Look.
 
 ## Limits
 
