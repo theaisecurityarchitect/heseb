@@ -2071,7 +2071,7 @@ pub fn edit_with(
             .filter(|g| g.repeats)
             .map(|g| g.by as usize)
             .sum::<usize>();
-        w.fill_rows(&repeats, &growths, f, &mut style_book, edit.fill)
+        w.fill_rows(&repeats, &growths, f, &mut style_book)
             .map_err(Error::Input)?;
     }
     if !w.problems.is_empty() {

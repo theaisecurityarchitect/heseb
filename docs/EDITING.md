@@ -260,8 +260,10 @@ A workbook made by hand in Excel can hold placeholders in its texts, such as
   "let": { "gross": "net * 1.19" } }
 ```
 
-Filled are the texts of cells, headers and footers, text boxes and shapes, and
-the titles in charts. The words are those of [new
+Filled are the texts of cells and those inside formulas, headers and footers,
+notes and comments, text boxes, shapes and diagrams (SmartArt), the titles in
+charts, the messages of rules for input, the addresses and tips of links, and
+the properties of the document such as its title. The words are those of [new
 workbooks](FORMAT.md#placeholders-and-repetition), without `each`, `if` and
 `components`, which belong to the JSON; the instructions themselves may use
 all of them, whether `fill` is given or not.
@@ -270,6 +272,14 @@ all of them, whether `fill` is given or not.
   `{{net}}` becomes a number and keeps the number format of the cell. `null`
   empties the cell. In a cell that shows dates, a text such as `"2026-12-19"`
   becomes a date.
+- In a formula, placeholders stand in its texts: `="Offer for {{customer.name}}"`.
+  A text there that is nothing but one placeholder takes the kind of the value,
+  so `="{{net}}"*1.19` becomes `=1250.5*1.19`. What the data gives cannot end
+  the text it stands in. Formulas in names, rules and charts are not filled.
+- In the address of a link, such as `https://example.org/offers/{{no}}`, a value
+  is written so that it stays one part of the address. Only an address that
+  begins with a placeholder leads where the data says, and it has to begin with
+  `https://`, `http://` or `mailto:`.
 - Formulas that read a filled cell are calculated again.
 - Where parts of a text have looks of their own, they keep them. A placeholder
   takes the look of the part it begins in.
@@ -277,8 +287,8 @@ all of them, whether `fill` is given or not.
 - A text from the data stays a text: it never becomes a formula, a code in a
   header or another placeholder.
 - A placeholder without a value is an error that names the place, such as
-  `/fill/Offer/B3`, `/fill/Offer/header`, `/fill/Offer/drawings` or
-  `/fill/Offer/charts`. Nothing is written then.
+  `/fill/Offer/B3`, `/fill/Offer/header`, `/fill/Offer/notes`,
+  `/fill/Offer/drawings`, `/fill/Offer/charts` or `/fill/properties`. Nothing is written then.
 - A header or footer holds 255 characters with its codes.
 - The header of a column of a table cannot be a placeholder, as Heseb does not
   rename columns.
@@ -369,9 +379,8 @@ call themselves, before or after Heseb.
 
 ## What is not done yet
 
-- Placeholders in formulas, notes, diagrams, names of sheets and the
-  properties of the document are not filled. Formulas, notes and diagrams
-  that hold some are named in a warning.
+- Placeholders in the names of sheets, in the formulas of names, rules and
+  charts, and on buttons and fields are not filled.
 - Rows cannot be removed from tables or put in between. Sheets cannot be added, removed or renamed.
 - Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the

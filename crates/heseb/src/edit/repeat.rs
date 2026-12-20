@@ -17,10 +17,9 @@ use super::patch::{self, cell_again, copy_attrs};
 use super::styles::StyleBook;
 use super::{Body, Key, MAX_NEW_BYTES, MAX_WORK, SetOp, Source, Work, esc, shared_formulas, shift};
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
-use crate::book::{FormulaKind, SheetData};
+use crate::book::SheetData;
 use crate::decode::{Cx, Decode, Defs, suggest};
 use crate::formula::ast::{AreaKind, Expr};
-use crate::xml::attr;
 
 /// The most rows of one block.
 const MAX_BLOCK: u32 = 1000;
@@ -434,15 +433,13 @@ impl Work<'_, '_> {
         self.index_arrays()
     }
 
-    /// Fills the repeated rows, each copy with its entry. `fill` says that
-    /// the rest of the workbook was filled before.
+    /// Fills the repeated rows, each copy with its entry.
     pub(super) fn fill_rows(
         &mut self,
         repeats: &[Repeat],
         growths: &[Growth],
         filler: &mut Filler,
         styles: &mut StyleBook,
-        fill: bool,
     ) -> Result<(), String> {
         let mut filled = Filled::new(self)?;
         let mut braces: Vec<Key> = Vec::new();
@@ -450,6 +447,8 @@ impl Work<'_, '_> {
         let growths = growths.iter().filter(|g| g.repeats);
         for (r, g) in repeats.iter().zip(growths) {
             let (mut texts, mut formulas, mut others) = (Vec::new(), Vec::new(), Vec::new());
+            // Formulas whose texts are filled, for each copy anew.
+            let mut own: Vec<(Key, Option<Expr>, Source)> = Vec::new();
             {
                 let Some(sheet) = self.sheets[r.sheet].as_ref() else {
                     continue;
@@ -464,19 +463,20 @@ impl Work<'_, '_> {
                 {
                     let key = (r.sheet, c.row, c.col);
                     if let Some(f) = &c.formula {
-                        if f.text.contains("{{") {
-                            braces.push(key);
+                        let source = super::fill::source_of(sheet, c, key);
+                        let e = grow::formula_of(c, masters);
+                        let mut asks = false;
+                        if let Some(e) = &e {
+                            e.walk(|e| asks |= matches!(e, Expr::Str(s) if s.contains("{{")));
                         }
-                        let array = matches!(f.kind, FormulaKind::Array { .. });
-                        let more = attr(sheet.slice(c.attrs), "cm")
-                            .filter(|_| array)
-                            .and_then(|v| v.trim().parse().ok());
-                        let source = Source {
-                            cell: Some(key),
-                            array,
-                            more,
-                        };
-                        formulas.push((key, grow::formula_of(c, masters), source));
+                        if asks {
+                            own.push((key, e, source));
+                        } else {
+                            if f.text.contains("{{") {
+                                braces.push(key);
+                            }
+                            formulas.push((key, e, source));
+                        }
                     } else if let Some(found) = self.found(r.sheet, sheet, c) {
                         texts.push(found);
                     } else if grow::filled(c) {
@@ -486,7 +486,7 @@ impl Work<'_, '_> {
             }
             if r.list.is_empty() {
                 let texts = texts.into_iter().map(|f| f.key);
-                let formulas = formulas.into_iter().map(|f| f.0);
+                let formulas = formulas.into_iter().chain(own).map(|f| f.0);
                 for key in texts.chain(formulas).chain(others) {
                     self.set(key, plain(Body::Blank, &r.path));
                 }
@@ -498,11 +498,35 @@ impl Work<'_, '_> {
                 continue;
             }
             self.formulas_down(r, g, formulas);
+            let mut steps = 0u64;
+            for e in own.iter().filter_map(|o| o.1.as_ref()) {
+                e.walk(|_| steps += 1);
+            }
+            self.work = self.work.saturating_add(steps * r.list.len() as u64);
+            if self.work > MAX_WORK {
+                return Err("the formulas of the rows are too long to repeat that often".into());
+            }
             let numbers: Vec<Json> = (1..=r.list.len()).map(Json::from).collect();
             for (n, entry) in r.list.iter().enumerate() {
                 let mut names: Vec<(&str, &Json)> = vec![(&r.entry, entry)];
                 if let Some(index) = &r.index {
                     names.push((index, &numbers[n]));
+                }
+                for (key, e, source) in &own {
+                    let (si, row, col) = *key;
+                    let was = CellRef::new(row - g.first + r.first, col);
+                    let path = format!("{}/{was}/{n}", r.path);
+                    let down = n as u32 * r.height();
+                    let Some(e) = e.as_ref().and_then(|e| shift(e, i64::from(down), 0)) else {
+                        let message = format!(
+                            "repeated, the formula in {} would point outside the sheet",
+                            self.place(*key)
+                        );
+                        self.err(&path, message, None);
+                        continue;
+                    };
+                    let to = ((si, row + down, col), *source);
+                    self.fill_copied(filler, &e, &names, to, &path);
                 }
                 for f in &texts {
                     if self.problems.len() >= 100 {
@@ -516,9 +540,7 @@ impl Work<'_, '_> {
                 }
             }
         }
-        if !fill {
-            self.tell_braces(&braces, "/rows");
-        }
+        self.tell_braces(&braces, "/rows");
         self.finish_filled(filled)
     }
 

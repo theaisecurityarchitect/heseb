@@ -225,7 +225,7 @@ fn form() -> Vec<u8> {
                 ["Offer for {{customer.name}}", "{{customer.name}}"],
                 [{ "rich": [{ "text": "Total: ", "bold": true }, "{{total | ", { "text": "currency:EUR}} net", "italic": true }] }, "{{total}}"],
                 [{ "value": "{{day}}", "format": "yyyy-mm-dd" }, { "value": "{{day}}" }, "{{paid}}"],
-                [{ "formula": "=B2*2" }, { "formula": "=\"{{x}}\"" }, "{{none | default:''}}", "\\{{kept}}", "plain"],
+                [{ "formula": "=B2*2" }, { "formula": "=\"{{total}}\"*2&\" for {{customer.name}}\"" }, "{{none | default:''}}", "\\{{kept}}", "plain"],
                 [{ "formula": "=LEN(B1)" }]
             ],
             "print": { "header": { "left": "{{customer.name}}", "center": "{{customer.no}}" }, "footer": { "center": "Page {page}" } },
@@ -279,12 +279,126 @@ fn a_workbook_is_filled() {
     assert!(drawing.contains("<a:br/>"), "{drawing}");
     let chart = &all["xl/charts/chart1.xml"];
     assert!(chart.contains("Sales of R&amp;D"), "{chart}");
-    assert!(
-        done.warnings.iter().any(|w| w.message.contains("Offer!B4")),
-        "{:?}",
-        done.warnings
+    // In a formula a number is a number, and a text stays inside its quotes.
+    assert_eq!(
+        out["B4"],
+        "=201*2&\" for R&D <\"\"1\"\">\n2\" -> 402 for R&amp;D &lt;\"1\"&gt;\n2"
     );
     heseb::edit::inspect(&done.xlsx, &Limits::default()).expect("a sound file");
+}
+
+#[test]
+fn all_the_other_texts_are_filled() {
+    let file = render(&json!({
+        "heseb": 1,
+        "info": { "title": "Offer {{no}}", "company": "{{name}}", "custom": { "Client": "{{name}}" } },
+        "sheets": [{ "name": "Offer", "rows": [
+            [{ "value": "a", "note": "For {{name}}" }, { "value": "b", "comment": { "author": "Ann", "comment": "Ask {{name}}" } }],
+            [{ "value": "site", "link": { "to": "https://example.org/{{no}}?q=1", "tip": "To {{name}}" } }],
+            [{ "formula": "=\"{{no}}\"+1" }, { "formula": "=A3*2" }],
+            [1, { "formula": "=A4&\"{{name}}\"" }], [2, { "formula": "=A5&\"{{name}}\"" }]
+        ],
+        "validations": [{ "range": "C1", "allow": "whole", "min": 1, "max": 9, "prompt": { "title": "{{no}}", "text": "Ask {{name}}" } }] }]
+    }));
+    let data = json!({ "heseb": 1, "fill": true, "data": { "no": 7, "name": "A&B \"C\"" } });
+    let done = edit(&file, &data);
+    let all = parts(&done.xlsx);
+    for (part, text) in &all {
+        assert!(!text.contains("{{"), "{part}: {text}");
+    }
+    assert!(all["docProps/core.xml"].contains("Offer 7"));
+    assert!(all["docProps/app.xml"].contains("A&amp;B"));
+    assert!(all["docProps/custom.xml"].contains("A&amp;B"));
+    let out = cells(&done.xlsx, 0);
+    assert_eq!(out["A3"], "=7+1 -> 8");
+    assert_eq!(out["B3"], "=A3*2 -> 16");
+    assert!(out["B5"].ends_with("-> 2A&amp;B \"C\""), "{}", out["B5"]);
+    let rels = &all["xl/worksheets/_rels/sheet1.xml.rels"];
+    assert!(rels.contains("https://example.org/7?q=1"), "{rels}");
+    heseb::edit::inspect(&done.xlsx, &Limits::default()).expect("a sound file");
+}
+
+#[test]
+fn data_cannot_lead_a_link_astray() {
+    let file = |to: &str| {
+        let f = render(
+            &json!({ "heseb": 1, "sheets": [{ "name": "A", "rows": [[{ "value": "x", "link": "https://example.org/x" }]] }] }),
+        );
+        changed(&f, &|name, t| {
+            if name.ends_with("sheet1.xml.rels") {
+                t.replace("https://example.org/x", to)
+            } else {
+                t
+            }
+        })
+    };
+    let fill = |to: &str, v: &str| {
+        heseb::edit::edit(
+            &file(to),
+            &json!({ "heseb": 1, "fill": true, "data": { "v": v } }).to_string(),
+            &Limits::default(),
+        )
+    };
+    let rels = |to: &str, v: &str| {
+        parts(&fill(to, v).unwrap_or_else(|e| panic!("{e}")).xlsx)
+            ["xl/worksheets/_rels/sheet1.xml.rels"]
+            .clone()
+    };
+    // A part of an address stays a part of it.
+    let r = rels(
+        "https://example.org/%7B%7Bv%7D%7D",
+        "../a b/ü?x#\"@evil.example",
+    );
+    assert!(
+        r.contains("https://example.org/..%2Fa%20b%2F%C3%BC%3Fx%23%22%40evil.example"),
+        "{r}"
+    );
+    let r = rels("mailto:{{v}}", "a@example.org?bcc=b@example.org");
+    assert!(
+        r.contains("mailto:a%40example.org%3Fbcc%3Db%40example.org"),
+        "{r}"
+    );
+    assert!(rels("{{v}}", "https://example.org/a?b=1&c=2").contains("a?b=1&amp;c=2"));
+    for bad in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "\\\\host\\x",
+        "",
+        "https://a b",
+    ] {
+        let p = wrong(fill("{{v}}", bad).expect_err(bad));
+        assert_eq!(p[0].path, "/fill/A/links", "{p:?}");
+    }
+}
+
+#[test]
+fn formulas_of_repeated_rows_are_filled_for_each_copy() {
+    let file = render(&json!({ "heseb": 1, "sheets": [{ "name": "A", "rows": [
+        [{ "formula": "=\"{{n}}. {{it.t}}\"" }, { "formula": "=\"{{it.p}}\"*2" }, { "formula": "=B1+1" }],
+        [null, { "formula": "=SUM(B1:B1)" }]
+    ] }] }));
+    let change = |items: serde_json::Value| {
+        json!({ "heseb": 1, "data": { "items": items },
+            "rows": { "A": [{ "at": 1, "in": "items", "as": "it", "index": "n" }] } })
+    };
+    let done = edit(
+        &file,
+        &change(json!([{ "t": "x", "p": 1 }, { "t": "y\"&A9&\"", "p": -5 }])),
+    );
+    let out = cells(&done.xlsx, 0);
+    assert!(out["A1"].ends_with("-> 1. x"), "{out:?}");
+    assert!(out["A2"].ends_with("-> 2. y\"&amp;A9&amp;\""), "{out:?}");
+    assert_eq!(out["B2"], "=-5*2 -> -10");
+    assert_eq!(out["C2"], "=B2+1 -> -9");
+    assert!(out["B3"].ends_with("-> -8"), "{out:?}");
+    let done = edit(&file, &change(json!([])));
+    let out = cells(&done.xlsx, 0);
+    assert!(!out.contains_key("A1"), "{out:?}");
+    let p = edit_refused(&file, &change(json!([{ "t": "x".repeat(300), "p": 1 }])));
+    assert!(
+        p[0].path == "/rows/A/0/A1/0" && p[0].message.contains("255"),
+        "{p:?}"
+    );
 }
 
 #[test]
@@ -627,7 +741,7 @@ fn bill() -> Vec<u8> {
         "sheets": [
             { "name": "S", "cells": {
                 "A4": "Item", "B4": "Qty", "C4": "Price", "D4": "Sum", "E4": "Text",
-                "A5": "{{it.text}}", "B5": "{{it.qty}}", "C5": 10, "D5": { "formula": "=B5*C5" }, "E5": { "formula": "=\"{{x}}\"" },
+                "A5": "{{it.text}}", "B5": "{{it.qty}}", "C5": 10, "D5": { "formula": "=B5*C5" }, "E5": { "formula": "=\"for {{it.text}}\"" },
                 "D6": 5, "E7": { "formula": "=SUM(D5:D5)" }, "F7": { "formula": "=SUM(D6:D6)" },
                 "D8": { "formula": "=SUM(D5:D5)" }, "D9": { "formula": "=SUM(D6:D6)" }, "D10": { "formula": "=D8+D9" },
                 "D11": { "formula": "=SUM(B5:C5)" }, "D12": { "formula": "=D5" }
@@ -699,7 +813,7 @@ fn what_names_the_rows_takes_in_all_copies() {
         "{:?}",
         done.warnings
     );
-    assert!(warned(&done, "placeholders in formulas are not filled"));
+    assert!(!warned(&done, "two braces"));
     assert!(!warned(&done, "whole rows") && !warned(&done, "without"));
 }
 
