@@ -367,7 +367,14 @@ impl Builder<'_> {
             }
             Json::String(s) => {
                 let parsed = match kind {
-                    Operand::Date | Operand::Free => date::parse_iso(s),
+                    Operand::Date | Operand::Free => {
+                        let shift = if self.eng.from_1904 {
+                            date::FROM_1904
+                        } else {
+                            0.0
+                        };
+                        date::parse_iso(s).map(|n| n - shift)
+                    }
                     Operand::Time => date::parse_time(s),
                     Operand::Number => None,
                 };

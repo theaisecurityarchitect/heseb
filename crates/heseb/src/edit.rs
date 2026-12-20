@@ -26,6 +26,7 @@ use crate::book::{
 };
 use crate::build::shift;
 use crate::decode::{Cx, Decode, Defs, OneOrMany, decode_object, segment as esc, suggest};
+use crate::files::Files;
 use crate::formula::Value;
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
 use crate::formula::check::{
@@ -42,8 +43,10 @@ use crate::object;
 use crate::style::{FormatContext, StyleProps, StyleSheet};
 use crate::{Error, Handed, Limits, Problem, date};
 
+mod add;
 mod drawn;
 mod fill;
+mod graft;
 mod grow;
 mod insert;
 mod looks;
@@ -53,6 +56,7 @@ mod rows;
 mod shape;
 mod styles;
 
+pub use add::{EditAdd, EditRemove, Which};
 pub use looks::{EditColumn, EditColumnSpec};
 use patch::{Content, Write};
 pub use repeat::EditRepeat;
@@ -60,7 +64,7 @@ pub use rows::{EditRows, InsertRows, RowPick};
 pub use shape::{EditSheet, SheetStep};
 
 object! {
-    /// The new content of a cell, as an object: one of "value", "formula", "date", "time", "datetime", "duration" and "error". The other properties are its look; alone they leave the content as it is.
+    /// The new content of a cell, as an object: one of "value", "formula", "date", "time", "datetime", "duration" and "error". The other properties are its look, a link, a note or a comment; alone they leave the content as it is.
     pub struct EditCell {
         /// A text, a number, true or false.
         pub value: Option<Json>,
@@ -76,6 +80,12 @@ object! {
         pub duration: Option<String>,
         /// An error value, such as "#N/A".
         pub error: Option<String>,
+        /// A link: an address, a place such as "#Budget!A1", or { "to": …, "tip": … }. It takes the place of the one the cell has.
+        pub link: Option<crate::model::Link>,
+        /// A note, in place of the one the cell has.
+        pub note: Option<String>,
+        /// A comment, with who wrote it and the answers, in place of the one the cell has.
+        pub comment: Option<crate::model::Comment>,
         /// A named style from "styles", or several.
         pub style: OneOrMany<String>,
     }
@@ -191,6 +201,10 @@ object! {
         pub tables: BTreeMap<String, EditTable>,
         /// Rows of sheets to repeat for every entry of a list, to take out or to put in, by the name of the sheet: { "Invoice": [{ "at": "5", "in": "items", "as": "it" }, { "remove": "8:9" }, { "insert": 2, "before": 12 }] }. The cells of repeated rows are filled also without "fill".
         pub rows: BTreeMap<String, Vec<EditRows>>,
+        /// Charts, pictures, boxes, shapes, rules for input, looks that depend on values and small charts to add, by sheet, done last: { "Sales": { "charts": [{ "type": "column", "data": "A1:B9", "at": "D2" }] } }.
+        pub add: BTreeMap<String, EditAdd>,
+        /// What to take out of sheets, done last but before "add": { "Sales": { "charts": ["Sales by month"], "notes": true, "validations": "B2:B9" } }.
+        pub remove: BTreeMap<String, EditRemove>,
         /// Data by name, for tables that take their new rows "from" it.
         pub data: BTreeMap<String, DataSet>,
         /// Whether the placeholders in the texts of the cells of the workbook, such as {{customer}}, are filled with the data.
@@ -588,6 +602,13 @@ impl Work<'_, '_> {
                 })
             }
             EditCellSpec::Full(c) => {
+                if c.marks() && !(path.starts_with("/cells/") || path.starts_with("/names/")) {
+                    self.err(
+                        path,
+                        "links, notes and comments are given under \"cells\"",
+                        Some("name the cell there, such as { \"cells\": { \"Sales\": { \"B9\": { \"note\": \"…\" } } } }".into()),
+                    );
+                }
                 let props = self.look_of(&c.style.0, &c.props, path);
                 if c.only_look() {
                     return Some(SetOp {
@@ -1843,6 +1864,18 @@ pub fn edit_with(
     data: Handed<'_>,
     limits: &Limits,
 ) -> Result<Edited, Error> {
+    edit_with_files(xlsx, json, data, &Files::new(), limits)
+}
+
+/// Like [`edit_with`]; `files` are the pictures the instructions may name.
+/// Heseb opens no files itself.
+pub fn edit_with_files(
+    xlsx: &[u8],
+    json: &str,
+    data: Handed<'_>,
+    files: &Files,
+    limits: &Limits,
+) -> Result<Edited, Error> {
     let (mut edit, words, named) = read_edit(json, data, limits)?;
     let fmt = FormatContext::new(
         edit.lang.as_deref(),
@@ -1936,6 +1969,7 @@ pub fn edit_with(
     }
 
     // ----- looks -----
+    w.dress_links(&mut edit);
     let mut style_book = styles::StyleBook::new();
     let dressed = (w.dress(&edit, &mut style_book, &mut earlier)).map_err(Error::Input)?;
     stirred.extend(dressed.stirred.iter().copied());
@@ -2198,6 +2232,7 @@ pub fn edit_with(
             }
         }
     }
+    let marks = w.marks_asked(&edit);
     w.set_rows(&edit.rows, &plan, &growths);
     let places = match &mut filler {
         Some(f) if edit.fill => w
@@ -2264,7 +2299,8 @@ pub fn edit_with(
         let message = "the formulas in the changes are too many to follow tables that grow";
         return Err(Error::Input(message.into()));
     }
-    if w.ops.is_empty() && !w.book.pkg.changed() {
+    let joins = !(marks.is_empty() && edit.add.is_empty() && edit.remove.is_empty());
+    if w.ops.is_empty() && !w.book.pkg.changed() && !joins {
         w.warn(
             "",
             "the instructions change nothing; the workbook is written as it was",
@@ -2838,6 +2874,16 @@ pub fn edit_with(
         w.draw(&written, &touched, &mut style_book)
             .map_err(Error::Input)?;
     }
+    let rules = if joins {
+        let written = written.iter().chain(&dressed.sheets).copied().collect();
+        let added = w.add(&edit, &marks, files, &written, &mut style_book);
+        added.map_err(Error::Input)?
+    } else {
+        String::new()
+    };
+    if !w.problems.is_empty() {
+        return Err(Error::Invalid(w.problems));
+    }
     if style_book.plain {
         w.warn(
             "",
@@ -2846,6 +2892,16 @@ pub fn edit_with(
         );
     }
     style_book.finish(&mut w.book).map_err(Error::Input)?;
+    if !rules.is_empty() {
+        let Some(part) = w.book.styles_part.clone() else {
+            let message = "the workbook has no list of looks that those of rules could join";
+            return Err(Error::Input(message.into()));
+        };
+        let text = w.book.pkg.read_text(&part).map_err(Error::Input)?;
+        let text = graft::join_looks(&text, &rules)
+            .map_err(|e| Error::Input(format!("the part {part} cannot be read: {e}")))?;
+        w.book.pkg.write(&part, text.into_bytes());
+    }
     let touched = w.book.pkg.changed();
     if touched {
         finish_workbook(&mut w.book, has_formulas).map_err(Error::Input)?;
@@ -3113,7 +3169,7 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
                 format!("{}:{}", CellRef::new(u.r1, u.c1), CellRef::new(u.r2, u.c2))
             }
         });
-        sheets.push(json!({
+        let mut one = json!({
             "name": entry.name,
             "kind": "cells",
             "state": entry.state,
@@ -3121,7 +3177,12 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
             "cells": sheet.cells.len(),
             "formulas": formulas,
             "merged": sheet.merges.len(),
-        }));
+        });
+        let more = graft::listed(&mut book.pkg, &entry.part, &sheet.text).map_err(Error::Input)?;
+        if let Some(map) = one.as_object_mut() {
+            map.extend(more);
+        }
+        sheets.push(one);
     }
     let names: Vec<Json> = book
         .names

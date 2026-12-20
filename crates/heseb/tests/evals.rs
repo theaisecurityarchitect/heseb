@@ -69,7 +69,7 @@ fn every_part_has_a_short_schema_and_an_example_that_keeps_to_it() {
     for (name, _) in parts::parts() {
         let schema = parts::schema_of(name).expect(name);
         let text = schema.to_string();
-        assert!(text.len() < 30_000, "{name}: {}", text.len());
+        assert!(text.len() < 32_000, "{name}: {}", text.len());
         for used in text.split("\"#/$defs/").skip(1) {
             let used = used.split('"').next().expect("a name");
             assert!(schema["$defs"][used].is_object(), "{name}: {used}");
@@ -77,7 +77,9 @@ fn every_part_has_a_short_schema_and_an_example_that_keeps_to_it() {
         let example = parts::example(name).expect(name);
         let value: Value = serde_json::from_str(example).expect(name);
         assert!(fits(&value, &schema, &schema["$defs"]), "{name}");
-        if name == "edit" {
+        if name == "edit" || name == "add" {
+            let whole = heseb::edit::schema();
+            within(&schema["$defs"], &whole["$defs"], name);
             let table = parts::example("table").expect("the workbook it changes");
             let table = heseb::render(table, &limits).expect("written");
             let done = heseb::edit::edit(&table.xlsx, example, &limits).expect("changed");
@@ -105,6 +107,7 @@ fn wrong_parts_say_which_there_are() {
         assert!(said.contains("cells, style, table"), "{said}");
     }
     assert!(parts::schema_of("table,edit").is_err());
+    assert!(parts::schema_of("add,chart").is_err());
     assert!(parts::schema_of(&"table,".repeat(10_000)).is_err());
 }
 

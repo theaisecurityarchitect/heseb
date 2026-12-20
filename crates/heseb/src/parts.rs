@@ -19,8 +19,9 @@ struct Part {
     example: &'static str,
 }
 
-/// The part that changes existing workbooks has a schema of its own.
+/// The parts that change existing workbooks have schemas of their own.
 const EDIT: &str = "edit";
+const ADD: &str = "add";
 
 const PARTS: &[Part] = &[
     Part {
@@ -106,6 +107,7 @@ const PARTS: &[Part] = &[
 
 /// The changes for the workbook that the example "table" makes.
 const EDIT_EXAMPLE: &str = include_str!("parts/edit.json");
+const ADD_EXAMPLE: &str = include_str!("parts/add.json");
 
 /// What few cells need; "style" has it.
 const RARE_LOOKS: &[&str] = &[
@@ -126,7 +128,11 @@ const RARE_LOOKS: &[&str] = &[
 /// The names of the parts, each with what it is for.
 pub fn parts() -> impl Iterator<Item = (&'static str, &'static str)> {
     let edit = (EDIT, "changes to an existing workbook");
-    PARTS.iter().map(|p| (p.name, p.about)).chain([edit])
+    let add = (
+        ADD,
+        "charts, pictures, rules, notes and links that an existing workbook gets or loses",
+    );
+    PARTS.iter().map(|p| (p.name, p.about)).chain([edit, add])
 }
 
 fn unknown(name: &str) -> String {
@@ -140,11 +146,14 @@ fn unknown(name: &str) -> String {
     )
 }
 
-/// A short workbook that shows a part. That of "edit" holds changes for the
-/// workbook that "table" makes.
+/// A short workbook that shows a part. Those of "edit" and "add" hold changes
+/// for the workbook that "table" makes.
 pub fn example(name: &str) -> Result<&'static str, String> {
     if name == EDIT {
         return Ok(EDIT_EXAMPLE);
+    }
+    if name == ADD {
+        return Ok(ADD_EXAMPLE);
     }
     let part = PARTS.iter().find(|p| p.name == name);
     part.map(|p| p.example).ok_or_else(|| unknown(name))
@@ -153,15 +162,17 @@ pub fn example(name: &str) -> Result<&'static str, String> {
 /// The JSON Schema of one part, or of several with commas between them. What
 /// it allows, the whole one allows too.
 pub fn schema_of(names: &str) -> Result<Value, String> {
-    if names == EDIT {
-        return Ok(crate::edit::schema());
+    if names == EDIT || names == ADD {
+        return Ok(changes(names == ADD));
     }
     let mut wanted: Vec<&Part> = Vec::new();
     for name in names.split(',').map(str::trim) {
         match PARTS.iter().find(|p| p.name == name) {
             Some(p) => wanted.push(p),
-            None if name == EDIT => {
-                return Err("\"edit\" has a schema of its own; ask for it alone".into());
+            None if name == EDIT || name == ADD => {
+                return Err(format!(
+                    "\"{name}\" has a schema of its own; ask for it alone"
+                ));
             }
             None => return Err(unknown(name)),
         }
@@ -190,20 +201,7 @@ pub fn schema_of(names: &str) -> Result<Value, String> {
             keep(def, &|k| !RARE_LOOKS.contains(&k));
         }
     }
-    // Only what is named by what is left.
-    let mut needed = BTreeSet::new();
-    let mut look = vec!["Workbook".to_owned()];
-    while let Some(name) = look.pop() {
-        if let Some(def) = defs.get(&name) {
-            named_in(def, &mut look);
-        }
-        needed.insert(name);
-        look.retain(|n| !needed.contains(n));
-    }
-    let defs: Map<String, Value> = defs
-        .into_iter()
-        .filter(|(k, _)| needed.contains(k))
-        .collect();
+    let defs = needed(defs, "Workbook");
     let others: Vec<&str> = PARTS.iter().map(|p| p.name).collect();
     Ok(json!({
         "$schema": whole["$schema"].take(),
@@ -215,6 +213,60 @@ pub fn schema_of(names: &str) -> Result<Value, String> {
         "allOf": whole["allOf"].take(),
         "$defs": defs,
     }))
+}
+
+/// The schema of changes to a workbook that exists: what sheets get and lose
+/// beside their cells, or everything else.
+fn changes(add: bool) -> Value {
+    let mut whole = crate::edit::schema();
+    let Value::Object(mut defs) = whole["$defs"].take() else {
+        return whole;
+    };
+    let mut props = |def: &str, change: &dyn Fn(&mut Map<String, Value>)| {
+        let props = defs.get_mut(def).and_then(|d| d.get_mut("properties"));
+        if let Some(Value::Object(props)) = props {
+            change(props);
+        }
+    };
+    if add {
+        let kept = ["heseb", "add", "remove", "cells"];
+        props("Edit", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
+        let kept = ["value", "formula", "date", "link", "note", "comment"];
+        props("EditCell", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
+        props("Conditional", &|p| {
+            p.retain(|k, _| !RARE_LOOKS.contains(&k.as_str()));
+        });
+    } else {
+        props("Edit", &|p| {
+            if let Some(Value::Object(add)) = p.get_mut(ADD) {
+                add.retain(|k, _| k == "type" || k == "description");
+            }
+        });
+    }
+    whole["$defs"] = Value::Object(needed(defs, "Edit"));
+    let other = if add { EDIT } else { ADD };
+    whole["description"] = format!(
+        "{} The part \"{other}\" has more.",
+        whole["description"].as_str().unwrap_or_default()
+    )
+    .into();
+    whole
+}
+
+/// Only the definitions that are named by what is left of one.
+fn needed(defs: Map<String, Value>, root: &str) -> Map<String, Value> {
+    let mut needed = BTreeSet::new();
+    let mut look = vec![root.to_owned()];
+    while let Some(name) = look.pop() {
+        if let Some(def) = defs.get(&name) {
+            named_in(def, &mut look);
+        }
+        needed.insert(name);
+        look.retain(|n| !needed.contains(n));
+    }
+    defs.into_iter()
+        .filter(|(k, _)| needed.contains(k))
+        .collect()
 }
 
 /// Adds the names of the definitions a schema refers to.

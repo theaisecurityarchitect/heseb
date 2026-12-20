@@ -1064,7 +1064,7 @@ const LISTS: [&str; 16] = [
 
 /// The lists of a sheet that say how many entries they have, with their
 /// numbers as they are now.
-fn recounted(xml: &str) -> Result<Option<String>, crate::xml::XmlError> {
+pub(super) fn recounted(xml: &str) -> Result<Option<String>, crate::xml::XmlError> {
     const COUNTED: [&str; 3] = ["mergeCells", "dataValidations", "rowBreaks"];
     let mut counts: Vec<usize> = Vec::new();
     patch::map_elements(xml, &mut |at| {

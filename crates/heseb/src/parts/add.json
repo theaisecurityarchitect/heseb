@@ -1,0 +1,8 @@
+{ "heseb": 1,
+  "cells": { "Orders": { "D2": { "note": "Agreed by phone" }, "B4": { "link": "https://example.org/lamps" } } },
+  "add": { "Orders": {
+    "charts": [{ "type": "column", "title": "Amount by item", "at": "G2",
+      "series": [{ "name": "Amount", "categories": "B2:B4", "values": "E2:E4" }] }],
+    "conditional": [{ "range": "C2:C4", "when": ">", "value": 5, "bold": true, "color": "#006100" }],
+    "validations": [{ "range": "C2:C4", "allow": "whole", "min": 1, "max": 100 }],
+    "sparklines": [{ "at": "F2", "data": "C2:D2" }] } } }

@@ -122,6 +122,59 @@ fn hidden_columns(sheet: &SheetIndex) -> HashSet<u32> {
 }
 
 impl Work<'_, '_> {
+    /// The codes of the formats some cells have now, where they are the same in
+    /// every language.
+    pub(super) fn formats_of(
+        &mut self,
+        cells: &[(usize, u32, u32)],
+        changed: &HashSet<usize>,
+        looks: &mut StyleBook,
+    ) -> Result<Vec<Option<String>>, String> {
+        let mut now = Now {
+            work: self,
+            looks,
+            again: HashMap::new(),
+            hidden: HashMap::new(),
+            changed,
+            touched: &|_, _, _| true,
+        };
+        let cells = cells.iter();
+        cells.map(|c| Ok(now.cell(c.0, c.1, c.2)?.code)).collect()
+    }
+
+    /// Writes into new charts what their cells say.
+    pub(super) fn copy_into(
+        &mut self,
+        charts: &[String],
+        changed: &HashSet<usize>,
+        looks: &mut StyleBook,
+    ) -> Result<(), String> {
+        let locale = self.fmt.locale;
+        let from_1904 = self.book.date1904;
+        let mut texts = Vec::new();
+        for part in charts {
+            texts.push((part, self.book.pkg.read_text(part)?));
+        }
+        let mut now = Now {
+            work: self,
+            looks,
+            again: HashMap::new(),
+            hidden: HashMap::new(),
+            changed,
+            touched: &|_, _, _| true,
+        };
+        let mut caches = Caches::new(&mut now, &locale, true);
+        caches.from_1904 = from_1904;
+        let mut new = Vec::new();
+        for (part, text) in texts {
+            new.extend(caches.chart(&text, part)?.map(|t| (part, t)));
+        }
+        for (part, text) in new {
+            self.book.pkg.write(part, text.into_bytes());
+        }
+        Ok(())
+    }
+
     /// Has Excel fill pivot tables anew, and says so.
     pub(super) fn fill_anew(&mut self, pivots: &[BookPivot]) -> Result<(), String> {
         let mut caches: BTreeSet<&str> = BTreeSet::new();

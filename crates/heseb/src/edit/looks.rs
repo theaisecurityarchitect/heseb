@@ -71,7 +71,7 @@ impl EditCell {
             && self.datetime.is_none()
             && self.duration.is_none()
             && self.error.is_none()
-            && !(self.props.is_empty() && self.style.0.is_empty())
+            && (!(self.props.is_empty() && self.style.0.is_empty()) || self.marks())
     }
 }
 
@@ -263,6 +263,63 @@ fn set(list: &mut Vec<(String, String)>, name: &str, value: Option<String>) {
     list.retain(|a| a.0 != name);
     if let Some(v) = value {
         list.push((name.to_owned(), v));
+    }
+}
+
+/// How large the columns and rows of a sheet are.
+pub(super) struct Sizes {
+    cols: Cols,
+    /// The height of rows that say none, if it is not the usual one.
+    tall: Option<f64>,
+}
+
+pub(super) fn sizes(sheet: &SheetIndex) -> Result<Sizes, XmlError> {
+    let mut tall = None;
+    let mut r = Reader::new(&sheet.text);
+    while let Some((t, _)) = r.next_token()? {
+        if let Token::Start { name, attrs, .. } = t {
+            match local(name) {
+                "sheetData" => break,
+                "sheetFormatPr" => {
+                    let h = attr(attrs, "defaultRowHeight");
+                    let h = h.and_then(|v| v.trim().parse::<f64>().ok());
+                    tall = h.filter(|h| (1.0..=409.0).contains(h) && *h != 15.0);
+                }
+                _ => {}
+            }
+        }
+    }
+    let cols = Cols::read(sheet)?;
+    Ok(Sizes { cols, tall })
+}
+
+impl Sizes {
+    /// The width of a column as stored and whether it is hidden, if it is not
+    /// as wide as usual.
+    pub(super) fn column(&self, col: u32) -> Option<(f64, bool)> {
+        let kind = *self.cols.of.get(col as usize)?;
+        if kind == 0 {
+            let usual = (self.cols.usual - 9.140_625).abs() < 0.001;
+            return (!usual).then_some((self.cols.usual, false));
+        }
+        let kind = &self.cols.kinds[kind as usize - 1];
+        let says = |name: &str| kind.iter().find(|a| a.0 == name).map(|a| a.1.as_str());
+        let width = says("width").and_then(|v| v.trim().parse::<f64>().ok());
+        let width = width.filter(|w| (0.0..=256.0).contains(w));
+        let hidden = says("hidden").is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        Some((width.unwrap_or(self.cols.usual), hidden))
+    }
+
+    /// The same for the height of a row.
+    pub(super) fn row(&self, sheet: &SheetIndex, row: u32) -> Option<(f64, bool)> {
+        let found = sheet.rows.binary_search_by_key(&row, |r| r.row).ok();
+        let Some(r) = found.map(|i| &sheet.rows[i]) else {
+            return self.tall.map(|h| (h, false));
+        };
+        let own = attr(sheet.slice(r.attrs), "ht");
+        let own = own.and_then(|v| v.trim().parse::<f64>().ok());
+        let own = own.filter(|h| (0.0..=409.0).contains(h)).or(self.tall);
+        (own.is_some() || r.hidden).then(|| (own.unwrap_or(15.0), r.hidden))
     }
 }
 

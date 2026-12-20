@@ -51,13 +51,15 @@ same check.
 
 Heseb also changes workbooks and templates that already exist. The changes
 name cells, columns, rows, tables and sheets, and give them new content or new
-looks; everything else in the file stays as it is, and the formulas are
+looks. Sheets can get charts, pictures, shapes, rules, notes and links, and
+lose them. Everything else in the file stays as it is, and the formulas are
 calculated again.
 
 ```sh
 heseb inspect invoice.xltx                                 # sheets, names, tables
 heseb edit invoice.xltx changes.json -o invoice-0042.xlsx  # change
 heseb schema edit                                          # the JSON Schema of the changes
+heseb schema add                                           # that of charts, rules and notes to add
 ```
 
 ```json

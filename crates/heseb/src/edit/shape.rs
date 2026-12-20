@@ -499,10 +499,10 @@ fn kind_of(kind: &str) -> &str {
 
 /// Names of parts that are free.
 #[derive(Default)]
-struct Free(HashMap<String, usize>);
+pub(super) struct Free(HashMap<String, usize>);
 
 impl Free {
-    fn like(&mut self, pkg: &Package<'_>, part: &str) -> String {
+    pub(super) fn like(&mut self, pkg: &Package<'_>, part: &str) -> String {
         let (stem, ext) = part.rsplit_once('.').unwrap_or((part, "xml"));
         let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit());
         let n = self.0.entry(stem.to_lowercase()).or_insert(1);
@@ -633,7 +633,7 @@ pub(super) fn without_hollow(xml: String, names: &[&str]) -> Result<String, crat
 }
 
 /// A number made from texts, always the same for the same.
-fn hash(parts: &[&str]) -> u64 {
+pub(super) fn hash(parts: &[&str]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     for b in parts.iter().flat_map(|p| p.bytes().chain([0xff])) {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
@@ -642,7 +642,7 @@ fn hash(parts: &[&str]) -> u64 {
 }
 
 /// The marks of comments, such as `{0F8F…}`, which are there once only.
-fn new_marks(xml: &str, salt: &str) -> String {
+pub(super) fn new_marks(xml: &str, salt: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(i) = rest.find('{') {

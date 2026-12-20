@@ -625,6 +625,26 @@ struct Builder<'a> {
     link_style: u32,
 }
 
+/// An existing workbook, as what joins it sees it. Its sheets are those of
+/// the description, in the same order.
+pub(crate) struct Host {
+    pub(crate) tables: Vec<crate::formula::engine::TableInfo>,
+    /// Names with the sheet they belong to; one without a formula that can be
+    /// read stands for nothing known.
+    pub(crate) names: Vec<(String, Option<u32>, Option<Arc<Expr>>)>,
+    pub(crate) sheets: Vec<HostSheet>,
+    pub(crate) from_1904: bool,
+}
+
+/// A sheet of an existing workbook.
+#[derive(Default)]
+pub(crate) struct HostSheet {
+    /// The number of rows and columns in use.
+    pub(crate) used: (u32, u32),
+    pub(crate) columns: BTreeMap<u32, PlanColumn>,
+    pub(crate) rows: BTreeMap<u32, PlanRow>,
+}
+
 /// Builds the plan of a workbook. Problems go to `cx`; with any problem
 /// there is no plan.
 pub fn build(
@@ -632,6 +652,17 @@ pub fn build(
     limits: &Limits,
     files: &crate::files::Files,
     cx: &mut Cx,
+) -> Option<Plan> {
+    build_on(wb, limits, files, cx, None)
+}
+
+/// Like [`build`], for what joins an existing workbook.
+pub(crate) fn build_on(
+    wb: &Workbook,
+    limits: &Limits,
+    files: &crate::files::Files,
+    cx: &mut Cx,
+    host: Option<Host>,
 ) -> Option<Plan> {
     let before = cx.count();
     if wb.heseb != crate::model::FORMAT_VERSION {
@@ -696,7 +727,7 @@ pub fn build(
     b.style_ids
         .insert(format!("{:?}", StyleProps::default()), 0);
     b.eng.closed = limits.closed;
-    let plan = b.run();
+    let plan = b.run(host);
     if cx.count() > before { None } else { plan }
 }
 
@@ -1140,7 +1171,10 @@ impl Builder<'_> {
                             format!("{}!{cells}", quote_sheet(&s))
                         })
                 }
-                Some(Expr::Name(n)) if self.wb.names.keys().any(|k| k.eq_ignore_ascii_case(n)) => {
+                Some(Expr::Name(n))
+                    if self.wb.names.keys().any(|k| k.eq_ignore_ascii_case(n))
+                        || self.eng.name(n, si as u32).is_some() =>
+                {
                     Some(n.clone())
                 }
                 _ => None,
@@ -1644,7 +1678,7 @@ impl Builder<'_> {
 
     // ----- sheets -----
 
-    fn run(mut self) -> Option<Plan> {
+    fn run(mut self, host: Option<Host>) -> Option<Plan> {
         let wb = self.wb;
         if wb.sheets.is_empty() {
             self.err("/sheets", "a workbook needs at least one sheet", None);
@@ -1786,6 +1820,9 @@ impl Builder<'_> {
         for si in 0..wb.sheets.len() {
             self.sheet_frame(si);
         }
+        if let Some(host) = host {
+            self.join(host);
+        }
         for si in 0..wb.sheets.len() {
             self.sheet_rows(si);
         }
@@ -1890,6 +1927,25 @@ impl Builder<'_> {
             calculated,
             warnings: self.warnings,
         })
+    }
+
+    /// Takes over what an existing workbook has.
+    fn join(&mut self, host: Host) {
+        self.eng.from_1904 = host.from_1904;
+        for t in host.tables {
+            self.eng.add_table(t);
+        }
+        for (name, scope, e) in host.names {
+            match e {
+                Some(e) => self.eng.define_name(&name, scope, e),
+                None => self.eng.forget_name(&name, scope),
+            }
+        }
+        for (s, h) in self.sheets.iter_mut().zip(host.sheets) {
+            (s.used_rows, s.used_cols) = h.used;
+            s.columns = h.columns;
+            s.rows = h.rows;
+        }
     }
 
     fn check_info(&mut self) {

@@ -8,11 +8,13 @@ macros, and every part Heseb does not know.
 ```
 heseb inspect invoice.xltx
 heseb edit invoice.xltx changes.json -o invoice-0042.xlsx
-heseb schema edit
+heseb schema edit          # the words of the changes
+heseb schema add           # those of charts, pictures, rules, notes and links
 ```
 
 As a library: `heseb::edit::inspect(&bytes, &limits)` and
-`heseb::edit::edit(&bytes, json, &limits)`. Both work on bytes in memory,
+`heseb::edit::edit(&bytes, json, &limits)`, or `edit_with_files` where
+pictures come in. All of them work on bytes in memory,
 read no other files and never use the network.
 
 ## Looking first
@@ -20,7 +22,10 @@ read no other files and never use the network.
 `inspect` prints what a workbook holds, as JSON: the kind of file, every
 sheet with the range in use and the number of cells and formulas, the
 defined names with what they stand for, and the tables with their columns.
-A program reads this before it writes its changes.
+For every sheet it also lists what lies on it: `charts`, `images`,
+`text_boxes` and `shapes` with their name, title and place, and the places of
+`notes`, `links`, `validations`, `conditional` and `sparklines`. It names up
+to 200 of a kind; `not_listed` counts the others. A program reads this before it writes its changes.
 
 Under `outside` it counts what reaches out of the workbook or may run: macros,
 links to other workbooks, programs and files, data connections, embedded
@@ -333,6 +338,64 @@ Where Excel would leave `#REF!` behind, Heseb refuses:
 The same key takes rows to repeat for a list: see
 [Repeating rows](#repeating-rows-over-data).
 
+### `link`, `note` and `comment` of a cell
+
+A cell in `cells` or `names` may get a link, a note or a comment, alone or
+with new content, in the words of new workbooks:
+
+```json
+{ "heseb": 1, "cells": { "Orders": {
+  "B2": { "note": "Agreed by phone" },
+  "B3": { "comment": { "author": "Ann", "comment": "Is this right?" } },
+  "B4": { "link": "https://example.org/lamps" },
+  "B5": { "value": "Total", "link": { "to": "#Summary!A1", "tip": "All orders" } }
+} } }
+```
+
+They take the place of those the cell has; a cell has a note or a comment, not
+both. A link gives the cell the look of a link, and an empty cell gets the
+address as its text. Cells of rows that come in with the same change cannot
+have them; a second change can give them.
+
+### `add`: charts, pictures, shapes and rules
+
+```json
+{ "heseb": 1, "add": { "Orders": {
+  "charts": [{ "type": "column", "data": "A1:B9", "at": "G2", "title": "Orders" }],
+  "images": [{ "src": "logo.png", "at": "G20" }],
+  "validations": [{ "range": "C2:C9", "allow": "whole", "min": 1, "max": 100 }],
+  "conditional": [{ "range": "C2:C9", "when": ">", "value": 5, "bold": true }]
+} } }
+```
+
+By sheet, and with every word [FORMAT.md](FORMAT.md) has for `charts`,
+`images`, `text_boxes`, `shapes`, `validations`, `conditional` and
+`sparklines`. Pictures are handed over with `--file`, as for new workbooks.
+This is done last: the places are those of the finished sheet, after rows
+have come in or gone, and charts show what the cells then are.
+
+- Rules for input and small charts take the place of those the same cells
+  have. Where an old rule holds for more cells, it stays for the others.
+- New looks that depend on values count before those the sheet has.
+- A file in the strict form of the standard gets none of it.
+
+### `remove`: taken out of a sheet
+
+```json
+{ "heseb": 1, "remove": { "Orders": {
+  "charts": ["Orders by month"], "images": true,
+  "notes": "B2:B9", "validations": ["C2:C9", "E1"]
+} } }
+```
+
+`true` means all of a kind. `charts`, `images`, `text_boxes` and `shapes` go
+by the title or the name `inspect` gives; a name that is not there, or is
+there twice, is an error. `notes` (and comments), `links`, `validations`,
+`conditional` and `sparklines` go by their cells; of a rule for more cells
+the rest stays. The places are those of the finished sheet. What is taken
+out goes before anything is added, so a chart can be replaced in one change,
+and nothing of it is left in the file.
+
 ### `now`
 
 The moment `NOW()` and `TODAY()` give. Without it, formulas that ask for the
@@ -531,8 +594,8 @@ call themselves, before or after Heseb.
 
 ## What is not done yet
 
-- Conditional formats, rules for input, links, notes, charts and pictures cannot
-  be added or changed by the instructions; they follow what is done to the cells.
+- Tables, pivot tables, slicers, merged cells, print settings and protection
+  cannot be added to a sheet that exists; they follow what is done to the cells.
 - Charts of the newer kinds, such as waterfall and treemap, and charts whose cells
   a formula works out, such as `OFFSET` in a name, keep their copy of the numbers
   until Excel opens the file and reads the cells again.
@@ -543,4 +606,5 @@ The file is read within the same bounds as input for new workbooks: size,
 number of parts, unpacked size, sheets, cells and calculation steps. The
 changes may name as many cells as a workbook may have. Work that grows with
 the size of the file times the number of changes is bounded as well; a
-change that goes beyond is an error, never a hang.
+change that goes beyond is an error, never a hang. Up to 20 000 cells get a
+note, a comment or a link at a time.
