@@ -2226,7 +2226,8 @@ fn strictly(def: &functions::FuncDef, lift: u32, args: &mut [Value]) -> R<()> {
                     Some(e) => Value::Err(e),
                     None => v.clone(),
                 });
-                *v = Value::Array(Arc::new(Array::new(a.rows, a.cols, data.collect())));
+                let data = data.collect();
+                *v = Value::Array(Arc::new(Array { data, ..**a }));
             }
         } else if let Some(e) = of(v, i < def.min as usize) {
             if arrays && matches!(v, Value::Ref(_)) {

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::letters::{self, Class, folded, variants};
+use super::letters::{self, Class, folded};
 
 /// Why there is no answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -62,8 +62,10 @@ enum Kind {
     Print,
     Graph,
     Ascii,
-    /// `\p{Lu}` and the like without regard to case.
+    /// `\p{L&}`; also `\p{Lu}` and the like without regard to case.
     Cased,
+    /// `\p{Lt}`.
+    Title,
     Number,
     Punctuation,
     Symbol,
@@ -118,7 +120,8 @@ impl Kind {
             Self::Alnum => letter || number,
             Self::Upper => class == Class::Upper,
             Self::Lower => class == Class::Lower,
-            Self::Cased => cased,
+            Self::Cased => cased || letters::title(c),
+            Self::Title => letters::title(c),
             Self::Number => number,
             Self::Punct | Self::Punctuation => punctuation,
             Self::Symbol => class == Class::Symbol,
@@ -130,7 +133,7 @@ impl Kind {
             }
             Self::Xdigit => false,
             Self::Cntrl => class == Class::Control,
-            Self::Print => class != Class::Control,
+            Self::Print => class != Class::Control && !matches!(c, '\u{2028}' | '\u{2029}'),
             Self::Graph => !matches!(class, Class::Control | Class::Space),
             Self::Horizontal
             | Self::Vertical
@@ -186,7 +189,7 @@ impl Set {
         Self {
             not,
             fold,
-            cost: 1 + kinds.len() as u64 / 4 + u64::from(fold) * 2,
+            cost: 1 + kinds.len() as u64 / 4 + u64::from(fold) * 8,
             ranges: merged,
             kinds,
         }
@@ -203,7 +206,7 @@ impl Set {
             found = if c.is_ascii() && !matches!(c, 'k' | 'K' | 's' | 'S') {
                 self.names(c.to_ascii_lowercase()) || self.names(c.to_ascii_uppercase())
             } else {
-                variants(c).into_iter().any(|v| self.names(v))
+                letters::any_spelling(c, |v| self.names(v))
             };
         }
         for (k, not) in &self.kinds {
@@ -365,7 +368,7 @@ impl Parser<'_> {
                     | '\u{2029}',
                 ) => self.pos += 1,
                 Some('#') => {
-                    while self.peek().is_some_and(|c| c != '\n') {
+                    while self.peek().is_some_and(|c| !matches!(c, '\n' | '\r')) {
                         self.pos += 1;
                     }
                 }
@@ -389,7 +392,7 @@ impl Parser<'_> {
                         break;
                     }
                     self.pos += 1;
-                    out.push(Node::Char(c, self.flags.fold));
+                    out.push(Node::Char(self.literal(c), self.flags.fold));
                 }
                 if out.len() == before {
                     self.nothing_quoted()?;
@@ -438,6 +441,7 @@ impl Parser<'_> {
         if matches!(node, Node::Look { .. }) {
             return unsure("the pattern repeats something that takes no characters");
         }
+        self.skip_spaces();
         let greed = if self.eat('?') {
             Greed::Little
         } else if self.eat('+') {
@@ -531,7 +535,7 @@ impl Parser<'_> {
             }
             '(' => return self.group(),
             '\\' => self.escape()?,
-            c => Node::Char(c, fold),
+            c => Node::Char(self.literal(c), fold),
         }))
     }
 
@@ -739,8 +743,13 @@ impl Parser<'_> {
     /// The escapes that stand for one character, in and outside of classes.
     fn plain_escape(&mut self, c: char) -> Res<char> {
         let c = self.escaped(c)?;
+        Ok(self.literal(c))
+    }
+
+    /// Notes whether the pattern names a line break.
+    const fn literal(&mut self, c: char) -> char {
         self.breaks |= matches!(c, '\n' | '\r');
-        Ok(c)
+        c
     }
 
     fn escaped(&mut self, c: char) -> Res<char> {
@@ -752,7 +761,11 @@ impl Parser<'_> {
             'e' => '\u{1b}',
             'a' => '\u{7}',
             'x' => {
-                let (max, braces) = if self.eat('{') { (6, true) } else { (2, false) };
+                let braces = self.eat('{');
+                while braces && self.peek() == Some('0') && self.at(1) != Some('}') {
+                    self.pos += 1;
+                }
+                let max = if braces { 6 } else { 2 };
                 let from = self.pos;
                 while self.pos - from < max && self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
                     self.pos += 1;
@@ -783,6 +796,7 @@ impl Parser<'_> {
     /// A class in brackets, behind the `[`.
     fn set(&mut self) -> Res<Set> {
         let not = self.eat('^');
+        let breaks = self.breaks;
         let mut items = Vec::new();
         let mut first = true;
         loop {
@@ -822,7 +836,7 @@ impl Parser<'_> {
                     }
                     self.one_escaped(c)?
                 }
-                c => c,
+                c => self.literal(c),
             };
             // A range, unless the "-" is the last in the class.
             if self.peek() == Some('-') && self.at(1).is_some_and(|c| c != ']') {
@@ -849,7 +863,7 @@ impl Parser<'_> {
                         return wrong();
                     }
                     '[' => return unsure(NESTED),
-                    c => c,
+                    c => self.literal(c),
                 };
                 if to < one {
                     return wrong();
@@ -858,6 +872,10 @@ impl Parser<'_> {
             } else {
                 items.push(Item::Range(one, one));
             }
+        }
+        // All but one sign does not count as naming it.
+        if not && matches!(items[..], [Item::Range(a, b)] if a == b) {
+            self.breaks = breaks;
         }
         Ok(Set::new(not, self.flags.fold, items))
     }
@@ -902,7 +920,9 @@ impl Parser<'_> {
         };
         let kind = match name {
             "l" => Kind::Alpha,
-            "lu" | "ll" if self.flags.fold => Kind::Cased,
+            "lu" | "ll" | "lt" if self.flags.fold => Kind::Cased,
+            "l&" => Kind::Cased,
+            "lt" => Kind::Title,
             "lu" => Kind::Upper,
             "ll" => Kind::Lower,
             "n" => Kind::Number,
@@ -1264,7 +1284,7 @@ impl Regex {
             open: Vec::new(),
             sets: Vec::new(),
             depth: 0,
-            breaks: src.iter().any(|c| matches!(c, '\n' | '\r')),
+            breaks: false,
         };
         let node = p.alternatives()?;
         if p.pos < src.len() {

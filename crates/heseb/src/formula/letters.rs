@@ -4,6 +4,8 @@
 //! The answers were compared with those of Excel. Where a sign belongs to a
 //! writing that was not looked at, there is none.
 
+use std::sync::LazyLock;
+
 /// What a character is, as far as regular expressions ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -166,24 +168,46 @@ pub fn folded(c: char) -> char {
 
 /// Letters that are another one where the case does not count, besides its
 /// large and its small form.
-const ODD: &str = "ẞſ\u{212a}\u{212b}\u{2126}µςϐϵϑ\u{3f4}ϰϖϱϕẛ\u{1fbe}ǅǈǋǲ";
+const ODD: &str = "ẞſ\u{212a}\u{212b}\u{2126}µςϐϵϑ\u{3f4}ϰϖϱϕẛ\u{1fbe}ǅǈǋǲ\u{345}\u{1c80}\u{1c81}\u{1c82}\u{1c83}\u{1c84}\u{1c85}\u{1c86}\u{1c87}\u{1c88}ᾈᾉᾊᾋᾌᾍᾎᾏᾘᾙᾚᾛᾜᾝᾞᾟᾨᾩᾪᾫᾬᾭᾮᾯᾼῌῼ";
 
-/// The other spellings of a letter.
-pub fn variants(c: char) -> Vec<char> {
+/// The same with what they are.
+static ODD_ONES: LazyLock<Vec<(char, char)>> =
+    LazyLock::new(|| ODD.chars().map(|c| (folded(c), c)).collect());
+
+/// Whether something holds for one of the spellings of a letter.
+pub fn any_spelling(c: char, mut holds: impl FnMut(char) -> bool) -> bool {
     let same = folded(c);
-    let mut out = Vec::new();
-    let forms = [one(same.to_uppercase()).unwrap_or(same), same];
-    for x in forms.into_iter().chain(ODD.chars()) {
-        if x != c && folded(x) == same && !out.contains(&x) {
-            out.push(x);
-        }
-    }
-    out
+    holds(same)
+        || one(same.to_uppercase()).is_some_and(|up| folded(up) == same && holds(up))
+        || ODD_ONES.iter().any(|(f, odd)| *f == same && holds(*odd))
+}
+
+/// Whether a letter is a large and a small one in one sign, with the large
+/// one first.
+pub const fn title(c: char) -> bool {
+    matches!(
+        c,
+        'ǅ' | 'ǈ' | 'ǋ' | 'ǲ' | '\u{1f88}'..='\u{1f8f}' | '\u{1f98}'..='\u{1f9f}'
+            | '\u{1fa8}'..='\u{1faf}' | '\u{1fbc}' | '\u{1fcc}' | '\u{1ffc}'
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_spelling_is_missing() {
+        let mut missing = Vec::new();
+        for c in '\0'..=char::MAX {
+            let f = folded(c);
+            let usual = c == f || one(f.to_uppercase()) == Some(c);
+            if !usual && !ODD.contains(c) {
+                missing.push(format!("{:04x}", c as u32));
+            }
+        }
+        assert!(missing.is_empty(), "{}", missing.join(" "));
+    }
 
     #[test]
     fn letters() {
@@ -193,10 +217,18 @@ mod tests {
         assert_eq!(upper('ı'), Some('I'));
         assert_eq!(upper('ά'), None);
         assert_eq!(lower('İ'), 'i');
-        assert_eq!(variants('ß'), ['ẞ']);
-        assert_eq!(variants('ı'), []);
-        assert_eq!(variants('k'), ['K', '\u{212a}']);
-        assert_eq!(variants('Σ'), ['σ', 'ς']);
+        let all = |c: char| {
+            let mut out = Vec::new();
+            any_spelling(c, |x| {
+                out.push(x);
+                false
+            });
+            out
+        };
+        assert_eq!(all('ß'), ['ß', 'ẞ']);
+        assert_eq!(all('ı'), ['ı']);
+        assert_eq!(all('k'), ['k', 'K', '\u{212a}']);
+        assert_eq!(all('Σ'), ['σ', 'Σ', 'ς']);
         assert_eq!(class('Ä'), Some(Class::Upper));
         assert_eq!(class('×'), Some(Class::Symbol));
     }

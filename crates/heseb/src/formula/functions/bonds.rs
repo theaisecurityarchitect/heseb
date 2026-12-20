@@ -140,6 +140,7 @@ fn period_days(p: &Period, freq: f64, basis: i64) -> f64 {
 
 /// What the coupon functions share: settlement, maturity, frequency, basis.
 fn coupons(cx: &Cx, a: &[Value]) -> R<(f64, Period, f64, i64)> {
+    cx.eng.tick(8)?;
     let (settle, maturity) = (day_or_none(cx, &a[0])?, day(cx, &a[1])?);
     let freq = frequency(cx, &a[2])?;
     let b = basis(cx, a.get(3))?;

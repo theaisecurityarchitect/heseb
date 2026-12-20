@@ -271,6 +271,8 @@ left to Excel, which calculates everything again when it opens the file:
 - functions that follow the language of the system: `ASC`, `DBCS`,
   `PHONETIC`, `USDOLLAR`, and the functions that count bytes, such as `LENB`,
   for letters beyond ASCII
+- `MID` and `REPLACE` where they cut a sign in two that takes two places, such
+  as most emoji; `LEFT` and `RIGHT` count it whole, as in Excel
 - `FILTERXML` and `EUROCONVERT`
 - `FORECAST.ETS` and its relatives when they are to find the season by
   themselves and it is not plain (give the season: `12` for months, `0` for
@@ -288,6 +290,10 @@ pattern that is not valid gives `#VALUE!`, as in Excel. Rarer things are left
 to Excel with the reason: patterns that call themselves, `\K`, groups with
 alternatives numbered anew (`(?|…)`), conditions in the replacement, and
 searches that take too long.
+
+`CODE` and `CHAR` number the letters beyond ASCII as Excel for Windows does;
+Excel for Mac numbers them otherwise. `UNICODE` and `UNICHAR` are the same
+everywhere.
 
 Whole columns such as `A:A` count with all their rows, also in `VSTACK`,
 `TAKE` and `SCAN`. `A1:.A99`, `A1.:A99` and `A1.:.A99` leave out the empty

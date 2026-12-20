@@ -1150,6 +1150,7 @@ pub const FUNCS: &[FuncDef] = &[
         ))
     }),
     func("ROMAN", 1, 2, ALL, |cx, a| {
+        cx.eng.tick(20)?;
         let mut n = cx.int_cut(&a[0])?;
         let short = match a.get(1) {
             // A truth value asks for the longest or the shortest form.

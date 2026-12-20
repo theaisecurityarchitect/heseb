@@ -36,8 +36,10 @@ fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn from_units(u: &[u16]) -> String {
-    String::from_utf16_lossy(u)
+/// A part of a text. Excel keeps halves of signs that take two places, such
+/// as those of most emoji; here there are none.
+fn from_units(u: &[u16]) -> R<String> {
+    String::from_utf16(u).map_err(|_| open_question("for one half of a sign that takes two places"))
 }
 
 /// A function that counts bytes. A letter of ASCII is one everywhere; how
@@ -88,8 +90,16 @@ fn baht(x: f64) -> R<String> {
     if amount > 1e15 {
         return Err(open_question("for so large an amount"));
     }
-    let part = (amount.fract() * 100.0).round() as u64;
-    let whole = amount.trunc() as u64;
+    // Excel knows 15 digits of it.
+    let digits = format!("{amount:.14e}");
+    let (digits, power) = digits.split_once('e').unwrap_or((&digits, "0"));
+    let digits: u128 = digits.replace('.', "").parse().unwrap_or(0);
+    let power: i32 = power.parse().unwrap_or(0);
+    let cents = match power - 12 {
+        up @ 0.. => digits * 10u128.pow(up as u32),
+        down => digits / 10u128.checked_pow(down.unsigned_abs()).unwrap_or(u128::MAX),
+    };
+    let (whole, part) = ((cents / 100) as u64, (cents % 100) as u64);
     let mut out = String::new();
     if x < 0.0 {
         out.push_str("ลบ");
@@ -598,14 +608,19 @@ pub const FUNCS: &[FuncDef] = &[
         txt(cx.text(&a[0])?.chars().filter(|c| *c >= ' ').collect())
     }),
     func("LEFT", 1, 2, ALL, |cx, a| {
-        let u = units(&cx.text(&a[0])?);
-        let n = count_arg(cx, a.get(1), 1)?.min(u.len());
-        txt(from_units(&u[..n]))
+        // Signs are counted whole here, unlike in MID.
+        let s = cx.text(&a[0])?;
+        let n = count_arg(cx, a.get(1), 1)?;
+        let end = s.char_indices().nth(n).map_or(s.len(), |c| c.0);
+        txt(s[..end].to_owned())
     }),
     func("RIGHT", 1, 2, ALL, |cx, a| {
-        let u = units(&cx.text(&a[0])?);
-        let n = count_arg(cx, a.get(1), 1)?.min(u.len());
-        txt(from_units(&u[u.len() - n..]))
+        let s = cx.text(&a[0])?;
+        let start = match count_arg(cx, a.get(1), 1)? {
+            0 => s.len(),
+            n => s.char_indices().rev().nth(n - 1).map_or(0, |c| c.0),
+        };
+        txt(s[start..].to_owned())
     }),
     func("MID", 3, 3, ALL, |cx, a| {
         let u = units(&cx.text(&a[0])?);
@@ -615,7 +630,7 @@ pub const FUNCS: &[FuncDef] = &[
         }
         let s = (start - 1).min(u.len());
         let e = s.saturating_add(n).min(u.len());
-        txt(from_units(&u[s..e]))
+        txt(from_units(&u[s..e])?)
     }),
     func("CONCATENATE", 1, MANY, ALL, |cx, a| {
         let mut out = String::new();
@@ -755,9 +770,9 @@ pub const FUNCS: &[FuncDef] = &[
         let e = s.saturating_add(n).min(u.len());
         txt(format!(
             "{}{}{}",
-            from_units(&u[..s]),
+            from_units(&u[..s])?,
             new,
-            from_units(&u[e..])
+            from_units(&u[e..])?
         ))
     }),
     func("TEXT", 2, 2, ALL, |cx, a| {

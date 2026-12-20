@@ -535,6 +535,7 @@ fn indirect(cx: &mut Cx, a: &[Value]) -> R<Value> {
             "Heseb does not read references written as R1C1".into(),
         ));
     }
+    cx.eng.tick(4 * text.len() as u64)?;
     let Ok(expr) = crate::formula::parse::parse(&text) else {
         return Err(ErrKind::Ref.into());
     };
