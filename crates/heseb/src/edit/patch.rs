@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::addr::{CellRef, Range};
 use crate::book::{CellIx, FormulaKind, RowIx, SheetData, SheetIndex};
 use crate::formula::Value;
-use crate::xml::{Attrs, Reader, Token, XmlError, escape_attr, escape_text, local, unescape};
+use crate::xml::{Attrs, Reader, Token, XmlError, attr, escape_attr, escape_text, local, unescape};
 
 /// What a cell becomes.
 #[derive(Debug, Clone, PartialEq)]
@@ -515,6 +515,10 @@ pub(super) struct Change {
     pub text: Option<String>,
     /// Whether what it holds is not looked at.
     pub skip: bool,
+    /// Attributes that are taken out, by their name with its prefix.
+    pub drop: Vec<&'static str>,
+    /// Whether the element goes with all it holds.
+    pub gone: bool,
 }
 
 impl Change {
@@ -535,6 +539,13 @@ impl Change {
     pub(super) fn skip() -> Self {
         Self {
             skip: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn gone() -> Self {
+        Self {
+            gone: true,
             ..Self::default()
         }
     }
@@ -575,11 +586,18 @@ pub(super) fn map_elements(
             attrs,
             text,
         });
-        if !change.attrs.is_empty() {
+        if change.gone {
+            out.push_str(&xml[copied..span.start]);
+            copied = if empty { span.end } else { r.skip_element()?.1 };
+            continue;
+        }
+        let drops = change.drop.iter().any(|k| attr(attrs, k).is_some());
+        if !change.attrs.is_empty() || drops {
             out.push_str(&xml[copied..span.start]);
             out.push('<');
             out.push_str(name);
-            let names: Vec<&str> = change.attrs.iter().map(|(k, _)| *k).collect();
+            let mut names: Vec<&str> = change.attrs.iter().map(|(k, _)| *k).collect();
+            names.extend(&change.drop);
             copy_attrs(&mut out, attrs, &names);
             for (k, v) in &change.attrs {
                 out.push_str(&format!(" {k}=\"{}\"", escape_attr(v)));

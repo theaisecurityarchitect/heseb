@@ -97,4 +97,5 @@ def main():
     print(n[0], "same", n[1], "unknown", n[2], "DIFFERENT")
 
 
-main()
+if __name__ == "__main__":
+    main()

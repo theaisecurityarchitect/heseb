@@ -44,10 +44,12 @@ mod grow;
 mod insert;
 pub mod patch;
 mod repeat;
+mod shape;
 mod styles;
 
 use patch::{Content, Write};
 pub use repeat::EditRepeat;
+pub use shape::{EditSheet, SheetStep};
 
 object! {
     /// The new content of a cell, as an object. Give exactly one of the properties.
@@ -158,6 +160,8 @@ object! {
     pub struct Edit {
         /// The version of the format: 1.
         pub heseb: u32,
+        /// Changes of the sheets themselves, done first and in order: [{ "copy": "May", "as": "June" }, { "remove": "Draft" }]. Everything else names the sheets as they are called afterwards.
+        pub sheets: Vec<EditSheet>,
         /// New content for cells, by sheet and place: { "Invoice": { "B2": 42, "C5:C9": null } }.
         pub cells: BTreeMap<String, BTreeMap<String, EditCellSpec>>,
         /// New content for the cells defined names stand for: { "TaxRate": 0.19 }.
@@ -353,6 +357,8 @@ struct Work<'a, 'l> {
     /// Filled texts with a look for each of their pieces, as the file writes
     /// them.
     rich: HashMap<Key, Rich>,
+    /// The sheets that are copies.
+    copied: Vec<usize>,
 }
 
 /// A text whose pieces have looks of their own.
@@ -1251,6 +1257,7 @@ impl Work<'_, '_> {
             }
         }
         if changed {
+            self.note_copied_sheets(&eng);
             // A rule that holds for more cells than before asks outside once
             // for each of them.
             for (si, text) in std::mem::take(&mut self.wider_rules) {
@@ -1291,6 +1298,34 @@ impl Work<'_, '_> {
             eng.calculate();
         }
         Loaded { eng, at, exprs }
+    }
+
+    /// Each formula of a sheet that is a copy is one more that asks outside.
+    fn note_copied_sheets(&mut self, eng: &Engine) {
+        let mut found: Vec<(String, Option<String>)> = Vec::new();
+        for si in std::mem::take(&mut self.copied) {
+            let Some(sheet) = self.sheets[si].as_ref() else {
+                continue;
+            };
+            let name = &self.book.sheets[si].name;
+            let mut texts: HashSet<&str> = HashSet::new();
+            for f in sheet.cells.iter().filter_map(|c| c.formula.as_ref()) {
+                if found.len() >= 100 || f.text.is_empty() || !texts.insert(&f.text) {
+                    continue;
+                }
+                let notes = match parse_stored(&f.text) {
+                    Ok(e) => note_copy(&e, Some(&f.text), eng, si as u32),
+                    Err(_) => note_text(&f.text, eng),
+                };
+                found.extend(notes.into_iter().map(|n| {
+                    let message = format!("the copied sheet \"{name}\": {}", n.message);
+                    (message, n.hint)
+                }));
+            }
+        }
+        for (message, hint) in found {
+            self.err("/sheets", message, hint);
+        }
     }
 
     /// Compares what the calculator gives for the file as it stands with
@@ -1766,6 +1801,7 @@ pub fn edit_with(
         said: HashMap::new(),
         fresh: BTreeSet::new(),
         rich: HashMap::new(),
+        copied: Vec::new(),
     };
     if let Some(now) = &edit.now {
         match date::parse_iso(now) {
@@ -1794,12 +1830,6 @@ pub fn edit_with(
     }
     w.index_arrays().map_err(Error::Input)?;
 
-    // ----- tables that grow -----
-    //
-    // The tables are made longer first, with their new rows empty. The file
-    // is compared with its stored results before that, as it was.
-    w.rows_from_data(&mut edit);
-    let edit = edit;
     let mut filler = None;
     if let Some(words) = &words {
         match medu_template::Filler::new(words, None, &crate::filling::bounds(limits)) {
@@ -1807,22 +1837,43 @@ pub fn edit_with(
             Err(e) => w.wrong(e),
         }
     }
+
+    // ----- the sheets themselves -----
+    let names = filler.as_mut().filter(|_| edit.fill);
+    let shaped = w.shape(&edit.sheets, names).map_err(Error::Input)?;
+    if !w.problems.is_empty() {
+        return Err(Error::Invalid(w.problems));
+    }
+    let is_shaped = shaped.is_some();
+    let (mut earlier, mut stirred, broken) = match shaped {
+        Some(s) => {
+            w.copied = s.copied;
+            (s.earlier, s.stirred, s.broken)
+        }
+        None => (None, HashSet::new(), Vec::new()),
+    };
+
+    // ----- tables that grow -----
+    //
+    // The tables are made longer first, with their new rows empty. The file
+    // is compared with its stored results before that, as it was.
+    w.rows_from_data(&mut edit);
+    let edit = edit;
     let repeats = match &mut filler {
         Some(f) => w.repeats(&edit.rows, f).map_err(Error::Input)?,
         None => Vec::new(),
     };
     let mut growths = w.growths(&edit.tables);
     growths.extend(w.repeated(&repeats));
-    let mut earlier: Option<Earlier> = None;
-    // Formulas that may give something else because rows were put in.
-    let mut stirred: HashSet<Key> = HashSet::new();
     if w.problems.is_empty() {
         let inserts = w.inserts(&growths).map_err(Error::Input)?;
         if let Some(ins) = inserts.filter(|_| w.problems.is_empty()) {
             if w.has_formulas() {
-                earlier = Some(w.earlier(&[]).moved(|k| ins.key(k)));
+                let known = earlier.take().unwrap_or_else(|| w.earlier(&[]));
+                earlier = Some(known.moved(|k| ins.key(k)));
             }
-            stirred = w.insert(&ins).map_err(Error::Input)?;
+            stirred = stirred.into_iter().map(|k| ins.key(k)).collect();
+            stirred.extend(w.insert(&ins).map_err(Error::Input)?);
             w.inserted = Some(ins);
             growths = w.growths(&edit.tables);
             growths.extend(w.repeated(&repeats));
@@ -2074,6 +2125,14 @@ pub fn edit_with(
         w.fill_rows(&repeats, &growths, f, &mut style_book)
             .map_err(Error::Input)?;
     }
+    if !broken.is_empty() {
+        let moves = grow::Moves::new(&growths);
+        let inserted = w.inserted.take();
+        w.tell_broken(&broken, &|k| {
+            moves.after(inserted.as_ref().map_or(k, |i| i.key(k)))
+        });
+        w.inserted = inserted;
+    }
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
     }
@@ -2217,14 +2276,15 @@ pub fn edit_with(
     let mut kept = 0usize;
     let mut left: Vec<Key> = Vec::new();
     let mut results: HashMap<Key, (Option<Value>, bool)> = HashMap::new();
-    if !(has_formulas && !w.ops.is_empty()) && !w.wider_rules.is_empty() {
+    let calculates = has_formulas && (!w.ops.is_empty() || !stirred.is_empty());
+    if !calculates && (is_shaped && has_formulas || !w.wider_rules.is_empty()) {
         // There is nothing to calculate, but rules are looked at there.
         w.load(true, &HashSet::new());
         if !w.problems.is_empty() {
             return Err(Error::Invalid(w.problems));
         }
     }
-    if has_formulas && !w.ops.is_empty() {
+    if calculates {
         let Earlier {
             distrust,
             unsure,

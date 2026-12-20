@@ -84,7 +84,7 @@ pub(super) struct Found {
 pub(super) type Names<'n> = &'n [(&'n str, &'n Json)];
 
 /// Fills a text as a part of a longer one: whatever comes is made a text.
-fn in_text(
+pub(super) fn in_text(
     filler: &mut Filler,
     text: &str,
     path: &str,
@@ -224,7 +224,7 @@ fn rich_again(xml: &str, rich: &Rich, filled: &[String]) -> String {
 }
 
 /// A part of a text with some places written anew, in rising order.
-fn replace(xml: &str, all: Span<usize>, new: &[(Span<usize>, String)]) -> String {
+pub(super) fn replace(xml: &str, all: Span<usize>, new: &[(Span<usize>, String)]) -> String {
     let mut out = String::with_capacity(all.len());
     let mut copied = all.start;
     for (at, text) in new {

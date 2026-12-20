@@ -4615,7 +4615,7 @@ fn circles(needs: &[Vec<usize>]) -> Vec<usize> {
     out
 }
 
-fn ellipsis(s: &str, max: usize) -> String {
+pub(crate) fn ellipsis(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_owned()
     } else {

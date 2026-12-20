@@ -624,7 +624,11 @@ impl<'a> Book<'a> {
     /// Opens a workbook and reads its outline: sheets, names, shared texts
     /// and tables. Cells are read sheet by sheet with [`Book::sheet`].
     pub fn open(source: &'a [u8], limits: &ReadLimits) -> Result<Self, String> {
-        let mut pkg = Package::open(source, &limits.package)?;
+        Self::of(Package::open(source, &limits.package)?, limits)
+    }
+
+    /// The same from a package that is open, with the changes made to it.
+    pub(crate) fn of(mut pkg: Package<'a>, limits: &ReadLimits) -> Result<Self, String> {
         if !pkg.has("[Content_Types].xml") {
             return Err("the file is a zip archive but not a workbook".into());
         }

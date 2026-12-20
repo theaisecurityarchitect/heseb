@@ -13,6 +13,9 @@ nothing here is needed to build or to use Heseb.
   than 255 characters cannot be judged this way.
 - `vary.py` – makes many formulas out of the calls in `calls.txt`, which name
   every function with arguments that fit it.
+- `open.py FILE.xlsx...` – opens workbooks, lets Excel calculate and save them,
+  and says which cells hold something else afterwards. A file that Excel wants to
+  repair is never opened, and the script says so.
 
 Run one of them at a time: two would take the same Excel from each other. Excel
 hangs at `MUNIT(1E+10)`.

@@ -2396,9 +2396,7 @@ impl Work<'_, '_> {
                 let n = n.to_ascii_lowercase();
                 typed.contains(&n)
                     || n.ends_with(".xml")
-                        && ["/charts/", "/chartex/", "/drawings/", "/pivotcache/"]
-                            .iter()
-                            .any(|d| n.contains(d))
+                        && DATA_PARTS.iter().any(|d| n.contains(d))
                         && !n.contains("records")
             })
             .map(str::to_owned)
@@ -2716,6 +2714,9 @@ pub(super) fn formula_of(
 pub(super) fn filled(c: &CellIx) -> bool {
     c.value.is_some_and(|v| v.0 < v.1) || c.inline.as_deref().is_some_and(|t| !t.is_empty())
 }
+
+/// Where charts, drawings and the sources of pivot tables stand.
+pub(super) const DATA_PARTS: [&str; 4] = ["/charts/", "/chartex/", "/drawings/", "/pivotcache/"];
 
 /// The bytes of a drawing that make a pixel, in the unit of drawings.
 const EMU: f64 = 9525.0;

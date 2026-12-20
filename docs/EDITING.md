@@ -55,7 +55,7 @@ such as one of a macro or an add-in, is refused too.
 ```
 
 `heseb` is the version of the format and must be 1. Everything else is
-optional, also `tables`. A key Heseb does not know is an error, with a suggestion.
+optional. A key Heseb does not know is an error, with a suggestion.
 
 ### Content
 
@@ -87,6 +87,45 @@ in another way, give the cell that look in the template.
 Texts are written into the cell itself. The list of texts that the cells of
 a workbook share is left alone; only filled texts with several looks are added
 at its end.
+
+### `sheets`: the sheets themselves
+
+```json
+{ "heseb": 1, "sheets": [
+  { "copy": "May", "as": "June" },
+  { "rename": "Draft", "as": "Costs" },
+  { "add": "Notes", "after": "June" },
+  { "move": "Summary", "before": "May" },
+  { "remove": "Old" },
+  { "hide": "Lists" }
+] }
+```
+
+The steps are done first and one after the other. Everything else in the
+instructions names the sheets as they are called afterwards, so that `cells`
+can fill the copy. Each step is one of `add`, `copy`, `rename`, `remove`,
+`move`, `hide` and `show`; `copy` and `rename` take the new name as `as`, and
+`before` or `after` says where an added, copied or moved sheet goes. Without
+them a copy stands behind its sheet and a new one at the end.
+
+- What names a sheet follows its new name: formulas, names, rules, charts,
+  links in the workbook and the sources of pivot tables. Names of sheets inside
+  texts, as in `INDIRECT("May!A1")`, stay as they are, with a warning.
+- A copy has all that the sheet has: content, looks, notes and comments, charts,
+  rules, pivot tables and the area to print. What named the sheet itself names
+  the copy there. Its tables get names of their own, `Sales2` after `Sales`, and
+  a name of the workbook for cells of the sheet gets one of the same name that
+  holds on the copy, as in Excel. Slicers are not copied, with a warning, and a
+  sheet with a table that takes its rows from a query cannot be copied.
+- A sheet is removed only if nothing that stays reads its cells. Formulas in
+  cells that do can be given a new content in the same instructions; rules,
+  charts and pivot tables on other sheets have to go as well. Names for its
+  cells go with it. Where a formula adds up several sheets, such as
+  `SUM(Jan:Dec!B2)`, those that are left count.
+- In a workbook with macros no sheet can be removed, since the macros hold a
+  module for each.
+- With `"fill": true`, placeholders in the names of sheets are filled before
+  these steps.
 
 ### `cells`: content by place
 
@@ -288,7 +327,8 @@ all of them, whether `fill` is given or not.
   header or another placeholder.
 - A placeholder without a value is an error that names the place, such as
   `/fill/Offer/B3`, `/fill/Offer/header`, `/fill/Offer/notes`,
-  `/fill/Offer/drawings`, `/fill/Offer/charts` or `/fill/properties`. Nothing is written then.
+  `/fill/Offer/drawings`, `/fill/Offer/charts`, `/fill/sheets` or
+  `/fill/properties`. Nothing is written then.
 - A header or footer holds 255 characters with its codes.
 - The header of a column of a table cannot be a placeholder, as Heseb does not
   rename columns.
@@ -379,9 +419,9 @@ call themselves, before or after Heseb.
 
 ## What is not done yet
 
-- Placeholders in the names of sheets, in the formulas of names, rules and
-  charts, and on buttons and fields are not filled.
-- Rows cannot be removed from tables or put in between. Sheets cannot be added, removed or renamed.
+- Placeholders in the formulas of names, rules and charts, and on buttons and
+  fields, are not filled.
+- Rows cannot be removed from tables or put in between.
 - Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the
   file and reads the cells again. The same holds for pivot tables; formulas
