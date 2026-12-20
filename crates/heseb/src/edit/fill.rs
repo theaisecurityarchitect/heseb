@@ -1926,6 +1926,9 @@ fn filled_threads(
             let mut rest: &str = &old;
             let mut at16 = 0usize;
             let mut places = HashMap::new();
+            // Counted as written: with line breaks of one sign and no
+            // signs that steer.
+            let odd = |c: char| c < ' ' && c != '\n' && c != '\t';
             for cut in cuts.into_iter().chain([usize::MAX]) {
                 let mut end = rest.len();
                 for (i, c) in rest.char_indices() {
@@ -1937,6 +1940,7 @@ fn filled_threads(
                 }
                 match in_text(filler, &rest[..end], path, &[]) {
                     Ok(t) => {
+                        let t = lines(&t).replace(odd, " ");
                         long += utf16_len(&t);
                         new.push_str(&t);
                     }
@@ -1952,8 +1956,7 @@ fn filled_threads(
                 m.1 = places.get(&m.0).copied().unwrap_or(m.0);
             }
             count += 1;
-            let odd = |c: char| c < ' ' && c != '\n' && c != '\t';
-            Change::text(Some(lines(&new).replace(odd, " ")))
+            Change::text(Some(new))
         }
         "mention" => {
             let old = attr(at.attrs, "startIndex").and_then(|v| v.trim().parse::<usize>().ok());
@@ -1992,6 +1995,21 @@ mod tests {
         );
         assert!(out.contains("startIndex=\"11\""), "{out}");
         assert!(out.contains("startIndex=\"20\""), "{out}");
+    }
+
+    #[test]
+    fn people_are_named_where_they_stand_after_line_breaks() {
+        let words = serde_json::json!({ "data": { "n": "a\r\nb\r\nc" } });
+        let bounds = filling::bounds(&crate::Limits::default());
+        let mut filler = Filler::new(&words, None, &bounds).expect("words");
+        let xml = "<x><threadedComment ref=\"A1\"><text>{{n}} @Eve</text><mentions><mention mentionId=\"1\" startIndex=\"6\" length=\"4\"/></mentions></threadedComment></x>";
+        let mut wrong = Vec::new();
+        let (out, _) = filled_threads(&mut filler, xml, "/x", &mut wrong)
+            .expect("xml")
+            .expect("a change");
+        assert!(out.contains("<text>a\nb\nc @Eve</text>"), "{out}");
+        // "a\nb\nc " has six signs before the name.
+        assert!(out.contains("startIndex=\"6\""), "{out}");
     }
 
     #[test]

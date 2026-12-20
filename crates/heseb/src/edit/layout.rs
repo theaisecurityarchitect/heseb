@@ -492,7 +492,11 @@ fn print(mut xml: String, ask: &EditPrint, new: &New) -> Said<String> {
         for (which, on) in own {
             let name = format!("{which}{end}");
             let piece = text.as_ref().filter(|_| on);
-            let piece = piece.map(|t| t.replace(&format!("odd{end}"), &name));
+            // Only the tags: the text is escaped and holds no "<".
+            let piece = piece.map(|t| {
+                t.replace(&format!("<odd{end}"), &format!("<{name}"))
+                    .replace(&format!("</odd{end}>"), &format!("</{name}>"))
+            });
             xml = in_order(&xml, &name, piece.as_deref())?;
         }
     }
@@ -600,6 +604,26 @@ impl Work<'_, '_> {
                     let hint = "write the range with its header row, such as \"A1:F20\"";
                     self.err(&format!("{path}/filter"), message, Some(hint.into()));
                     continue;
+                }
+                // A table has filter buttons of its own; Excel lets none of
+                // the sheet lie over it.
+                if let Some(r) = range {
+                    let there = (self.book.tables.iter())
+                        .find(|t| t.sheet == si && t.range.overlaps(&r))
+                        .map(|t| t.name.clone());
+                    let new = (ask.tables.iter())
+                        .filter_map(|t| Range::parse(t.range.trim()))
+                        .any(|t| t.overlaps(&r));
+                    if there.is_some() || new {
+                        let message = match there {
+                            Some(t) => format!("the range lies over the table \"{t}\""),
+                            None => "the range lies over a table laid over the cells here".into(),
+                        };
+                        let hint =
+                            "a table has filter buttons of its own; give it a filter in \"tables\"";
+                        self.err(&format!("{path}/filter"), message, Some(hint.into()));
+                        continue;
+                    }
                 }
                 // What the old one hid is seen again.
                 let old = {

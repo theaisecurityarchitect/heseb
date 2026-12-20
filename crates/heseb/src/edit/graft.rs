@@ -415,9 +415,14 @@ fn without_rules(xml: String, cut: &Cut) -> Result<String, String> {
     })
     .map_err(bad)?;
     let mut later = later.into_iter();
-    let mut now: Option<(String, (i64, i64))> = None;
+    // The cells a rule keeps, how far its first one moved, and how deep it
+    // stands: what follows it on its level or above is not its own.
+    let mut now: Option<(String, (i64, i64), usize)> = None;
     let mut problem: Option<String> = None;
     let out = patch::map_elements(&xml, &mut |at| {
+        if now.as_ref().is_some_and(|n| at.depth <= n.2) {
+            now = None;
+        }
         let cells = match at.name {
             "sheetData" => return Change::skip(),
             "conditionalFormatting" => &conditional,
@@ -425,7 +430,7 @@ fn without_rules(xml: String, cut: &Cut) -> Result<String, String> {
             "sparkline" => &sparklines,
             "sqref" => return Change::text(now.as_ref().map(|n| n.0.clone())),
             "formula" | "formula1" | "formula2" | "f" if at.parent != "sparkline" => {
-                let Some((_, by)) = now.as_ref().filter(|n| n.1 != (0, 0)) else {
+                let Some((_, by, _)) = now.as_ref().filter(|n| n.1 != (0, 0)) else {
                     return Change::default();
                 };
                 let Some(text) = at.text.map(unescape).filter(|t| !t.trim().is_empty()) else {
@@ -450,7 +455,7 @@ fn without_rules(xml: String, cut: &Cut) -> Result<String, String> {
             Ok(Left::All) => Change::default(),
             Ok(Left::None) => Change::gone(),
             Ok(Left::Some(text, by)) => {
-                now = Some((text.clone(), by));
+                now = Some((text.clone(), by, at.depth));
                 if in_attribute {
                     Change::attr("sqref", text)
                 } else {

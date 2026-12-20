@@ -139,7 +139,8 @@ fn colored(points: &[(usize, Color)]) -> String {
 fn steps(plan: &Plan, c: &PlanNewChart, values: &ChartRange) -> Vec<(usize, Color)> {
     let count = (values.range.area() as u32).min(MAX_NAMED);
     let color = |n: u32| {
-        let which = if c.totals.contains(&n) {
+        // The totals are in order.
+        let which = if c.totals.binary_search(&n).is_ok() {
             2
         } else if number(plan, point(values, n))? < 0.0 {
             1

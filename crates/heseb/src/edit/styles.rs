@@ -166,12 +166,38 @@ pub(crate) enum Shows {
     Times,
 }
 
+/// The part with its empty lists, such as `<numFmts count="0"/>`, written
+/// open, so that what is added goes into them and not into a second one.
+fn with_open_lists(text: String) -> Result<String, crate::xml::XmlError> {
+    let mut cut: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    {
+        let mut r = Reader::new(&text);
+        while let Some((t, span)) = r.next_token()? {
+            if let Token::Start {
+                name, empty: true, ..
+            } = t
+                && r.depth() == 1
+                && LISTS.contains(&local(name))
+            {
+                let head = text[span.start..span.end].trim_end_matches('>');
+                let head = head.trim_end_matches('/').trim_end();
+                cut.push((span, format!("{head}></{name}>")));
+            }
+        }
+    }
+    let mut out = text;
+    for (span, new) in cut.into_iter().rev() {
+        out.replace_range(span, &new);
+    }
+    Ok(out)
+}
+
 fn read(book: &mut Book<'_>) -> Result<Option<Read>, String> {
     let Some(part) = book.styles_part.clone() else {
         return Ok(None);
     };
-    let text = book.pkg.read_text(&part)?;
     let bad = |e: crate::xml::XmlError| format!("the part {part} cannot be read: {e}");
+    let text = with_open_lists(book.pkg.read_text(&part)?).map_err(bad)?;
     let mut lists: [List; 5] = Default::default();
     let mut codes = HashMap::new();
     let mut prefix = String::new();

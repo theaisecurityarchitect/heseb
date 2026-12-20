@@ -484,6 +484,14 @@ impl Builder<'_> {
         }
         // Cells first; what names no value of the chart is a category.
         let (mut totals, mut named) = (Vec::new(), Vec::new());
+        if c.totals.0.len() > MAX_NAMED as usize {
+            self.err(
+                &format!("{path}/totals"),
+                format!("a waterfall has up to {MAX_NAMED} totals"),
+                None,
+            );
+            return None;
+        }
         for (i, t) in c.totals.0.iter().enumerate() {
             let tp = format!("{path}/totals/{i}");
             let cell = t.trim().strip_prefix('=').unwrap_or(t.trim());

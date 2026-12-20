@@ -323,3 +323,165 @@ fn many_shades() {
     let _ = book(json!([{ "name": "S", "cells": cells }]));
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
+
+/// An empty list of formats takes the new ones; it does not stand twice.
+#[test]
+fn an_empty_list_of_formats_is_filled() {
+    let host = book(json!([{ "name": "S", "cells": { "A1": 5 } }]));
+    let host = altered(
+        &host.xlsx,
+        |name, text| match name {
+            "xl/styles.xml" => {
+                let text = text.replace("<numFmts", "<x").replace("</numFmts>", "</x>");
+                let at = text.find("<fonts").expect("fonts");
+                format!("{}<numFmts count=\"0\"/>{}", &text[..at], &text[at..])
+            }
+            _ => text.to_owned(),
+        },
+        &[],
+    );
+    let host = altered(
+        &host,
+        |name, text| match name {
+            // The list of formats Heseb wrote is taken out again.
+            "xl/styles.xml" => {
+                let (a, rest) = text.split_once("<x").map_or((text, ""), |x| x);
+                match rest.split_once("</x>") {
+                    Some((_, b)) => format!("{a}{b}"),
+                    None => text.to_owned(),
+                }
+            }
+            _ => text.to_owned(),
+        },
+        &[],
+    );
+    let done = edited(
+        &host,
+        json!({ "heseb": 1, "cells": { "S": { "A1": { "value": 5, "format": "0.000%" } } } }),
+    );
+    let styles = part(&done.xlsx, "xl/styles.xml");
+    assert_eq!(styles.matches("<numFmts").count(), 1, "{styles}");
+    assert!(styles.contains("formatCode=\"0.000%\""), "{styles}");
+}
+
+/// A table has its own filter buttons; none of the sheet lie over it.
+#[test]
+fn no_filter_of_the_sheet_over_a_table() {
+    let host = book(
+        json!([{ "name": "S", "tables": [{ "name": "Tab", "at": "A1",
+        "columns": ["A", "B"], "rows": [[1, 2], [3, 4]] }] }]),
+    );
+    let told = heseb::edit::edit(
+        &host.xlsx,
+        &json!({ "heseb": 1, "layout": { "S": { "filter": { "range": "A1:B3" } } } }).to_string(),
+        &Limits::default(),
+    );
+    let Err(heseb::Error::Invalid(p)) = told else {
+        panic!("{told:?}")
+    };
+    assert!(
+        p.iter()
+            .any(|p| p.message.contains("lies over the table \"Tab\"")),
+        "{p:?}"
+    );
+}
+
+/// Two keys for the same sheet would have one of them lost.
+#[test]
+fn a_sheet_is_named_once() {
+    let host = book(json!([{ "name": "S", "cells": { "A1": 1 } }]));
+    for change in [
+        json!({ "heseb": 1, "layout": { "S": { "freeze": "B3" }, "s": { "tab_color": "#FF0000" } } }),
+        json!({ "heseb": 1, "remove": { "S": { "validations": true }, "s": { "links": true } } }),
+    ] {
+        let told = heseb::edit::edit(&host.xlsx, &change.to_string(), &Limits::default());
+        let Err(heseb::Error::Invalid(p)) = told else {
+            panic!("{told:?}")
+        };
+        assert!(
+            p.iter().any(|p| p.message.contains("name the same sheet")),
+            "{p:?}"
+        );
+    }
+}
+
+/// Waterfalls have as many totals as points at most, and finding them is
+/// quick.
+#[test]
+fn totals_of_waterfalls_are_bounded() {
+    let many: Vec<String> = (0..100_001).map(|i| format!("B{}", i % 9 + 2)).collect();
+    let all = json!({ "heseb": 1, "sheets": [{ "name": "S",
+        "rows": [["a", 1], ["b", 2], ["c", 3]],
+        "charts": [{ "type": "waterfall", "at": "D2", "series": [{ "values": "B1:B3" }], "totals": many }] }] });
+    let start = Instant::now();
+    let told = heseb::render(&all.to_string(), &Limits::default());
+    assert!(start.elapsed().as_secs() < 20);
+    let Err(heseb::Error::Invalid(p)) = told else {
+        panic!("it was made")
+    };
+    assert!(
+        p.iter().any(|p| p.message.contains("up to 100000 totals")),
+        "{p:?}"
+    );
+}
+
+/// What a rule that loses its first cell moves is its own formula only, not
+/// the dates of small charts after it.
+#[test]
+fn small_charts_keep_their_dates_when_a_rule_shrinks() {
+    let host = book(
+        json!([{ "name": "S", "rows": [[1, 2, 3], [2, 3, 4], [3, 4, 5]],
+        "validations": [{ "range": "A1:A3", "allow": "custom", "formula": "=A1>0" }],
+        "sparklines": [{ "at": "E1", "data": "A1:C1" }] }]),
+    );
+    let host = altered(
+        &host.xlsx,
+        |name, text| match name {
+            "xl/worksheets/sheet1.xml" => {
+                text.replace("<x14:sparklines>", "<xm:f>S!C1:C3</xm:f><x14:sparklines>")
+            }
+            _ => text.to_owned(),
+        },
+        &[],
+    );
+    let done = edited(
+        &host,
+        json!({ "heseb": 1, "remove": { "S": { "validations": ["A1"] } } }),
+    );
+    let sheet = part(&done.xlsx, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains("<xm:f>S!C1:C3</xm:f><x14:sparklines>"),
+        "{sheet}"
+    );
+    assert!(sheet.contains("sqref=\"A2:A3\""), "{sheet}");
+    assert!(
+        sheet.contains("A2&gt;0") || sheet.contains("A2>0"),
+        "{sheet}"
+    );
+}
+
+/// Headers for the first page are those of the others, word for word.
+#[test]
+fn headers_of_the_first_page_keep_their_words() {
+    let host = book(json!([{ "name": "S", "cells": { "A1": 1 },
+        "print": { "header": { "center": "x" } } }]));
+    let host = altered(
+        &host.xlsx,
+        |name, text| match name {
+            "xl/worksheets/sheet1.xml" => {
+                text.replace("<headerFooter", "<headerFooter differentFirst=\"1\"")
+            }
+            _ => text.to_owned(),
+        },
+        &[],
+    );
+    let done = edited(
+        &host,
+        json!({ "heseb": 1, "layout": { "S": { "print": { "header": { "center": "see oddHeader" } } } } }),
+    );
+    let sheet = part(&done.xlsx, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains(">&amp;Csee oddHeader</firstHeader>"),
+        "{sheet}"
+    );
+}

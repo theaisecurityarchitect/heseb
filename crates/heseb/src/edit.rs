@@ -1831,6 +1831,9 @@ fn read_edit(
     let none = BTreeMap::new();
     let named = edit.as_ref().map_or(&none, |e| &e.styles);
     let named = cx.key("styles", |cx| StyleSheet::decode(named, cx));
+    if let Some(e) = &edit {
+        twice_named(e, &mut cx);
+    }
     let problems = cx.finish();
     match edit {
         Some(mut e) if problems.is_empty() => {
@@ -1850,6 +1853,32 @@ fn read_edit(
         }
         _ => Err(Error::Invalid(problems)),
     }
+}
+
+/// Sheets are named without regard to case, as in Excel: two keys that name
+/// the same sheet would have one of them lost.
+fn twice_named(e: &Edit, cx: &mut Cx) {
+    fn check<V>(key: &str, map: &BTreeMap<String, V>, cx: &mut Cx) {
+        let mut seen: HashMap<String, &str> = HashMap::new();
+        for name in map.keys() {
+            let low = name.trim().to_lowercase();
+            if let Some(first) = seen.insert(low, name) {
+                let path = format!("/{key}/{}", esc(name));
+                cx.error_at(
+                    &path,
+                    format!("\"{first}\" and \"{name}\" name the same sheet"),
+                    Some("put what is asked of it under one of them".into()),
+                );
+            }
+        }
+    }
+    check("cells", &e.cells, cx);
+    check("columns", &e.columns, cx);
+    check("row_heights", &e.row_heights, cx);
+    check("rows", &e.rows, cx);
+    check("add", &e.add, cx);
+    check("remove", &e.remove, cx);
+    check("layout", &e.layout, cx);
 }
 
 fn read_limits(limits: &Limits) -> ReadLimits {
