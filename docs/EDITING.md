@@ -9,7 +9,8 @@ macros, and every part Heseb does not know.
 heseb inspect invoice.xltx
 heseb edit invoice.xltx changes.json -o invoice-0042.xlsx
 heseb schema edit          # the words of the changes
-heseb schema add           # those of charts, pictures, rules, notes and links
+heseb schema add           # those of pictures, rules, notes and links
+heseb schema add-chart     # those of charts and sparklines
 heseb schema add-pivot     # those of pivot tables and slicers
 heseb schema layout        # those of merged cells, tables over cells, view and print
 ```

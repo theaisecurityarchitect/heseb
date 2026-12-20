@@ -60,7 +60,8 @@ calculated again.
 heseb inspect invoice.xltx                                 # sheets, names, tables
 heseb edit invoice.xltx changes.json -o invoice-0042.xlsx  # change
 heseb schema edit                                          # the JSON Schema of the changes
-heseb schema add                                           # that of charts, rules and notes to add
+heseb schema add                                           # that of pictures, rules and notes to add
+heseb schema add-chart                                     # that of charts
 heseb schema add-pivot                                     # that of pivot tables and slicers
 heseb schema layout                                        # that of merged cells, tables, view and print
 ```

@@ -77,7 +77,7 @@ fn every_part_has_a_short_schema_and_an_example_that_keeps_to_it() {
         let example = parts::example(name).expect(name);
         let value: Value = serde_json::from_str(example).expect(name);
         assert!(fits(&value, &schema, &schema["$defs"]), "{name}");
-        if ["edit", "add", "add-pivot", "layout"].contains(&name) {
+        if ["edit", "add", "add-chart", "add-pivot", "layout"].contains(&name) {
             let whole = heseb::edit::schema();
             within(&schema["$defs"], &whole["$defs"], name);
             let table = parts::example("table").expect("the workbook it changes");

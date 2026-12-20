@@ -420,6 +420,9 @@ pub struct PlanChart {
     pub style: Option<u8>,
     /// The colours of the series in turn.
     pub colors: Vec<Color>,
+    /// The size of bubbles in per cent, and whether those with a negative
+    /// size are drawn.
+    pub bubbles: (u16, bool),
     /// The hole of a doughnut in per cent.
     pub hole: Option<u8>,
     /// The gap between groups in per cent.
@@ -4185,6 +4188,21 @@ impl Builder<'_> {
         );
         self.idle(
             path,
+            &[
+                (
+                    "bubble_scale",
+                    c.kind != K::Bubble && c.bubble_scale.is_some(),
+                ),
+                (
+                    "negative_bubbles",
+                    c.kind != K::Bubble && c.negative_bubbles,
+                ),
+            ],
+            "only a bubble chart has bubbles",
+            None,
+        );
+        self.idle(
+            path,
             &[(
                 "markers",
                 c.kind == K::Scatter && c.smooth.is_none() && c.markers == Some(false),
@@ -4628,6 +4646,14 @@ impl Builder<'_> {
             path,
         );
         self.idle_chart_words(c, &series, path);
+        if c.bubble_scale.is_some_and(|s| !(1..=300).contains(&s)) {
+            self.err(
+                &format!("{path}/bubble_scale"),
+                "bubbles are drawn at 1 to 300 per cent of the usual size",
+                None,
+            );
+            return None;
+        }
         let mut kinds: Vec<ChartKind> = series.iter().filter_map(|s| s.kind).collect();
         kinds.sort_by_key(|k| *k as u8);
         kinds.dedup();
@@ -4735,6 +4761,7 @@ impl Builder<'_> {
             labels,
             style: c.style,
             colors: c.colors.clone(),
+            bubbles: (c.bubble_scale.unwrap_or(100), c.negative_bubbles),
             hole: c.hole,
             gap: c.gap,
             overlap: c.overlap,

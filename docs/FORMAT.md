@@ -487,7 +487,9 @@ open to close. If the categories are dates, the axis is a date axis.
 A `bubble` chart has the x values of a series in `categories`, the y values
 in `values` and the sizes in `sizes`, all three of the same length. As `data`,
 its block has the x values in the first column and then two columns per
-series: the y values and the sizes. Bubbles with a negative size are not drawn.
+series: the y values and the sizes. Bubbles with a negative size are drawn
+only with `"negative_bubbles": true`, without a fill. `bubble_scale` makes all
+of them larger or smaller, from 1 to 300 per cent.
 
 ```json
 { "type": "bubble", "series": [

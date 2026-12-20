@@ -1,0 +1,5 @@
+{ "heseb": 1,
+  "add": { "Orders": {
+    "charts": [{ "type": "column", "title": "Amount by item", "at": "G2",
+      "series": [{ "name": "Amount", "categories": "B2:B4", "values": "E2:E4" }] }],
+    "sparklines": [{ "at": "F2", "data": "C2:D2" }] } } }

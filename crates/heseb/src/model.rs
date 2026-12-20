@@ -1040,6 +1040,10 @@ object! {
         pub smooth: Option<bool>,
         /// Whether the points of lines are marked.
         pub markers: Option<bool>,
+        /// The size of bubbles in per cent of the usual one, 1 to 300.
+        pub bubble_scale: Option<u16>,
+        /// Whether bubbles with a negative size are drawn, unfilled.
+        pub negative_bubbles: bool,
         /// Waterfall: the categories that are totals, such as ["Start", "Profit"], or the cells of their values.
         pub totals: OneOrMany<String>,
         /// Waterfall: lines between the columns (true).

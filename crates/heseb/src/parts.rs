@@ -22,10 +22,12 @@ struct Part {
 /// The parts that change existing workbooks have schemas of their own.
 const EDIT: &str = "edit";
 const ADD: &str = "add";
+const ADD_CHART: &str = "add-chart";
 const ADD_PIVOT: &str = "add-pivot";
 const LAYOUT: &str = "layout";
 
-/// What "add" leaves to "add-pivot".
+/// What "add" leaves to "add-chart" and "add-pivot".
+const CHARTS: &[&str] = &["charts", "sparklines"];
 const PIVOTS: &[&str] = &["pivots", "slicers"];
 
 const PARTS: &[Part] = &[
@@ -113,6 +115,7 @@ const PARTS: &[Part] = &[
 /// The changes for the workbook that the example "table" makes.
 const EDIT_EXAMPLE: &str = include_str!("parts/edit.json");
 const ADD_EXAMPLE: &str = include_str!("parts/add.json");
+const ADD_CHART_EXAMPLE: &str = include_str!("parts/add-chart.json");
 const ADD_PIVOT_EXAMPLE: &str = include_str!("parts/add-pivot.json");
 const LAYOUT_EXAMPLE: &str = include_str!("parts/layout.json");
 
@@ -137,7 +140,11 @@ pub fn parts() -> impl Iterator<Item = (&'static str, &'static str)> {
     let edit = (EDIT, "changes to an existing workbook");
     let add = (
         ADD,
-        "charts, pictures, rules, notes and links that an existing workbook gets or loses",
+        "pictures, shapes, rules, notes and links that an existing workbook gets or loses",
+    );
+    let add_chart = (
+        ADD_CHART,
+        "charts and sparklines that an existing workbook gets or loses",
     );
     let add_pivot = (
         ADD_PIVOT,
@@ -148,7 +155,7 @@ pub fn parts() -> impl Iterator<Item = (&'static str, &'static str)> {
         "merged cells, tables over cells, view, protection and print of an existing workbook",
     );
     let parts = PARTS.iter().map(|p| (p.name, p.about));
-    parts.chain([edit, add, add_pivot, layout])
+    parts.chain([edit, add, add_chart, add_pivot, layout])
 }
 
 fn unknown(name: &str) -> String {
@@ -162,14 +169,17 @@ fn unknown(name: &str) -> String {
     )
 }
 
-/// A short workbook that shows a part. Those of "edit", "add", "add-pivot" and
-/// "layout" hold changes for the workbook that "table" makes.
+/// A short workbook that shows a part. Those of "edit", "add", "add-chart",
+/// "add-pivot" and "layout" hold changes for the workbook that "table" makes.
 pub fn example(name: &str) -> Result<&'static str, String> {
     if name == EDIT {
         return Ok(EDIT_EXAMPLE);
     }
     if name == ADD {
         return Ok(ADD_EXAMPLE);
+    }
+    if name == ADD_CHART {
+        return Ok(ADD_CHART_EXAMPLE);
     }
     if name == ADD_PIVOT {
         return Ok(ADD_PIVOT_EXAMPLE);
@@ -184,7 +194,7 @@ pub fn example(name: &str) -> Result<&'static str, String> {
 /// The JSON Schema of one part, or of several with commas between them. What
 /// it allows, the whole one allows too.
 pub fn schema_of(names: &str) -> Result<Value, String> {
-    let own = [EDIT, ADD, ADD_PIVOT, LAYOUT];
+    let own = [EDIT, ADD, ADD_CHART, ADD_PIVOT, LAYOUT];
     if own.contains(&names) {
         return Ok(changes(names));
     }
@@ -251,19 +261,22 @@ fn changes(part: &str) -> Value {
             change(props);
         }
     };
-    if part == ADD_PIVOT {
+    if part == ADD_PIVOT || part == ADD_CHART {
+        let own = if part == ADD_PIVOT { PIVOTS } else { CHARTS };
         let kept = ["heseb", "add", "remove"];
         props("Edit", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
         for def in ["EditAdd", "EditRemove"] {
-            props(def, &|p| p.retain(|k, _| PIVOTS.contains(&k.as_str())));
+            props(def, &|p| p.retain(|k, _| own.contains(&k.as_str())));
         }
     } else if part == ADD {
         for def in ["EditAdd", "EditRemove"] {
-            props(def, &|p| p.retain(|k, _| !PIVOTS.contains(&k.as_str())));
+            props(def, &|p| {
+                p.retain(|k, _| !PIVOTS.contains(&k.as_str()) && !CHARTS.contains(&k.as_str()));
+            });
         }
         let kept = ["heseb", "add", "remove", "cells"];
         props("Edit", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
-        let kept = ["link", "note", "comment"];
+        let kept = ["value", "formula", "date", "link", "note", "comment"];
         props("EditCell", &|p| p.retain(|k, _| kept.contains(&k.as_str())));
         props("Conditional", &|p| {
             p.retain(|k, _| !RARE_LOOKS.contains(&k.as_str()));
@@ -284,9 +297,9 @@ fn changes(part: &str) -> Value {
     }
     whole["$defs"] = Value::Object(needed(defs, "Edit"));
     let others = match part {
-        EDIT => "parts \"add\", \"add-pivot\" and \"layout\" have",
-        ADD => "parts \"edit\" and \"add-pivot\" have",
-        ADD_PIVOT => "parts \"edit\" and \"add\" have",
+        EDIT => "parts \"add\", \"add-chart\", \"add-pivot\" and \"layout\" have",
+        ADD => "parts \"edit\", \"add-chart\" and \"add-pivot\" have",
+        ADD_CHART | ADD_PIVOT => "parts \"edit\" and \"add\" have",
         _ => "part \"edit\" has",
     };
     whole["description"] = format!(

@@ -418,7 +418,11 @@ fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
             .replace("</c:scatterChart>", "</c:bubbleChart>")
             .replace(
                 "</c:ser><c:axId ",
-                "</c:ser><c:bubbleScale val=\"100\"/><c:showNegBubbles val=\"0\"/><c:axId ",
+                &format!(
+                    "</c:ser><c:bubbleScale val=\"{}\"/><c:showNegBubbles val=\"{}\"/><c:axId ",
+                    c.bubbles.0,
+                    u8::from(c.bubbles.1)
+                ),
             );
     }
     Ok(short_numbers(&out))

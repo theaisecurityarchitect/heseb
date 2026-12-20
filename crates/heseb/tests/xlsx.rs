@@ -614,7 +614,7 @@ fn bubble_charts() {
             [15, 120, null, 190, 9]
         ] },
         { "name": "Charts", "rows": [["x"]], "charts": [
-            { "type": "bubble", "at": "A20", "data": "'It''s <data>'!A1:E4" },
+            { "type": "bubble", "at": "A20", "data": "'It''s <data>'!A1:E4", "bubble_scale": 50, "negative_bubbles": true },
             { "type": "column", "at": "A40", "data": "'It''s <data>'!A1:B4" },
             { "type": "bubble", "at": "A2", "title": "<c:ser>", "series": [
                 { "name": "B", "values": "'It''s <data>'!D2:D4", "categories": "'It''s <data>'!A2:A4",
@@ -630,6 +630,10 @@ fn bubble_charts() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     let p = parts(&r.xlsx);
 
+    assert!(
+        p["xl/charts/chart2.xml"]
+            .contains("<c:bubbleScale val=\"50\"/><c:showNegBubbles val=\"1\"/><c:axId ")
+    );
     // The charts are numbered by their place: first that in A2.
     let c = &p["xl/charts/chart1.xml"];
     assert!(!c.contains("scatter"), "{c}");
