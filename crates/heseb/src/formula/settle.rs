@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::ast::{AreaKind, BinOp, Expr, SheetRef, UnOp};
 use super::engine::Engine;
-use super::eval::{asks_for_one_place, lifts, picks_one};
+use super::eval::{asks_for_one_place, lifts};
 use super::functions::{self, Kind};
 
 /// How deep the expressions may lie in each other.
@@ -171,7 +171,7 @@ impl Settling<'_> {
                 if single
                     && def.array
                     && !asks_for_one_place(def.name, args)
-                    && !picks_one(def.name, args)
+                    && !self.eng.picks_one(def.name, args, self.sheet)
                 {
                     self.put(e);
                 }

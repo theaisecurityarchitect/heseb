@@ -68,12 +68,31 @@ pub struct FuncDef {
     pub array: bool,
 }
 
-/// An optional argument that is there but empty, where Excel's documentation
-/// does not say whether it counts as 0 or as left out.
-fn unclear() -> super::engine::Stop {
-    super::engine::Stop::Unknown(
-        "Heseb cannot tell what Excel takes for an empty argument here".into(),
-    )
+/// Refuses, as Excel does, an error or nothing where a list is to be given. An
+/// empty cell is a list too.
+fn given(lists: &[Value]) -> super::engine::R<()> {
+    for v in lists {
+        match v {
+            Value::Err(e) => return Err((*e).into()),
+            Value::Empty => return Err(super::ast::ErrKind::Value.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuses nothing and a single empty cell where numbers are to be given.
+fn filled(cx: &Cx, lists: &[Value]) -> super::engine::R<()> {
+    for v in lists {
+        let one = match v {
+            Value::Ref(r) => r.range.area() == 1 && matches!(cx.scalar(v)?, Value::Empty),
+            v => matches!(v, Value::Empty),
+        };
+        if one {
+            return Err(super::ast::ErrKind::Value.into());
+        }
+    }
+    Ok(())
 }
 
 /// A case Excel's documentation leaves open.
@@ -148,7 +167,7 @@ const fn special(name: &'static str, min: u8, max: u8) -> FuncDef {
 }
 
 const SPECIAL: &[FuncDef] = &[
-    special("IF", 1, 3),
+    special("IF", 2, 3),
     special("IFS", 2, MANY),
     special("IFERROR", 2, 2),
     special("IFNA", 2, 2),
@@ -162,43 +181,55 @@ const SPECIAL: &[FuncDef] = &[
 /// Functions Excel has and Heseb does not calculate: they ask a server, read
 /// something outside the cells, depend on the language of the program, or
 /// work in a way that is not written down. A formula may use them: Excel calculates it when the file is opened, and Heseb says so.
-const UNSUPPORTED: &[&str] = &[
-    "ASC",
-    "BAHTTEXT",
-    "CELL",
-    "CUBEKPIMEMBER",
-    "CUBEMEMBER",
-    "CUBEMEMBERPROPERTY",
-    "CUBERANKEDMEMBER",
-    "CUBESET",
-    "CUBESETCOUNT",
-    "CUBEVALUE",
-    "DBCS",
-    "EUROCONVERT",
-    "FILTERXML",
-    "IMAGE",
-    "INFO",
-    "JIS",
-    "PHONETIC",
-    "RTD",
-    "STOCKHISTORY",
-    "TRANSLATE",
-    "WEBSERVICE",
-    "DETECTLANGUAGE",
-    "COPILOT",
+const UNSUPPORTED: &[(&str, u8, u8)] = &[
+    ("ASC", 1, 1),
+    ("CUBEKPIMEMBER", 3, 4),
+    ("CUBEMEMBER", 2, 3),
+    ("CUBEMEMBERPROPERTY", 3, 3),
+    ("CUBERANKEDMEMBER", 3, 4),
+    ("CUBESET", 2, 5),
+    ("CUBESETCOUNT", 1, 1),
+    ("CUBEVALUE", 1, MANY),
+    ("DATESTRING", 1, 1),
+    ("DBCS", 1, 1),
+    ("EUROCONVERT", 3, 5),
+    ("FIELDVALUE", 2, 2),
+    ("FILTERXML", 2, 2),
+    ("IMAGE", 1, 5),
+    ("INFO", 1, 1),
+    ("ISTHAIDIGIT", 1, 1),
+    ("JIS", 1, 1),
+    ("NUMBERSTRING", 2, 2),
+    ("PHONETIC", 1, 1),
+    ("RTD", 3, MANY),
+    ("ROUNDBAHTDOWN", 1, 1),
+    ("ROUNDBAHTUP", 1, 1),
+    ("STOCKHISTORY", 2, 11),
+    ("THAIDAYOFWEEK", 1, 1),
+    ("THAIDIGIT", 1, 1),
+    ("THAIMONTHOFYEAR", 1, 1),
+    ("THAINUMSOUND", 1, 1),
+    ("THAINUMSTRING", 1, 1),
+    ("THAISTRINGLENGTH", 1, 1),
+    ("THAIYEAR", 1, 1),
+    ("TRANSLATE", 1, 3),
+    ("USDOLLAR", 1, 2),
+    ("WEBSERVICE", 1, 1),
+    ("DETECTLANGUAGE", 1, 1),
+    ("COPILOT", 1, MANY),
 ];
 
 fn table() -> &'static HashMap<&'static str, FuncDef> {
     static TABLE: OnceLock<HashMap<&'static str, FuncDef>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut m = HashMap::new();
-        for name in UNSUPPORTED {
+        for (name, min, max) in UNSUPPORTED {
             m.insert(
                 *name,
                 FuncDef {
                     name,
-                    min: 0,
-                    max: MANY,
+                    min: *min,
+                    max: *max,
                     kind: Kind::Unsupported,
                     array: true,
                 },
@@ -230,6 +261,154 @@ fn table() -> &'static HashMap<&'static str, FuncDef> {
         }
         m
     })
+}
+
+/// Whether the function comes from the Analysis ToolPak, which once was an
+/// add-in and is stricter with its arguments than the others.
+pub fn from_tool_pak(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "ACCRINT",
+        "ACCRINTM",
+        "AMORDEGRC",
+        "AMORLINC",
+        "BESSELI",
+        "BESSELJ",
+        "BESSELK",
+        "BESSELY",
+        "BIN2DEC",
+        "BIN2HEX",
+        "BIN2OCT",
+        "COMPLEX",
+        "CONVERT",
+        "COUPDAYBS",
+        "COUPDAYS",
+        "COUPDAYSNC",
+        "COUPNCD",
+        "COUPNUM",
+        "COUPPCD",
+        "CUMIPMT",
+        "CUMPRINC",
+        "DEC2BIN",
+        "DEC2HEX",
+        "DEC2OCT",
+        "DELTA",
+        "DISC",
+        "DOLLARDE",
+        "DOLLARFR",
+        "DURATION",
+        "EDATE",
+        "EFFECT",
+        "EOMONTH",
+        "ERF",
+        "ERF.PRECISE",
+        "ERFC",
+        "ERFC.PRECISE",
+        "FACTDOUBLE",
+        "FVSCHEDULE",
+        "GESTEP",
+        "HEX2BIN",
+        "HEX2DEC",
+        "HEX2OCT",
+        "IMABS",
+        "IMAGINARY",
+        "IMARGUMENT",
+        "IMCONJUGATE",
+        "IMCOS",
+        "IMCOSH",
+        "IMCOT",
+        "IMCSC",
+        "IMCSCH",
+        "IMDIV",
+        "IMEXP",
+        "IMLN",
+        "IMLOG10",
+        "IMLOG2",
+        "IMPOWER",
+        "IMREAL",
+        "IMSEC",
+        "IMSECH",
+        "IMSIN",
+        "IMSINH",
+        "IMSQRT",
+        "IMSUB",
+        "IMTAN",
+        "INTRATE",
+        "ISEVEN",
+        "ISODD",
+        "MDURATION",
+        "MROUND",
+        "NETWORKDAYS",
+        "NETWORKDAYS.INTL",
+        "NOMINAL",
+        "OCT2BIN",
+        "OCT2DEC",
+        "OCT2HEX",
+        "ODDFPRICE",
+        "ODDFYIELD",
+        "ODDLPRICE",
+        "ODDLYIELD",
+        "PRICE",
+        "PRICEDISC",
+        "PRICEMAT",
+        "QUOTIENT",
+        "RANDBETWEEN",
+        "RECEIVED",
+        "SERIESSUM",
+        "SQRTPI",
+        "TBILLEQ",
+        "TBILLPRICE",
+        "TBILLYIELD",
+        "WEEKNUM",
+        "WORKDAY",
+        "WORKDAY.INTL",
+        "XIRR",
+        "XNPV",
+        "YEARFRAC",
+        "YIELD",
+        "YIELDDISC",
+        "YIELDMAT",
+    ];
+    NAMES.binary_search(&name).is_ok()
+}
+
+/// Whether the function takes nothing but a reference in this argument,
+/// counted from 0. Excel cannot open a workbook in which a value stands
+/// there, as in `COUNTIF({1;2},1)`.
+pub fn wants_reference(name: &str, arg: usize) -> bool {
+    match name {
+        "AREAS" | "COLUMN" | "COUNTBLANK" | "COUNTIF" | "DAVERAGE" | "DCOUNT" | "DCOUNTA"
+        | "DGET" | "DMAX" | "DMIN" | "DPRODUCT" | "DSTDEV" | "DSTDEVP" | "DSUM" | "DVAR"
+        | "DVARP" | "FORMULATEXT" | "ISFORMULA" | "OFFSET" | "PHONETIC" | "ROW" => arg == 0,
+        "CELL" | "RANK" | "RANK.AVG" | "RANK.EQ" => arg == 1,
+        "AVERAGEIF" | "SUMIF" => arg == 0 || arg == 2,
+        "AVERAGEIFS" | "MAXIFS" | "MINIFS" | "SUMIFS" => arg == 0 || arg % 2 == 1,
+        "COUNTIFS" => arg % 2 == 0,
+        "SUBTOTAL" => arg >= 1,
+        "AGGREGATE" => arg >= 4,
+        _ => false,
+    }
+}
+
+/// Functions whose result Excel takes where only a reference may stand. Some
+/// of them may still give a value when they are calculated.
+pub fn may_give_reference(name: &str) -> bool {
+    matches!(
+        name,
+        "CHOOSE"
+            | "DROP"
+            | "IF"
+            | "IFS"
+            | "INDEX"
+            | "INDIRECT"
+            | "LAMBDA"
+            | "LET"
+            | "OFFSET"
+            | "REDUCE"
+            | "SWITCH"
+            | "TAKE"
+            | "TRIMRANGE"
+            | "XLOOKUP"
+    )
 }
 
 /// Functions that ask a server, or a program or a cube beside the workbook,
@@ -489,6 +668,9 @@ pub fn file_prefix(name: &str) -> &'static str {
         "_TRO_TRAILING",
         "TRANSLATE",
         "DETECTLANGUAGE",
+        "ENCODEURL",
+        "STOCKHISTORY",
+        "COPILOT",
     ];
     if WS.contains(&name) {
         "_xlfn._xlws."

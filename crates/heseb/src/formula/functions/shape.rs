@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{FuncDef, MANY, NONE, func, func_a};
+use super::{FuncDef, MANY, NONE, filled, func, func_a, func_e, given};
 use crate::addr::{CellRef, Range};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
@@ -79,7 +79,8 @@ fn from_cols(cols: Vec<Vec<Value>>, rows: usize) -> R<Value> {
     grid(rows, n, data)
 }
 
-/// Orders values for sorting: numbers, texts, booleans, errors, empty last.
+/// Orders values for sorting: numbers, texts, booleans, errors by
+/// their number, empty last.
 pub fn sort_cmp(a: &Value, b: &Value) -> Ordering {
     let rank = |v: &Value| match v {
         Value::Num(_) => 0,
@@ -88,16 +89,19 @@ pub fn sort_cmp(a: &Value, b: &Value) -> Ordering {
         Value::Err(_) => 3,
         _ => 4,
     };
-    match rank(a).cmp(&rank(b)) {
-        Ordering::Equal if rank(a) < 3 => compare(a, b),
-        o => o,
+    match (a, b) {
+        (Value::Err(a), Value::Err(b)) => a.code().cmp(&b.code()),
+        _ => match rank(a).cmp(&rank(b)) {
+            Ordering::Equal if rank(a) < 3 => compare(a, b),
+            o => o,
+        },
     }
 }
 
 pub fn opt_int(cx: &Cx, v: Option<&Value>, default: i64) -> R<i64> {
     match v {
         Some(Value::Empty) | None => Ok(default),
-        Some(v) => cx.int(v),
+        Some(v) => cx.int_cut(v),
     }
 }
 
@@ -111,9 +115,27 @@ fn opt_bool(cx: &Cx, v: Option<&Value>, default: bool) -> R<bool> {
 pub fn lambda(v: &Value) -> R<Arc<Lambda>> {
     match v {
         Value::Lambda(l) => Ok(Arc::clone(l)),
-        Value::Err(e) => Err((*e).into()),
         _ => Err(ErrKind::Value.into()),
     }
+}
+
+/// What stands in place of a function and is none, as far as it is a list:
+/// Excel gives an error for each of its values.
+fn no_functions(cx: &Cx, v: &Value) -> R<Option<Value>> {
+    let (rows, cols) = match v {
+        Value::Array(a) if a.data.iter().any(|v| matches!(v, Value::Lambda(_))) => return Ok(None),
+        Value::Array(a) => (a.height(), a.cols),
+        Value::Ref(r) => (r.range.rows() as usize, r.range.cols() as usize),
+        _ => return Ok(None),
+    };
+    let cells = rows.saturating_mul(cols);
+    if cells > MAX_ARRAY_CELLS {
+        return Err(too_large());
+    }
+    cx.eng.tick(cells as u64)?;
+    Ok(Some(
+        Array::filled(rows, cols, Value::Err(ErrKind::Value)).or_single(),
+    ))
 }
 
 /// The values of an argument one by one. Those of a range are handed on as
@@ -127,6 +149,14 @@ struct Items {
 
 impl Items {
     fn new(cx: &Cx, v: &Value) -> R<Self> {
+        if let Value::Places(p) = v {
+            return Ok(Self {
+                rows: p.rows,
+                cols: p.cols,
+                values: Some(Arc::new(Array::new(p.rows, p.cols, p.data.clone()))),
+                area: None,
+            });
+        }
         if let Value::Ref(area) = v {
             let (rows, cols) = (area.range.rows() as usize, area.range.cols() as usize);
             if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
@@ -170,16 +200,28 @@ impl Items {
     }
 }
 
-/// A single value from the result of a `LAMBDA`.
-pub fn single(cx: &Cx, v: Value) -> R<Value> {
+/// A single value from the result of a `LAMBDA`. Where it gives several, all
+/// of what was to be made is an error; a function is one in its place only.
+fn single(cx: &Cx, v: Value) -> R<Value> {
     match &v {
-        Value::Array(a) if a.several() => Ok(Value::Err(ErrKind::Calc)),
-        Value::Lambda(_) => Err(super::open_question("for functions as results")),
+        Value::Array(a) if a.several() => Err(ErrKind::Calc.into()),
+        Value::Ref(a) if a.range.area() > 1 => Err(ErrKind::Calc.into()),
+        Value::Refs(_) => Err(ErrKind::Calc.into()),
+        // Many functions that each hold arrays would be too much to keep.
+        Value::Lambda(l)
+            if l.scope
+                .iter()
+                .any(|(_, v)| matches!(v, Value::Array(_) | Value::Lambda(_))) =>
+        {
+            Err(super::open_question("for functions as results"))
+        }
+        Value::Lambda(_) => Ok(v),
         _ => cx.scalar(&v),
     }
 }
 
 fn take_drop(cx: &mut Cx, a: &[Value], take: bool) -> R<Value> {
+    given(&a[..1])?;
     let (height, width) = super::lookup::dims(cx, &a[0])?;
     let pick = |n: Option<i64>, len: usize| -> R<(usize, usize)> {
         let Some(n) = n else {
@@ -195,11 +237,11 @@ fn take_drop(cx: &mut Cx, a: &[Value], take: bool) -> R<Value> {
     };
     let rows = match a.get(1) {
         Some(Value::Empty) | None => None,
-        Some(v) => Some(cx.int(v)?),
+        Some(v) => Some(cx.int_cut(v)?),
     };
     let cols = match a.get(2) {
         Some(Value::Empty) | None => None,
-        Some(v) => Some(cx.int(v)?),
+        Some(v) => Some(cx.int_cut(v)?),
     };
     if take && (rows == Some(0) || cols == Some(0)) {
         return Err(ErrKind::Calc.into());
@@ -223,16 +265,20 @@ fn take_drop(cx: &mut Cx, a: &[Value], take: bool) -> R<Value> {
 }
 
 fn choose(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
+    given(&a[..1])?;
     let arr = cx.long(&a[0])?;
     let len = if rows { arr.height() } else { arr.cols };
     let mut picks = Vec::new();
     for arg in &a[1..] {
         let idx = cx.array(arg)?;
+        if idx.rows > 1 && idx.cols > 1 {
+            return Err(ErrKind::Value.into());
+        }
         if picks.len() + idx.data.len() > MAX_ARRAY_CELLS {
             return Err(too_large());
         }
         for v in &idx.data {
-            let n = cx.int(v)?;
+            let n = cx.int_cut(v)?;
             let i = if n > 0 { n - 1 } else { len as i64 + n };
             if n == 0 || i < 0 || i as usize >= len {
                 return Err(ErrKind::Value.into());
@@ -256,6 +302,7 @@ fn choose(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
 }
 
 fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
+    given(a)?;
     let mut parts = Vec::new();
     for arg in a {
         for part in cx.layers(arg)? {
@@ -338,9 +385,10 @@ fn stack(cx: &mut Cx, a: &[Value], horizontal: bool) -> R<Value> {
 }
 
 fn flatten(cx: &mut Cx, a: &[Value], to_col: bool) -> R<Value> {
+    given(&a[..1])?;
     let ignore = opt_int(cx, a.get(1), 0)?;
     if !(0..=3).contains(&ignore) {
-        return Err(super::open_question("for a number other than 0 to 3 here"));
+        return Err(ErrKind::Value.into());
     }
     let by_column = opt_bool(cx, a.get(2), false)?;
     let mut arr = match &a[0] {
@@ -387,19 +435,21 @@ fn flatten(cx: &mut Cx, a: &[Value], to_col: bool) -> R<Value> {
 }
 
 fn wrap(cx: &mut Cx, a: &[Value], by_rows: bool) -> R<Value> {
+    given(&a[..1])?;
+    filled(cx, &a[..1])?;
     let arr = cx.array(&a[0])?;
     if arr.rows != 1 && arr.cols != 1 {
         return Err(ErrKind::Value.into());
     }
-    let n = cx.int(&a[1])?;
-    if n < 1 {
+    let n = cx.int_cut(&a[1])?;
+    if !(1..=0x7FFF_FFFF).contains(&n) {
         return Err(ErrKind::Num.into());
     }
     // One line that is not full is handed back as it is, not filled up.
     let n = (n as usize).min(arr.data.len());
     let pad = match a.get(2) {
+        Some(Value::Empty) | None => Value::Err(ErrKind::NA),
         Some(v) => cx.scalar(v)?,
-        None => Value::Err(ErrKind::NA),
     };
     let lines = arr.data.len().div_ceil(n);
     let at = |line: usize, i: usize| {
@@ -427,7 +477,11 @@ fn wrap(cx: &mut Cx, a: &[Value], by_rows: bool) -> R<Value> {
 }
 
 fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
+    given(&a[..1])?;
     let arr = cx.long(&a[0])?;
+    if let Some(v) = no_functions(cx, &a[1])? {
+        return Ok(v);
+    }
     if let Value::Array(fs) = &a[1] {
         // With several functions Excel gives what each makes of the first
         // line, in the shape of the functions.
@@ -445,11 +499,15 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
         let mut data = Vec::with_capacity(fs.data.len());
         for f in &fs.data {
             cx.eng.tick(arr.data.len() as u64)?;
-            let v = {
-                let f = lambda(f)?;
-                cx.apply_lambda(&f, vec![line.clone()])?
+            let Value::Lambda(f) = f else {
+                data.push(Value::Err(ErrKind::Value));
+                continue;
             };
-            data.push(single(cx, v)?);
+            let v = cx.apply_lambda(f, vec![line.clone()])?;
+            data.push(match single(cx, v) {
+                Err(Stop::Err(e)) => Value::Err(e),
+                v => v?,
+            });
         }
         return grid(fs.rows, fs.cols, data).map(|v| and_more(v, fs.more));
     }
@@ -495,8 +553,33 @@ fn by_line(cx: &mut Cx, a: &[Value], rows: bool) -> R<Value> {
     }
 }
 
+/// Where one of these arguments is an array of one value instead of a value,
+/// Excel gives the first value of the result only.
+fn corner(cx: &mut Cx, a: &[Value], flags: &[usize]) -> R<Option<Value>> {
+    let single = |v: &Value| matches!(v, Value::Array(a) if !a.several());
+    if !flags.iter().any(|i| a.get(*i).is_some_and(single)) {
+        return Ok(None);
+    }
+    let mut plain = a.to_vec();
+    for i in flags {
+        if plain.get(*i).is_some_and(single) {
+            plain[*i] = cx.first(&plain[*i])?;
+        }
+    }
+    let name = match flags {
+        [3] => "SORT",
+        [1, 2] => "UNIQUE",
+        _ => "SORTBY",
+    };
+    let all = cx.call_function(name, &plain)?;
+    cx.first(&all).map(Some)
+}
+
 pub const FUNCS: &[FuncDef] = &[
     func_a("TRANSPOSE", 1, 1, NONE, |cx, a| {
+        if !matches!(&a[0], Value::Array(_)) && super::lookup::dims(cx, &a[0])? == (1.0, 1.0) {
+            return cx.scalar(&a[0]);
+        }
         let arr = cx.array(&a[0])?;
         cx.eng.tick(arr.data.len() as u64)?;
         let mut data = Vec::with_capacity(arr.data.len());
@@ -508,6 +591,7 @@ pub const FUNCS: &[FuncDef] = &[
         grid(arr.cols, arr.rows, data)
     }),
     func_a("FILTER", 2, 3, NONE, |cx, a| {
+        given(&a[..1])?;
         let (arr, keep) = (cx.long(&a[0])?, cx.long(&a[1])?);
         let by_rows = keep.height() == arr.height() && keep.cols == 1;
         let by_cols = keep.cols == arr.cols && keep.height() == 1;
@@ -562,6 +646,9 @@ pub const FUNCS: &[FuncDef] = &[
         }
     }),
     func_a("SORT", 1, 4, NONE, |cx, a| {
+        if let Some(one) = corner(cx, a, &[3])? {
+            return Ok(one);
+        }
         let mut arr = cx.long(&a[0])?;
         // Both may be lists, to sort by several lines.
         let list = |v: Option<&Value>| -> R<Vec<i64>> {
@@ -573,15 +660,15 @@ pub const FUNCS: &[FuncDef] = &[
         let (index, order) = (list(a.get(1))?, list(a.get(2))?);
         let by_col = opt_bool(cx, a.get(3), false)?;
         let width = if by_col { arr.height() } else { arr.cols };
-        if index.iter().any(|i| *i < 1 || *i as usize > width)
+        // Excel takes no more keys than there are columns.
+        if index.len() > width
+            || index.iter().any(|i| *i < 1 || *i as usize > width)
             || order.iter().any(|o| !matches!(o, 1 | -1))
         {
             return Err(ErrKind::Value.into());
         }
         if order.len() != 1 && order.len() != index.len() {
-            return Err(super::open_question(
-                "for more or fewer directions than lines",
-            ));
+            return Err(ErrKind::Value.into());
         }
         // A line counts where it is named first.
         let mut seen = HashSet::new();
@@ -640,13 +727,20 @@ pub const FUNCS: &[FuncDef] = &[
         }
     }),
     func_a("SORTBY", 2, MANY, NONE, |cx, a| {
+        let orders: Vec<usize> = (2..a.len()).step_by(2).collect();
+        if let Some(one) = corner(cx, a, &orders)? {
+            return Ok(one);
+        }
         let mut arr = cx.long(&a[0])?;
         let mut keys = Vec::new();
         let mut i = 1;
         while i < a.len() {
             let key = cx.long(&a[i])?;
             cx.hold(&key)?;
-            let order = opt_int(cx, a.get(i + 1), 1)?;
+            let order = match a.get(i + 1) {
+                Some(Value::Empty) | None => 1,
+                Some(v) => cx.int(v)?,
+            };
             if !matches!(order, 1 | -1) {
                 return Err(ErrKind::Value.into());
             }
@@ -706,6 +800,9 @@ pub const FUNCS: &[FuncDef] = &[
         .map(|v| and_more(v, arr.more))
     }),
     func_a("UNIQUE", 1, 3, NONE, |cx, a| {
+        if let Some(one) = corner(cx, a, &[1, 2])? {
+            return Ok(one);
+        }
         let arr = cx.long(&a[0])?;
         let by_col = opt_bool(cx, a.get(1), false)?;
         let once = opt_bool(cx, a.get(2), false)?;
@@ -761,15 +858,27 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func_a("HSTACK", 1, MANY, NONE, |cx, a| stack(cx, a, true)),
     func_a("VSTACK", 1, MANY, NONE, |cx, a| stack(cx, a, false)),
-    func_a("TAKE", 2, 3, NONE, |cx, a| take_drop(cx, a, true)),
-    func_a("DROP", 2, 3, NONE, |cx, a| take_drop(cx, a, false)),
+    func_a("TAKE", 2, 3, 0b110, |cx, a| take_drop(cx, a, true)),
+    func_a("DROP", 2, 3, 0b110, |cx, a| take_drop(cx, a, false)),
     func_a("CHOOSEROWS", 2, MANY, NONE, |cx, a| choose(cx, a, true)),
     func_a("CHOOSECOLS", 2, MANY, NONE, |cx, a| choose(cx, a, false)),
-    func_a("TOCOL", 1, 3, NONE, |cx, a| flatten(cx, a, true)),
-    func_a("TOROW", 1, 3, NONE, |cx, a| flatten(cx, a, false)),
-    func_a("WRAPROWS", 2, 3, NONE, |cx, a| wrap(cx, a, true)),
-    func_a("WRAPCOLS", 2, 3, NONE, |cx, a| wrap(cx, a, false)),
-    func_a("EXPAND", 2, 4, NONE, |cx, a| {
+    func_a("TOCOL", 1, 3, 0b110, |cx, a| flatten(cx, a, true)),
+    func_a("TOROW", 1, 3, 0b110, |cx, a| flatten(cx, a, false)),
+    FuncDef {
+        array: true,
+        ..func_e("WRAPROWS", 2, 3, 0b110, |cx, a| wrap(cx, a, true))
+    },
+    FuncDef {
+        array: true,
+        ..func_e("WRAPCOLS", 2, 3, 0b110, |cx, a| wrap(cx, a, false))
+    },
+    func_a("EXPAND", 2, 4, 0b0110, |cx, a| {
+        if let Value::Err(e) = &a[0] {
+            return Err((*e).into());
+        }
+        if matches!(a.get(3), Some(Value::Array(_))) {
+            return Err(ErrKind::Value.into());
+        }
         let arr = cx.array(&a[0])?;
         let rows = opt_int(cx, a.get(1), arr.rows as i64)?;
         let cols = opt_int(cx, a.get(2), arr.cols as i64)?;
@@ -798,25 +907,44 @@ pub const FUNCS: &[FuncDef] = &[
         grid(rows, cols, data)
     }),
     func_a("MAP", 2, MANY, NONE, |cx, a| {
-        let f = lambda(&a[a.len() - 1])?;
+        let last = a.len() - 1;
+        let f = lambda(&a[last])?;
+        given(&a[..1])?;
+        // Only the first list may be a single value.
+        if a[1..last]
+            .iter()
+            .any(|v| !matches!(v, Value::Array(_) | Value::Ref(_) | Value::Places(_)))
+        {
+            return Err(ErrKind::Value.into());
+        }
         let mut arrays = Vec::new();
-        for arg in &a[..a.len() - 1] {
+        for arg in &a[..last] {
             arrays.push(Items::new(cx, arg)?);
         }
-        let (rows, cols) = (arrays[0].rows, arrays[0].cols);
-        if arrays.iter().any(|x| x.rows != rows || x.cols != cols) {
-            return Err(super::open_question(
-                "for MAP over lists of different sizes",
-            ));
+        let rows = arrays.iter().map(|x| x.rows).max().unwrap_or(1);
+        let cols = arrays.iter().map(|x| x.cols).max().unwrap_or(1);
+        if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
+            return Err(too_large());
         }
+        cx.eng.tick((rows * cols) as u64)?;
         let mut data = Vec::with_capacity(rows * cols);
-        for i in 0..rows * cols {
-            let v = cx.apply_lambda(&f, arrays.iter().map(|x| x.at(i)).collect())?;
+        for (r, c) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))) {
+            // Where one of the lists is over, there is nothing to ask.
+            if arrays.iter().any(|x| r >= x.rows || c >= x.cols) {
+                data.push(Value::Err(ErrKind::NA));
+                continue;
+            }
+            let each = arrays.iter().map(|x| x.at(r * x.cols + c)).collect();
+            let v = cx.apply_lambda(&f, each)?;
             data.push(single(cx, v)?);
         }
         grid(rows, cols, data)
     }),
     func("REDUCE", 3, 3, NONE, |cx, a| {
+        given(&a[1..2])?;
+        if let Some(v) = no_functions(cx, &a[2])? {
+            return Ok(v);
+        }
         let items = Items::new(cx, &a[1])?;
         let f = lambda(&a[2])?;
         // Without a start the first value is it.
@@ -830,43 +958,37 @@ pub const FUNCS: &[FuncDef] = &[
         Ok(acc)
     }),
     func_a("SCAN", 3, 3, NONE, |cx, a| {
+        given(&a[1..2])?;
+        if let Some(v) = no_functions(cx, &a[2])? {
+            return Ok(v);
+        }
         let items = Items::new(cx, &a[1])?;
         let f = lambda(&a[2])?;
-        let mut acc = a[0].clone();
         let mut data = Vec::with_capacity(items.len());
-        for i in 0..items.len() {
+        // Without a start the first value is it.
+        let mut acc = match &a[0] {
+            Value::Empty => {
+                let first = cx.deref(items.at(0))?;
+                data.push(first.clone());
+                first
+            }
+            v => v.clone(),
+        };
+        for i in data.len()..items.len() {
             let next = cx.apply_lambda(&f, vec![acc, items.at(i)])?;
             acc = single(cx, next)?;
             data.push(acc.clone());
-        }
-        // Without a start, REDUCE begins with the first value. Whether this
-        // does too is told nowhere.
-        if matches!(a[0], Value::Empty) {
-            let first = cx.deref(items.at(0))?;
-            let mut run = |start: Value| -> R<bool> {
-                let mut acc = start;
-                for (i, given) in data.iter().enumerate() {
-                    if i > 0 {
-                        let next = cx.apply_lambda(&f, vec![acc, items.at(i)])?;
-                        acc = single(cx, next)?;
-                    }
-                    if acc != *given {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            };
-            if !run(first)? {
-                return Err(super::open_question("for SCAN without a start"));
-            }
         }
         grid(items.rows, items.cols, data)
     }),
     func_a("BYROW", 2, 2, NONE, |cx, a| by_line(cx, a, true)),
     func_a("BYCOL", 2, 2, NONE, |cx, a| by_line(cx, a, false)),
-    func_a("MAKEARRAY", 3, 3, NONE, |cx, a| {
-        let rows = cx.int(&a[0])?;
-        let cols = cx.int(&a[1])?;
+    func_a("MAKEARRAY", 3, 3, 0b011, |cx, a| {
+        let (rows, cols) = (cx.num(&a[0])?, cx.num(&a[1])?);
+        if rows.fract() != 0.0 || cols.fract() != 0.0 {
+            return Err(ErrKind::Value.into());
+        }
+        let (rows, cols) = (cx.int(&a[0])?, cx.int(&a[1])?);
         let f = lambda(&a[2])?;
         if rows < 1 || cols < 1 {
             return Err(ErrKind::Value.into());

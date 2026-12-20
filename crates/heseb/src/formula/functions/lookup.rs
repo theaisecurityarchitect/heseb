@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::criteria::{Wild, has_wildcards};
 use super::text::txt;
-use super::{FuncDef, NONE, func, func_a, func_e};
+use super::{FuncDef, NONE, func, func_a, func_e, given};
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range, col_name, quote_sheet};
 use crate::formula::ast::{ErrKind, Expr, display};
 use crate::formula::engine::{R, Stop};
@@ -167,28 +167,25 @@ pub fn search_sorted(
         cx.eng.tick(work)?;
         return Ok((0..low).rev().find(|&i| kind(&hay[i]) == k));
     }
-    let idx: Vec<usize> = (0..hay.len()).filter(|&i| kind(&hay[i]) == k).collect();
-    // Of equal values, and of those that are not sorted, it is not known
-    // which one Excel takes.
-    for pair in idx.windows(2) {
-        let (o, cost) = compare_counted(&hay[pair[0]], &hay[pair[1]]);
+    // One after the other, until one is below it; of equal ones the first.
+    let mut last = None;
+    for (i, v) in hay.iter().enumerate().filter(|(_, v)| kind(v) == k) {
+        let (order, cost) = compare_counted(v, needle);
         work += cost + 1;
-        if o == Ordering::Less {
-            return Err(super::open_question(
-                "for values that are not sorted downwards",
-            ));
+        match order {
+            Ordering::Less => break,
+            Ordering::Equal => {
+                last = Some(i);
+                break;
+            }
+            Ordering::Greater => last = Some(i),
+        }
+        if work > 10_000 {
+            cx.eng.tick(std::mem::take(&mut work))?;
         }
     }
-    let pos = idx.partition_point(|&i| {
-        let (o, cost) = compare_counted(&hay[i], needle);
-        work += cost;
-        o != Ordering::Less
-    });
     cx.eng.tick(work)?;
-    if pos > 1 && compare_counted(&hay[idx[pos - 2]], &hay[idx[pos - 1]]).0 == Ordering::Equal {
-        return Err(super::open_question("for equal values sorted downwards"));
-    }
-    Ok(pos.checked_sub(1).map(|p| idx[p]))
+    Ok(last)
 }
 
 fn exact_or_wildcard(needle: &Value) -> Mode {
@@ -226,8 +223,9 @@ fn lookup_table(cx: &mut Cx, a: &[Value], vertical: bool) -> R<Value> {
         _ if !vertical => width + blank,
         _ => width,
     };
-    if index as usize > full_width {
-        return Err(ErrKind::Ref.into());
+    // A table that is a text is none, unless it says a number.
+    if matches!(&a[1], Value::Text(_)) && crate::formula::eval::to_num(&a[1]).is_err() {
+        return Err(ErrKind::Value.into());
     }
     cx.eng.tick(len as u64)?;
     let keys: Vec<Value> = (0..len)
@@ -246,6 +244,9 @@ fn lookup_table(cx: &mut Cx, a: &[Value], vertical: bool) -> R<Value> {
     };
     let i = found.ok_or(Stop::Err(ErrKind::NA))?;
     let j = index as usize - 1;
+    if j >= full_width {
+        return Err(ErrKind::Ref.into());
+    }
     if j >= width {
         return Ok(Value::Empty);
     }
@@ -265,14 +266,14 @@ struct Line {
     by_col: bool,
 }
 
-fn vector(cx: &Cx, v: &Value) -> R<Line> {
+fn vector(cx: &Cx, v: &Value, many: ErrKind) -> R<Line> {
     let (a, blank) = cx.searched(v)?;
     let by_col = match v {
         Value::Ref(r) => r.range.cols() == 1,
         _ => a.cols == 1,
     };
     if !by_col && a.rows != 1 && !matches!(v, Value::Ref(r) if r.range.rows() == 1) {
-        return Err(ErrKind::NA.into());
+        return Err(many.into());
     }
     Ok(Line {
         values: a,
@@ -291,35 +292,46 @@ fn match_mode(n: i64) -> Result<Mode, ErrKind> {
     }
 }
 
+/// The name of a sheet before a reference, which may have a workbook in square
+/// brackets before it. Then neither can be mistaken for a cell.
+fn quote_place(name: &str) -> String {
+    let word = |s: &str| {
+        s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+    };
+    if let Some((book, sheet)) = name.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        let digit = sheet.starts_with(|c: char| c.is_ascii_digit());
+        if !book.is_empty() && word(book) && word(sheet) && !digit {
+            return name.to_owned();
+        }
+    }
+    quote_sheet(name)
+}
+
 /// The first or the last text in which a regular expression finds something.
 fn search_pattern(cx: &Cx, needle: &Value, hay: &[Value], backwards: bool) -> R<Option<usize>> {
     let pattern = cx.text(needle)?;
-    let mut found = [None, None];
-    // Whether case counts here is written nowhere.
-    for (fold, found) in [false, true].into_iter().zip(&mut found) {
-        let place = |i: usize| if backwards { hay.len() - 1 - i } else { i };
-        for i in (0..hay.len()).map(place) {
-            let text = match &hay[i] {
-                Value::Text(t) => t,
-                Value::Empty => continue,
-                _ => {
-                    return Err(super::open_question(
-                        "for a regular expression and values that are no texts",
-                    ));
-                }
-            };
-            if super::regexp::test(cx, text, &pattern, fold)? {
-                *found = Some(i);
-                break;
+    let place = |i: usize| if backwards { hay.len() - 1 - i } else { i };
+    for i in (0..hay.len()).map(place) {
+        let text = match &hay[i] {
+            Value::Text(t) => t.to_string(),
+            Value::Empty => String::new(),
+            // A number as it is written, which for a fraction depends on the
+            // language.
+            Value::Num(n) if n.fract() == 0.0 => crate::formula::value::general(*n),
+            Value::Err(_) => continue,
+            // Also these are written in the language of Excel.
+            _ => {
+                return Err(super::open_question(
+                    "for a regular expression and such values",
+                ));
             }
+        };
+        if super::regexp::test(cx, &text, &pattern, false)? {
+            return Ok(Some(i));
         }
     }
-    if found[0] != found[1] {
-        return Err(super::open_question(
-            "for a regular expression where upper and lower case count",
-        ));
-    }
-    Ok(found[0])
+    Ok(None)
 }
 
 fn xsearch(
@@ -334,13 +346,11 @@ fn xsearch(
         Some(v) => match cx.int(v)? {
             3 => {
                 return match order {
-                    None => search_pattern(cx, needle, hay, false),
+                    None | Some(Value::Empty) => search_pattern(cx, needle, hay, false),
                     Some(v) => match cx.int(v)? {
                         1 => search_pattern(cx, needle, hay, false),
                         -1 => search_pattern(cx, needle, hay, true),
-                        _ => Err(super::open_question(
-                            "for a regular expression in this order",
-                        )),
+                        _ => Err(ErrKind::Value.into()),
                     },
                 };
             }
@@ -349,7 +359,7 @@ fn xsearch(
     };
     let order = match order {
         None => 1,
-        Some(Value::Empty) => return Err(super::unclear()),
+        Some(Value::Empty) => 1,
         Some(v) => cx.int(v)?,
     };
     if !matches!(order, 1 | -1 | 2 | -2) {
@@ -357,43 +367,51 @@ fn xsearch(
     }
     cx.eng.tick(hay.len() as u64)?;
     // Here nothing is looked for as nothing, not as zero.
-    let nothing = matches!(needle, Value::Empty);
-    let no_text = |v: &Value| matches!(v, Value::Text(t) if t.is_empty());
-    if nothing || no_text(needle) {
-        let is = |v: &Value| matches!(v, Value::Empty) || no_text(v);
+    if matches!(needle, Value::Empty) {
+        let is = |v: &Value| matches!(v, Value::Empty);
         let found = if order < 0 {
             hay.iter().rposition(is)
         } else {
             hay.iter().position(is)
         };
         return match found {
-            None if mode == Mode::Exact => Ok(None),
-            // Both are found only as themselves; whether one stands for the
-            // other is not known.
-            Some(i) if mode == Mode::Exact && order.abs() == 1 && no_text(&hay[i]) != nothing => {
-                Ok(Some(i))
+            None if mode == Mode::OrSmaller => {
+                Err(super::open_question("for a search for nothing"))
             }
-            _ => Err(super::open_question("for a search for nothing")),
+            found => Ok(found),
         };
     }
     if order.abs() == 2 {
-        // Halving only finds what a look at each would in sorted values.
-        let wanted = if order > 0 {
-            Ordering::Less
-        } else {
+        // Halving only finds what a look at each would in sorted values. Of
+        // equal ones it finds the first going up and the last going down.
+        let wrong = if order > 0 {
             Ordering::Greater
+        } else {
+            Ordering::Less
         };
         for pair in hay.windows(2) {
             let (o, work) = compare_counted(&pair[0], &pair[1]);
             cx.eng.tick(work)?;
-            if o != wanted || kind(&pair[0]) != kind(&pair[1]) {
+            if o == wrong || kind(&pair[0]) != kind(&pair[1]) {
                 return Err(super::open_question(
-                    "for a search by halves in values that are not sorted or not different",
+                    "for a search by halves in values that are not sorted",
                 ));
             }
         }
     }
-    search(cx, needle, hay, mode, order == -1)
+    let found = search(cx, needle, hay, mode, order < 0)?;
+    if order.abs() == 2 && mode == Mode::OrSmaller {
+        // Of smaller ones that are equal the one nearest to the larger ones.
+        if let Some(i) = found.filter(|i| compare_counted(&hay[*i], needle).0 != Ordering::Equal) {
+            let same = |v: &Value| compare_counted(v, &hay[i]).0 == Ordering::Equal;
+            return Ok(if order > 0 {
+                hay.iter().rposition(same)
+            } else {
+                hay.iter().position(same)
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// Some of the cells of an area.
@@ -410,10 +428,10 @@ pub fn sub_ref(area: AreaRef, r1: u32, c1: u32, r2: u32, c2: u32) -> Value {
 }
 
 fn index(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    given(&a[..1])?;
     let many = |v: &Value| match v {
         Value::Ref(r) => r.range.area() > 1,
-        Value::Array(a) => a.several(),
-        _ => false,
+        v => matches!(v, Value::Array(_)),
     };
     if a[1..].iter().any(many) {
         // For lists of places the value at each.
@@ -429,8 +447,8 @@ fn index(cx: &mut Cx, a: &[Value]) -> R<Value> {
             }
             match index(cx, &one) {
                 Err(Stop::Err(e)) => Ok(Value::Err(e)),
-                Ok(v) if many(&v) => Err(super::open_question("for lists of whole lines")),
-                Ok(v) => cx.deref(v),
+                // Of a whole line the first.
+                Ok(v) => cx.first(&v),
                 stop => stop,
             }
         });
@@ -461,12 +479,12 @@ fn index(cx: &mut Cx, a: &[Value]) -> R<Value> {
     // With one line and one number, the number counts along the line.
     if a.len() == 2 && rows == 1 && cols > 1 {
         col = row;
-        row = None;
+        row = Some(1);
     }
-    if a.len() == 2 && rows > 1 && cols > 1 && row != Some(0) && matches!(source, Value::Ref(_)) {
-        return Err(super::open_question(
-            "for INDEX with a row but no column in several columns; write 0 for all columns",
-        ));
+    // Of cells with several rows and columns it takes no row alone, only with
+    // a comma behind it. Of an array it does.
+    if a.len() == 2 && rows > 1 && cols > 1 && matches!(source, Value::Ref(_)) {
+        return Err(ErrKind::Ref.into());
     }
     let row = row.unwrap_or(0);
     let col = col.unwrap_or(0);
@@ -491,24 +509,73 @@ fn index(cx: &mut Cx, a: &[Value]) -> R<Value> {
         Value::Array(arr) => {
             cx.eng
                 .tick((arr.rows.min(r2 - r1 + 1) * (c2 - c1 + 1)) as u64)?;
-            Ok(arr.part(r1..r2 + 1, c1..c2 + 1).into_value())
+            let part = arr.part(r1..r2 + 1, c1..c2 + 1);
+            Ok(if row > 0 && col > 0 {
+                part.or_single()
+            } else {
+                part.into_value()
+            })
         }
         other => Ok(other),
     }
 }
 
+/// Whether an argument holds several values where one is usual.
+fn is_list(v: &Value) -> bool {
+    matches!(v, Value::Array(_)) || matches!(v, Value::Ref(r) if r.range.area() > 1)
+}
+
+fn indirect(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    if a.iter().any(is_list) {
+        return cx.places(a, indirect);
+    }
+    let text = cx.text(&a[0])?;
+    if !opt_bool(cx, a.get(1), true)? {
+        return Err(Stop::Unknown(
+            "Heseb does not read references written as R1C1".into(),
+        ));
+    }
+    let Ok(expr) = crate::formula::parse::parse(&text) else {
+        return Err(ErrKind::Ref.into());
+    };
+    if !matches!(
+        expr.unparen(),
+        Expr::Ref(_) | Expr::Name(_) | Expr::Table(_)
+    ) {
+        return Err(ErrKind::Ref.into());
+    }
+    match cx.eval(&expr)? {
+        v @ (Value::Ref(_) | Value::Refs(_)) => Ok(v),
+        _ => Err(ErrKind::Ref.into()),
+    }
+}
+
 fn offset(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    if a[1..].iter().any(is_list) {
+        let base = a[0].clone();
+        return cx.places(&a[1..], |cx, one| {
+            let mut args = vec![base.clone()];
+            args.extend_from_slice(one);
+            offset(cx, &args)
+        });
+    }
     let base = match &a[0] {
         Value::Ref(r) => *r,
         Value::Err(e) => return Ok(Value::Err(*e)),
         _ => return Err(ErrKind::Value.into()),
     };
-    let rows = cx.int(&a[1])?;
-    let cols = cx.int(&a[2])?;
+    let rows = cx.int_cut(&a[1])?;
+    let cols = cx.int_cut(&a[2])?;
     let size = |i: usize, d: u32| -> R<i64> {
         match a.get(i) {
             Some(Value::Empty) | None => Ok(i64::from(d)),
-            Some(v) => cx.int(v),
+            Some(v) => {
+                let n = cx.num(v)?;
+                if n != 0.0 && n.abs() < 1.0 {
+                    return Err(super::open_question("for a part of a row or a column"));
+                }
+                cx.int_cut(v)
+            }
         }
     };
     let h = size(3, base.range.rows())?;
@@ -558,7 +625,7 @@ fn row_or_column(cx: &mut Cx, a: &[Value], row: bool) -> R<Value> {
                 .map(|i| Value::Num(f64::from(range.r1) + i as f64 + 1.0))
                 .collect(),
         )
-        .into_value())
+        .or_single())
     } else {
         let n = range.cols() as usize;
         Ok(Array::row(
@@ -566,7 +633,7 @@ fn row_or_column(cx: &mut Cx, a: &[Value], row: bool) -> R<Value> {
                 .map(|i| Value::Num(f64::from(range.c1) + i as f64 + 1.0))
                 .collect(),
         )
-        .into_value())
+        .or_single())
     }
 }
 
@@ -586,14 +653,10 @@ pub fn dims(cx: &Cx, v: &Value) -> R<(f64, f64)> {
 /// A range without the empty rows and columns at its edges: 0 trims none, 1
 /// those in front, 2 those behind, 3 both.
 fn trim_range(cx: &mut Cx, a: &[Value]) -> R<Value> {
-    let area = match &a[0] {
-        Value::Ref(r) => *r,
-        Value::Err(e) => return Err((*e).into()),
-        _ => return Err(ErrKind::Value.into()),
-    };
     let mode = |v: Option<&Value>| -> R<(bool, bool)> {
         let n = match v {
             Some(Value::Empty) | None => 3,
+            Some(v) if cx.num(v)?.fract() != 0.0 => return Err(ErrKind::Value.into()),
             Some(v) => cx.int(v)?,
         };
         if !(0..=3).contains(&n) {
@@ -602,6 +665,13 @@ fn trim_range(cx: &mut Cx, a: &[Value]) -> R<Value> {
         Ok((n & 1 == 1, n & 2 == 2))
     };
     let (rows, cols) = (mode(a.get(1))?, mode(a.get(2))?);
+    let area = match &a[0] {
+        Value::Ref(r) => *r,
+        Value::Err(e) => return Err((*e).into()),
+        Value::Empty | Value::Refs(_) | Value::Places(_) => return Err(ErrKind::Value.into()),
+        // Values have no empty edges.
+        other => return Ok(other.clone()),
+    };
     let mut used: Option<Range> = None;
     cx.eng.visit(area, &mut |r, c, v| {
         if !matches!(v, Value::Empty) {
@@ -638,6 +708,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("HLOOKUP", 3, 4, 0b1101, |cx, a| lookup_table(cx, a, false)),
     func("LOOKUP", 2, 3, 0b001, |cx, a| {
         let needle = cx.scalar(&a[0])?;
+        given(&a[1..2])?;
         let (height, width) = dims(cx, &a[1])?;
         let (table, blank) = cx.searched(&a[1])?;
         cx.eng.tick(table.data.len() as u64)?;
@@ -645,13 +716,38 @@ pub const FUNCS: &[FuncDef] = &[
             let blank = if width == 1.0 { blank } else { 0 };
             let found = search_sorted(cx, &needle, &table.data, blank, true)?
                 .ok_or(Stop::Err(ErrKind::NA))?;
-            let res = cx.long(result)?;
-            let at = if res.cols == 1 {
-                (found < res.height()).then(|| res.far(found, 0))
-            } else {
-                res.data.get(found)
+            return match result {
+                // It goes on behind the cells given.
+                Value::Ref(r) => {
+                    let (rows, cols) = (r.range.rows(), r.range.cols());
+                    if rows > 1 && cols > 1 {
+                        return Err(ErrKind::NA.into());
+                    }
+                    let mut at = CellRef::new(r.range.r1, r.range.c1);
+                    if rows > 1 {
+                        at.row += found as u32;
+                    } else {
+                        at.col += found as u32;
+                    }
+                    if at.row >= MAX_ROWS || at.col >= MAX_COLS {
+                        return Err(super::open_question("beyond the end of the sheet"));
+                    }
+                    cx.eng.cell(r.sheet, at.row, at.col)
+                }
+                Value::Array(res) if res.cols > 1 && res.height() > 1 => Err(ErrKind::NA.into()),
+                Value::Array(res) => {
+                    let at = if res.cols == 1 {
+                        (found < res.height()).then(|| res.far(found, 0))
+                    } else {
+                        res.data.get(found)
+                    };
+                    at.cloned().ok_or(Stop::Err(ErrKind::NA))
+                }
+                Value::Err(e) => Err((*e).into()),
+                Value::Empty => Err(ErrKind::Value.into()),
+                one if found == 0 => Ok(one.clone()),
+                _ => Err(ErrKind::NA.into()),
             };
-            return Ok(at.cloned().unwrap_or(Value::Empty));
         }
         // One argument for both: search the first line, answer from the last.
         let wide = width > height;
@@ -681,10 +777,14 @@ pub const FUNCS: &[FuncDef] = &[
         let needle = cx.scalar(&a[0])?;
         let Line {
             values: hay, blank, ..
-        } = vector(cx, &a[1])?;
+        } = vector(cx, &a[1], ErrKind::NA)?;
+        if matches!(&a[1], Value::Text(_)) && crate::formula::eval::to_num(&a[1]).is_err() {
+            return Err(ErrKind::Value.into());
+        }
         let kind = match a.get(2) {
             Some(Value::Empty) => 0,
-            Some(v) => cx.int(v)?.signum(),
+            // Anything below 0 counts, however little.
+            Some(v) => cx.num(v)?.partial_cmp(&0.0).map_or(0, |o| o as i64),
             None => 1,
         };
         cx.eng.tick(hay.data.len() as u64)?;
@@ -700,29 +800,37 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("XMATCH", 2, 4, 0b1101, |cx, a| {
         let needle = cx.scalar(&a[0])?;
-        let hay = vector(cx, &a[1])?.values;
+        given(&a[1..2])?;
+        let hay = vector(cx, &a[1], ErrKind::Value)?.values;
         match xsearch(cx, &needle, &hay.data, a.get(2), a.get(3))? {
             Some(i) => Ok(Value::Num(i as f64 + 1.0)),
             None => Err(ErrKind::NA.into()),
         }
     }),
-    func_a("XLOOKUP", 3, 6, 0b000001, |cx, a| {
+    func_a("XLOOKUP", 3, 6, 0b110001, |cx, a| {
         let needle = cx.scalar(&a[0])?;
+        given(&a[1..2])?;
         let Line {
             values: hay,
             by_col,
             ..
-        } = vector(cx, &a[1])?;
+        } = vector(cx, &a[1], ErrKind::Value)?;
         // Both must be equally long.
         let (asked, given) = (dims(cx, &a[1])?, dims(cx, &a[2])?);
-        if if by_col {
+        let differ = if by_col {
             asked.0 != given.0
         } else {
             asked.1 != given.1
-        } {
+        };
+        let one = asked == (1.0, 1.0);
+        if differ && !one {
             return Err(ErrKind::Value.into());
         }
         let found = xsearch(cx, &needle, &hay.data, a.get(4), a.get(5))?;
+        if differ && found.is_some() {
+            // For a single cell all of the result belongs to it.
+            return Ok(a[2].clone());
+        }
         let Some(i) = found else {
             return match a.get(3) {
                 Some(Value::Empty) | None => Err(ErrKind::NA.into()),
@@ -752,7 +860,7 @@ pub const FUNCS: &[FuncDef] = &[
                 } else {
                     arr.part(0..arr.height(), i..i + 1)
                 }
-                .into_value())
+                .or_single())
             }
         }
     }),
@@ -767,27 +875,7 @@ pub const FUNCS: &[FuncDef] = &[
     func_a("_TRO_TRAILING", 1, 1, NONE, |cx, a| {
         trim_range(cx, &[a[0].clone(), Value::Num(2.0), Value::Num(2.0)])
     }),
-    func_a("INDIRECT", 1, 2, NONE, |cx, a| {
-        let text = cx.text(&a[0])?;
-        if !opt_bool(cx, a.get(1), true)? {
-            return Err(Stop::Unknown(
-                "Heseb does not read references written as R1C1".into(),
-            ));
-        }
-        let Ok(expr) = crate::formula::parse::parse(&text) else {
-            return Err(ErrKind::Ref.into());
-        };
-        if !matches!(
-            expr.unparen(),
-            Expr::Ref(_) | Expr::Name(_) | Expr::Table(_)
-        ) {
-            return Err(ErrKind::Ref.into());
-        }
-        match cx.eval(&expr)? {
-            v @ (Value::Ref(_) | Value::Refs(_)) => Ok(v),
-            _ => Err(ErrKind::Ref.into()),
-        }
-    }),
+    func_a("INDIRECT", 1, 2, NONE, indirect),
     func_a("ROW", 0, 1, NONE, |cx, a| row_or_column(cx, a, true)),
     func_a("COLUMN", 0, 1, NONE, |cx, a| row_or_column(cx, a, false)),
     func("ROWS", 1, 1, NONE, |cx, a| {
@@ -811,7 +899,7 @@ pub const FUNCS: &[FuncDef] = &[
         };
         if !opt_bool(cx, a.get(3), true)? {
             return Err(Stop::Unknown(
-                "Heseb does not write references as R1C1".into(),
+                "a reference as rows and columns is written in the language of Excel".into(),
             ));
         }
         if !(1..=i64::from(MAX_ROWS)).contains(&row) || !(1..=i64::from(MAX_COLS)).contains(&col) {
@@ -827,10 +915,9 @@ pub const FUNCS: &[FuncDef] = &[
         let mut s = String::new();
         if let Some(sheet) = a.get(4) {
             let name = cx.text(sheet)?;
-            if name.contains(['[', ']']) {
-                return Err(super::open_question("for the name of another workbook"));
+            if !name.is_empty() {
+                s.push_str(&quote_place(&name));
             }
-            s.push_str(&quote_sheet(&name));
             s.push('!');
         }
         if abs_col {

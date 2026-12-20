@@ -1277,7 +1277,9 @@ impl Engine {
             // Excel knows no zero below zero.
             Value::Empty | Value::Num(0.0) => Value::Num(0.0),
             Value::Lambda(_) => Value::Err(ErrKind::Calc),
-            Value::Array(_) | Value::Ref(_) | Value::Refs(_) => Value::Err(ErrKind::Value),
+            Value::Array(_) | Value::Ref(_) | Value::Refs(_) | Value::Places(_) => {
+                Value::Err(ErrKind::Value)
+            }
             // No file can hold it.
             Value::Num(n) if !n.is_finite() => Value::Err(ErrKind::Num),
             other => other.clone(),

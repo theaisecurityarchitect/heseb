@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::ast::{BinOp, ErrKind, Expr, SheetRef, TableItem};
+use super::ast::{BinOp, ErrKind, Expr, SheetRef, TableItem, UnOp};
 use super::engine::Engine;
 use super::functions;
 use super::parse::bound_names;
@@ -639,6 +639,18 @@ fn look(
                 }
             }
         }
+        Expr::Binary(op @ (BinOp::Range | BinOp::Union | BinOp::Intersect), a, b) if !(is_reference(a) && is_reference(b)) => {
+            let what = match op {
+                BinOp::Range => "\":\" stands between two cells, as in A1:B9",
+                BinOp::Union => "a comma in parentheses joins ranges, as in (A1:A3,C1:C3)",
+                _ => "a space stands between two ranges, for the cells both share",
+            };
+            out.push(finding(format!("{what}, not between values"), None));
+        }
+        Expr::Unary(UnOp::Spill, a) if !is_reference(a) => out.push(finding(
+            "# stands only after a cell, for the whole result that fills cells from there".into(),
+            None,
+        )),
         Expr::Func(name) if functions::lookup(name).is_none() => out.push(finding(
             format!("{name} is not a function Excel knows"),
             None,
@@ -715,10 +727,64 @@ fn look(
                     }
                 }
                 "IFS" if n % 2 != 0 => out.push(finding("IFS takes pairs of a condition and a value".into(), None)),
+                "AVERAGEIFS" | "MAXIFS" | "MINIFS" | "SUMIFS" if n >= 3 && n % 2 == 0 => {
+                    out.push(finding(format!("{name} takes a range, then pairs of a range and a condition"), None));
+                }
+                "SORTBY" if n >= 4 && n % 2 == 0 => out.push(finding(
+                    "SORTBY takes an order, 1 or -1, after each array to sort by when there are several".into(),
+                    None,
+                )),
+                "GETPIVOTDATA" if n >= 5 && n % 2 != 0 => {
+                    out.push(finding("GETPIVOTDATA takes pairs of a field and one of its items after the cell of the pivot table".into(), None));
+                }
+                "COUNTIFS" if n % 2 != 0 => {
+                    out.push(finding("COUNTIFS takes pairs of a range and a condition".into(), None));
+                }
                 _ => {}
+            }
+            for (i, arg) in args.iter().enumerate() {
+                if functions::wants_reference(name, i) && !is_reference(arg) {
+                    out.push(finding(
+                        format!("{name} takes only cells as argument {}, not a value or the result of a calculation", i + 1),
+                        value_instead(name),
+                    ));
+                }
             }
         }
         _ => {}
     });
     out
+}
+
+/// Whether Excel takes this where only a reference may stand.
+fn is_reference(e: &Expr) -> bool {
+    match e.unparen() {
+        Expr::Ref(_)
+        | Expr::Name(_)
+        | Expr::Table(_)
+        | Expr::Apply(..)
+        | Expr::Error(ErrKind::Ref) => true,
+        Expr::Unary(op, _) => matches!(op, UnOp::Implicit | UnOp::Spill),
+        Expr::Binary(op, ..) => matches!(op, BinOp::Range | BinOp::Union | BinOp::Intersect),
+        Expr::Call(name, _) => match functions::lookup(name) {
+            Some(_) => functions::may_give_reference(name),
+            // A function under a name, or one that is reported by itself.
+            None => true,
+        },
+        _ => false,
+    }
+}
+
+/// What to write when the values are calculated.
+fn value_instead(name: &str) -> Option<String> {
+    let instead = match name {
+        "COUNTIF" | "COUNTIFS" => "to count among calculated values write SUMPRODUCT(--(values=x))",
+        "SUMIF" | "SUMIFS" => "to add calculated values write SUMPRODUCT((keys=x)*values)",
+        "AVERAGEIF" | "AVERAGEIFS" => "for calculated values write AVERAGE(FILTER(values,keys=x))",
+        "MAXIFS" => "for calculated values write MAX(FILTER(values,keys=x))",
+        "MINIFS" => "for calculated values write MIN(FILTER(values,keys=x))",
+        "SUBTOTAL" => "for calculated values use AGGREGATE or the function itself, such as SUM",
+        _ => return None,
+    };
+    Some(instead.into())
 }

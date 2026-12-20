@@ -24,14 +24,24 @@ fn day(cx: &Cx, v: &Value) -> R<f64> {
     Ok(n)
 }
 
-fn ymd(cx: &Cx, v: &Value) -> R<(i64, u32, u32)> {
+/// A day for the functions that round times to whole seconds first, so that
+/// the last half second belongs to the next day.
+fn near_day(cx: &Cx, v: &Value) -> R<f64> {
     let n = cx.num(v)?;
+    day(
+        cx,
+        &Value::Num(if n > 0.0 { n + 0.5 / 86_400.0 } else { n }),
+    )
+}
+
+fn ymd(cx: &Cx, v: &Value) -> R<(i64, u32, u32)> {
+    let n = near_day(cx, v)?;
     ymd_from_serial(n).ok_or(Stop::Err(ErrKind::Num))
 }
 
 fn hms(cx: &Cx, v: &Value) -> R<(u32, u32, u32)> {
     let n = cx.num(v)?;
-    if n < 0.0 {
+    if !(0.0..=date::MAX_SERIAL + 1.0).contains(&n) {
         return Err(ErrKind::Num.into());
     }
     let (h, m, s, _) = hms_from_serial(n);
@@ -72,7 +82,7 @@ fn weekend(cx: &Cx, v: Option<&Value>) -> R<[bool; 7]> {
         }
         return Ok(out);
     }
-    let code = cx.int(&v)?;
+    let code = cx.int_cut(&v)?;
     let mut out = [false; 7];
     match code {
         // 1 is Saturday and Sunday, 2 Sunday and Monday, and so on.
@@ -96,8 +106,28 @@ fn monday_based(serial: f64) -> usize {
 fn holidays(cx: &Cx, v: Option<&Value>) -> R<Vec<f64>> {
     let mut out = Vec::new();
     if let Some(v) = v {
-        for n in cx.numbers(std::slice::from_ref(v))? {
-            out.push(n.floor());
+        match v {
+            Value::Ref(_) | Value::Bool(_) => cx.each(v, &mut |v, _| match v {
+                Value::Text(_) | Value::Bool(_) => Err(ErrKind::Value.into()),
+                _ => Ok(()),
+            })?,
+            _ => {}
+        }
+        let mut days = Vec::new();
+        if matches!(v, Value::Array(_)) {
+            cx.each(v, &mut |v, _| {
+                days.push(crate::formula::eval::to_num(v)?);
+                Ok(())
+            })?;
+        } else {
+            days = cx.numbers(std::slice::from_ref(v))?;
+        }
+        for n in days {
+            let n = n.floor();
+            if !(0.0..=date::MAX_SERIAL).contains(&n) {
+                return Err(ErrKind::Num.into());
+            }
+            out.push(n);
         }
     }
     out.sort_by(f64::total_cmp);
@@ -105,7 +135,7 @@ fn holidays(cx: &Cx, v: Option<&Value>) -> R<Vec<f64>> {
     Ok(out)
 }
 
-fn network_days(start: f64, end: f64, free: &[bool; 7], holidays: &[f64]) -> f64 {
+fn network_days(start: f64, end: f64, free: &[bool; 7], holidays: &[f64], one: bool) -> f64 {
     let (lo, hi, sign) = if start <= end {
         (start, end, 1.0)
     } else {
@@ -123,7 +153,12 @@ fn network_days(start: f64, end: f64, free: &[bool; 7], holidays: &[f64]) -> f64
         d += 1.0;
     }
     for h in holidays {
-        if *h >= lo && *h <= hi && !free[monday_based(*h)] {
+        // Whatever days are free, for a single number Excel only looks
+        // whether it lies from Monday to Friday. With a cell or a list it
+        // does better, and so does WORKDAY.INTL.
+        let day = monday_based(*h);
+        let counts = if one { day < 5 } else { !free[day] };
+        if *h >= lo && *h <= hi && counts {
             count -= 1.0;
         }
     }
@@ -178,6 +213,30 @@ pub fn days360(start: f64, end: f64, european: bool) -> Result<f64, ErrKind> {
     )
 }
 
+/// How long a year between two dates is, where days are counted as they are.
+pub fn year_length(a: f64, b: f64) -> Result<f64, ErrKind> {
+    let (y1, m1, d1) = ymd_from_serial(a).ok_or(ErrKind::Num)?;
+    let (y2, m2, d2) = ymd_from_serial(b).ok_or(ErrKind::Num)?;
+    // Within one year after the start: a leap day in between makes it 366.
+    let within_a_year = y1 == y2 || (y2 == y1 + 1 && (m2, d2) <= (m1, d1));
+    Ok(if within_a_year {
+        let leap_day = |y: i64| serial_from_ymd(y, 2, 29).filter(|_| date::is_leap(y));
+        let has = [y1, y2]
+            .iter()
+            .any(|y| leap_day(*y).is_some_and(|l| l >= a && l <= b));
+        if has || (y1 == y2 && date::is_leap(y1)) {
+            366.0
+        } else {
+            365.0
+        }
+    } else {
+        let years = y2 - y1 + 1;
+        let leap_before = |y: i64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
+        let leap = leap_before(y2 + 1) - leap_before(y1);
+        (years * 365 + leap) as f64 / years as f64
+    })
+}
+
 pub fn year_frac(start: f64, end: f64, basis: i64) -> Result<f64, ErrKind> {
     let (a, b) = if start <= end {
         (start, end)
@@ -189,29 +248,7 @@ pub fn year_frac(start: f64, end: f64, basis: i64) -> Result<f64, ErrKind> {
         2 => Ok((b - a) / 360.0),
         3 => Ok((b - a) / 365.0),
         4 => Ok(days360(a, b, true)? / 360.0),
-        1 => {
-            let (y1, m1, d1) = ymd_from_serial(a).ok_or(ErrKind::Num)?;
-            let (y2, m2, d2) = ymd_from_serial(b).ok_or(ErrKind::Num)?;
-            // Within one year after the start: a leap day in between makes it 366.
-            let within_a_year = y1 == y2 || (y2 == y1 + 1 && (m2, d2) <= (m1, d1));
-            let year_len = if within_a_year {
-                let leap_day = |y: i64| serial_from_ymd(y, 2, 29).filter(|_| date::is_leap(y));
-                let has = [y1, y2]
-                    .iter()
-                    .any(|y| leap_day(*y).is_some_and(|l| l >= a && l <= b));
-                if has || (y1 == y2 && date::is_leap(y1)) {
-                    366.0
-                } else {
-                    365.0
-                }
-            } else {
-                let years = y2 - y1 + 1;
-                let leap_before = |y: i64| (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
-                let leap = leap_before(y2 + 1) - leap_before(y1);
-                (years * 365 + leap) as f64 / years as f64
-            };
-            Ok((b - a) / year_len)
-        }
+        1 => Ok((b - a) / year_length(a, b)?),
         _ => Err(ErrKind::Num),
     }
 }
@@ -254,7 +291,13 @@ fn written(s: &str) -> R<f64> {
 pub const FUNCS: &[FuncDef] = &[
     func("DATE", 3, 3, ALL, |cx, a| {
         let (y, m, d) = (cx.int(&a[0])?, cx.int(&a[1])?, cx.int(&a[2])?);
-        if !(0..=9999).contains(&y) || m.abs() > 200_000 || d.abs() > 4_000_000 {
+        // Excel counts the days with 16 bits, and takes the most for more.
+        let d = if (-32_768..=32_767).contains(&d) {
+            d
+        } else {
+            32_767
+        };
+        if !(0..=9999).contains(&y) || m > 32_766 || m < -32_768 {
             return Err(ErrKind::Num.into());
         }
         ok(serial_from_loose(y, m, d).ok_or(ErrKind::Num)?)
@@ -303,7 +346,7 @@ pub const FUNCS: &[FuncDef] = &[
         )),
     }),
     func("WEEKDAY", 1, 2, ALL, |cx, a| {
-        let d = day(cx, &a[0])?;
+        let d = near_day(cx, &a[0])?;
         let kind = match a.get(1) {
             None => 1,
             Some(v) => cx.int(v)?,
@@ -320,8 +363,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("WEEKNUM", 1, 2, ALL, |cx, a| {
         let d = day(cx, &a[0])?;
         let kind = match a.get(1) {
-            None => 1,
-            Some(Value::Empty) => return Err(super::unclear()),
+            None | Some(Value::Empty) => 1,
             Some(v) => cx.int(v)?,
         };
         if kind == 21 {
@@ -334,31 +376,40 @@ pub const FUNCS: &[FuncDef] = &[
         ok(((d - jan1 + offset) / 7.0).floor() + 1.0)
     }),
     func("ISOWEEKNUM", 1, 1, ALL, |cx, a| {
-        ok(iso_week(day(cx, &a[0])?)?)
+        let d = day(cx, &a[0])?;
+        if d < 2.0 {
+            // The first Sunday belongs to the year before all.
+            return ok(52.0);
+        }
+        ok(iso_week(d)?)
     }),
     func("EDATE", 2, 2, ALL, |cx, a| {
         ok(add_months(
             day(cx, &a[0])?,
-            cx.int(&a[1])?.clamp(-200_000, 200_000),
+            cx.int_cut(&a[1])?.clamp(-200_000, 200_000),
             false,
         )?)
     }),
     func("EOMONTH", 2, 2, ALL, |cx, a| {
         ok(add_months(
             day(cx, &a[0])?,
-            cx.int(&a[1])?.clamp(-200_000, 200_000),
+            cx.int_cut(&a[1])?.clamp(-200_000, 200_000),
             true,
         )?)
     }),
     func("DAYS", 2, 2, ALL, |cx, a| {
-        ok(cx.num(&a[0])?.floor() - cx.num(&a[1])?.floor())
+        ok(day(cx, &a[0])? - day(cx, &a[1])?)
     }),
     func("DAYS360", 2, 3, ALL, |cx, a| {
         let european = match a.get(2) {
             Some(v) => cx.boolean(v)?,
             None => false,
         };
-        ok(days360(day(cx, &a[0])?, day(cx, &a[1])?, european)?)
+        ok(days360(
+            near_day(cx, &a[0])?,
+            near_day(cx, &a[1])?,
+            european,
+        )?)
     }),
     func("DATEDIF", 3, 3, ALL, |cx, a| {
         let (s, e) = (day(cx, &a[0])?, day(cx, &a[1])?);
@@ -386,10 +437,8 @@ pub const FUNCS: &[FuncDef] = &[
             "YD" => {
                 // Excel puts the end into the year of the start, or the next.
                 let year = y1 + i64::from((m2, d2) < (m1, d1));
-                if d2 > days_in_month(year, m2) {
-                    return Err(super::open_question("for the days up to a 29 February"));
-                }
-                serial_from_ymd(year, m2, d2).ok_or(ErrKind::Num)? - s
+                // A 29 February becomes the day after the 28th.
+                serial_from_ymd(year, m2, 1).ok_or(ErrKind::Num)? + f64::from(d2) - 1.0 - s
             }
             _ => return Err(ErrKind::Num.into()),
         })
@@ -397,7 +446,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("YEARFRAC", 2, 3, ALL, |cx, a| {
         let basis = match a.get(2) {
             Some(Value::Empty) | None => 0,
-            Some(v) => cx.int(v)?,
+            Some(v) => cx.int_below(v)?,
         };
         ok(year_frac(day(cx, &a[0])?, day(cx, &a[1])?, basis)?)
     }),
@@ -408,6 +457,7 @@ pub const FUNCS: &[FuncDef] = &[
             day(cx, &a[1])?,
             &free,
             &holidays(cx, a.get(2))?,
+            false,
         ))
     }),
     func("NETWORKDAYS.INTL", 2, 4, 0b0111, |cx, a| {
@@ -417,6 +467,10 @@ pub const FUNCS: &[FuncDef] = &[
             day(cx, &a[1])?,
             &free,
             &holidays(cx, a.get(3))?,
+            !matches!(
+                a.get(3),
+                Some(Value::Ref(_) | Value::Refs(_) | Value::Array(_))
+            ),
         ))
     }),
     func("WORKDAY", 2, 3, 0b011, |cx, a| {
@@ -424,7 +478,7 @@ pub const FUNCS: &[FuncDef] = &[
         ok(work_day(
             cx,
             day(cx, &a[0])?,
-            cx.int(&a[1])?,
+            cx.int_below(&a[1])?,
             &free,
             &holidays(cx, a.get(2))?,
         )?)
@@ -434,7 +488,7 @@ pub const FUNCS: &[FuncDef] = &[
         ok(work_day(
             cx,
             day(cx, &a[0])?,
-            cx.int(&a[1])?,
+            cx.int_below(&a[1])?,
             &free,
             &holidays(cx, a.get(3))?,
         )?)

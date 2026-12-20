@@ -44,7 +44,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] `GETPIVOTDATA` for the pivot tables Heseb fills
 - [x] `FORECAST.ETS` and its relatives: Excel's way is not published and was worked out from its answers; over 6,000 formulas give the same to ten digits and none another. What is not certain stays with Excel: some seasons it would find by itself, and times at uneven distances
 - [x] Results compared with those Excel stored in 352 workbooks of other people: 40,000 formulas are the same, each of the 12 that differ is explained (older versions of Excel, another language, errors stored in an older way)
-- [ ] The same for every function: those that none of these workbooks uses are checked against the documentation and independent calculations only
+- [x] The same for every function Heseb calculates: 26,500 formulas were given to Excel itself and 98 in 100 gave the same; the others are left to Excel with the reason, but for 21 that differ, nearly all by the language of that Excel. About 5,600 of them are kept as tests
 
 ## 4. Working with data
 - [x] Tables with filters, totals, striping; filter buttons on ranges

@@ -1,25 +1,31 @@
 //! Regular expressions as Excel reads them, in the manner of PCRE2.
 //!
-//! Only what is certain is answered. Where PCRE2 itself depends on how it was
-//! built, or a pattern uses something rare, [`Unsure`] says so and the formula
-//! is left to Excel. A pattern becomes a short program, which runs with a stack
+//! Only what is certain is answered. Where a pattern uses something rare,
+//! [`Not::Unsure`] says so and the formula is left to Excel. A pattern becomes a short program, which runs with a stack
 //! of its own: neither patterns nor texts can exhaust the stack of the thread,
 //! and the steps are counted.
 
 use std::collections::HashMap;
 
-/// Why a question is left to Excel.
+use super::letters::{self, Class, folded, variants};
+
+/// Why there is no answer.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Unsure(pub String);
-
-type Res<T> = Result<T, Unsure>;
-
-fn unsure<T>(why: &str) -> Res<T> {
-    Err(Unsure(why.to_owned()))
+pub enum Not {
+    /// The question is left to Excel, for this reason.
+    Unsure(String),
+    /// The pattern or the replacement cannot be read, which is an error.
+    Valid,
 }
 
-fn wrong<T>(why: &str) -> Res<T> {
-    Err(Unsure(format!("the pattern is not valid: {why}")))
+type Res<T> = Result<T, Not>;
+
+fn unsure<T>(why: &str) -> Res<T> {
+    Err(Not::Unsure(why.to_owned()))
+}
+
+const fn wrong<T>() -> Res<T> {
+    Err(Not::Valid)
 }
 
 /// How deep groups may lie in each other.
@@ -33,6 +39,8 @@ const MAX_SIZE: usize = 60_000;
 const MAX_STACK: usize = 1_000_000;
 /// How many places of groups are kept for all matches together.
 const MAX_KEPT: usize = 1_000_000;
+/// Why a class within a class is not answered.
+const NESTED: &str = "the pattern has a class in brackets within another";
 /// How often a pattern may repeat something by number.
 const MAX_REPEAT: u32 = 65_535;
 
@@ -54,6 +62,12 @@ enum Kind {
     Print,
     Graph,
     Ascii,
+    /// `\p{Lu}` and the like without regard to case.
+    Cased,
+    Number,
+    Punctuation,
+    Symbol,
+    Any,
 }
 
 impl Kind {
@@ -72,115 +86,65 @@ impl Kind {
                     '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
                 ));
             }
+            Self::Space if !c.is_ascii() => {
+                return Ok(Self::Horizontal.holds(c)? || Self::Vertical.holds(c)?);
+            }
+            Self::Blank => return Self::Horizontal.holds(c),
             Self::Ascii => return Ok(c.is_ascii()),
+            Self::Any => return Ok(true),
             _ => {}
         }
-        if !c.is_ascii() {
-            // With or without the classes of Unicode the answer is no for
-            // these; for the others it depends on how Excel set up PCRE2.
-            let plain = ('\u{a1}'..'\u{300}').contains(&c)
-                || ('\u{2010}'..='\u{2027}').contains(&c)
-                || ('\u{2030}'..='\u{203e}').contains(&c)
-                || ('\u{20a0}'..='\u{20cf}').contains(&c);
-            let no = match self {
-                Self::Digit => plain || !c.is_numeric(),
-                // Signs of double width count in newer versions.
-                Self::Xdigit => !('\u{ff10}'..='\u{ff46}').contains(&c) && !c.is_numeric(),
-                Self::Blank => Self::Horizontal.holds(c) == Ok(false),
-                Self::Word | Self::Alpha | Self::Alnum | Self::Upper | Self::Lower => {
-                    plain && !c.is_alphanumeric()
-                }
-                Self::Space => plain || c.is_alphanumeric(),
-                _ => false,
-            };
-            if no {
-                return Ok(false);
+        if c.is_ascii() {
+            match self {
+                Self::Space => return Ok(matches!(c, ' ' | '\t'..='\r')),
+                Self::Punct => return Ok(c.is_ascii_punctuation()),
+                Self::Xdigit => return Ok(c.is_ascii_hexdigit()),
+                _ => {}
             }
-            return unsure(&format!(
-                "whether \"{c}\" belongs to a class such as \\w or \\d depends on how Excel is set up"
-            ));
         }
+        let Some(class) = letters::class(c) else {
+            return unsure(&format!(
+                "whether \"{c}\" belongs to a class such as \\w or \\d is not known"
+            ));
+        };
+        let cased = matches!(class, Class::Upper | Class::Lower);
+        let letter = cased || class == Class::Letter;
+        let number = matches!(class, Class::Digit | Class::Number);
+        let punctuation = matches!(class, Class::Punctuation | Class::Joiner);
         Ok(match self {
-            Self::Digit => c.is_ascii_digit(),
-            Self::Word => c.is_ascii_alphanumeric() || c == '_',
-            Self::Space => matches!(c, ' ' | '\t'..='\r'),
-            Self::Blank => matches!(c, ' ' | '\t'),
-            Self::Alpha => c.is_ascii_alphabetic(),
-            Self::Alnum => c.is_ascii_alphanumeric(),
-            Self::Upper => c.is_ascii_uppercase(),
-            Self::Lower => c.is_ascii_lowercase(),
-            Self::Punct => c.is_ascii_punctuation(),
-            Self::Xdigit => c.is_ascii_hexdigit(),
-            Self::Cntrl => c.is_ascii_control(),
-            Self::Print => c == ' ' || c.is_ascii_graphic(),
-            Self::Graph => c.is_ascii_graphic(),
-            Self::Horizontal | Self::Vertical | Self::Ascii => unreachable!("answered above"),
+            Self::Digit => class == Class::Digit,
+            Self::Word => letter || number || matches!(class, Class::Mark | Class::Joiner),
+            Self::Alpha => letter,
+            Self::Alnum => letter || number,
+            Self::Upper => class == Class::Upper,
+            Self::Lower => class == Class::Lower,
+            Self::Cased => cased,
+            Self::Number => number,
+            Self::Punct | Self::Punctuation => punctuation,
+            Self::Symbol => class == Class::Symbol,
+            // Signs of double width count in newer versions.
+            Self::Xdigit if ('\u{ff10}'..='\u{ff46}').contains(&c) => {
+                return unsure(
+                    "whether a sign of double width is a hexadecimal digit is not known",
+                );
+            }
+            Self::Xdigit => false,
+            Self::Cntrl => class == Class::Control,
+            Self::Print => class != Class::Control,
+            Self::Graph => !matches!(class, Class::Control | Class::Space),
+            Self::Horizontal
+            | Self::Vertical
+            | Self::Space
+            | Self::Blank
+            | Self::Ascii
+            | Self::Any => unreachable!("answered above"),
         })
     }
 }
 
-/// The other spellings of a letter, upper and lower.
-fn variants(c: char) -> Vec<char> {
-    let mut out = Vec::new();
-    let mut add = |x: char| {
-        if x != c && !out.contains(&x) {
-            out.push(x);
-        }
-    };
-    let single = |mut it: Box<dyn Iterator<Item = char>>| match (it.next(), it.next()) {
-        (Some(x), None) => Some(x),
-        _ => None,
-    };
-    let low = single(Box::new(c.to_lowercase())).unwrap_or(c);
-    let up = single(Box::new(c.to_uppercase())).unwrap_or(c);
-    add(low);
-    add(up);
-    if let Some(x) = single(Box::new(low.to_uppercase())) {
-        add(x);
-    }
-    if let Some(x) = single(Box::new(up.to_lowercase())) {
-        add(x);
-    }
-    match low {
-        'k' => add('\u{212a}'),
-        's' => add('\u{17f}'),
-        _ => {}
-    }
-    out
-}
-
-/// One spelling that stands for all of a letter.
-fn folded(c: char) -> char {
-    let single = |mut it: Box<dyn Iterator<Item = char>>| match (it.next(), it.next()) {
-        (Some(x), None) => Some(x),
-        _ => None,
-    };
-    let up = single(Box::new(c.to_uppercase())).unwrap_or(c);
-    single(Box::new(up.to_lowercase())).unwrap_or(up)
-}
-
-/// Whether a character beyond ASCII has an upper and a lower case.
-fn cased(c: char) -> bool {
-    !c.is_ascii() && (c.is_lowercase() || c.is_uppercase() || !variants(c).is_empty())
-}
-
 /// Whether two characters are the same, with or without regard to case.
-fn same(a: char, b: char, fold: bool) -> Res<bool> {
-    if a == b {
-        return Ok(true);
-    }
-    if !fold {
-        return Ok(false);
-    }
-    if a.is_ascii() && b.is_ascii() {
-        return Ok(a.eq_ignore_ascii_case(&b));
-    }
-    if folded(a) == folded(b) {
-        return unsure(&format!(
-            "whether \"{a}\" and \"{b}\" are the same without regard to case depends on how Excel is set up"
-        ));
-    }
-    Ok(false)
+fn same(a: char, b: char, fold: bool) -> bool {
+    a == b || fold && folded(a) == folded(b)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -196,8 +160,6 @@ struct Set {
     /// What it names one by one, in order and without overlaps.
     ranges: Vec<(char, char)>,
     kinds: Vec<(Kind, bool)>,
-    /// Whether it names characters beyond ASCII.
-    wide: bool,
     /// The steps that asking it counts as.
     cost: u64,
 }
@@ -224,7 +186,6 @@ impl Set {
         Self {
             not,
             fold,
-            wide: merged.last().is_some_and(|r| !r.1.is_ascii()),
             cost: 1 + kinds.len() as u64 / 4 + u64::from(fold) * 2,
             ranges: merged,
             kinds,
@@ -239,20 +200,11 @@ impl Set {
     fn has(&self, c: char) -> Res<bool> {
         let mut found = self.names(c);
         if !found && self.fold {
-            if c.is_ascii() && !self.wide {
-                found = self.names(c.to_ascii_lowercase()) || self.names(c.to_ascii_uppercase());
-            } else if cased(c) && self.wide {
-                return unsure(&format!(
-                    "whether \"{c}\" belongs to a class without regard to case depends on how Excel is set up"
-                ));
+            found = if c.is_ascii() && !matches!(c, 'k' | 'K' | 's' | 'S') {
+                self.names(c.to_ascii_lowercase()) || self.names(c.to_ascii_uppercase())
             } else {
-                for v in variants(c) {
-                    if self.names(v) {
-                        found = same(c, v, true)?;
-                        break;
-                    }
-                }
-            }
+                variants(c).into_iter().any(|v| self.names(v))
+            };
         }
         for (k, not) in &self.kinds {
             if found {
@@ -260,15 +212,8 @@ impl Set {
             }
             found = k.holds(c)? != *not;
         }
-        if c > '\u{ffff}' && (found || self.not || self.kinds.iter().any(|k| k.1)) {
-            return astral();
-        }
         Ok(found != self.not)
     }
-}
-
-fn astral<T>() -> Res<T> {
-    unsure("characters such as emoji may count as one or as two")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +307,8 @@ struct Parser<'a> {
     open: Vec<usize>,
     sets: Vec<Set>,
     depth: usize,
+    /// Whether the pattern names a line feed or a carriage return.
+    breaks: bool,
 }
 
 impl Parser<'_> {
@@ -457,6 +404,8 @@ impl Parser<'_> {
             if let Some(node) = self.atom()? {
                 out.push(node);
                 self.repeats(&mut out)?;
+            } else if !out.is_empty() && matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+                return unsure("a quantifier stands behind a comment or a flag");
             }
         }
         Ok(if out.len() == 1 {
@@ -481,12 +430,12 @@ impl Parser<'_> {
             return Ok(());
         };
         let Some(node) = out.pop() else {
-            return wrong("a quantifier has nothing to repeat");
+            return wrong();
         };
-        if matches!(node, Node::Char('\u{10000}'.., _)) {
-            return astral();
+        if matches!(node, Node::Edge(_)) {
+            return wrong();
         }
-        if matches!(node, Node::Edge(_) | Node::Look { .. }) {
+        if matches!(node, Node::Look { .. }) {
             return unsure("the pattern repeats something that takes no characters");
         }
         let greed = if self.eat('?') {
@@ -503,7 +452,7 @@ impl Parser<'_> {
         out.push(Node::Repeat(Box::new(node), min, max, greed));
         self.skip_spaces();
         if self.quantifier()?.is_some() {
-            return unsure("the pattern has one quantifier behind another");
+            return wrong();
         }
         Ok(())
     }
@@ -520,7 +469,7 @@ impl Parser<'_> {
         Ok(Some(simple))
     }
 
-    /// `{2}`, `{2,}`, `{2,5}`; anything else in braces stands for itself.
+    /// `{2}`, `{2,}`, `{2,5}`, `{,5}`; anything else in braces stands for itself.
     fn braces(&mut self) -> Res<Option<(u32, Option<u32>)>> {
         let rest = &self.src[self.pos + 1..];
         let end = rest
@@ -531,26 +480,27 @@ impl Parser<'_> {
             return Ok(None);
         }
         let inner: String = rest[..end].iter().collect();
-        let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
         let (min, max) = match inner.split_once(',') {
-            None => (inner.as_str(), Some(inner.as_str())),
-            Some((a, "")) => (a, None),
-            Some((a, b)) => (a, Some(b)),
+            None => (inner.trim(), Some(inner.trim())),
+            Some((a, b)) => (a.trim(), Some(b.trim()).filter(|b| !b.is_empty())),
         };
-        if !digits(min) || !max.is_none_or(digits) {
-            if inner.contains(|c: char| c.is_ascii_digit()) {
-                return unsure("what such braces mean depends on the version of PCRE2");
-            }
+        // `{,5}` is from none on, but `{,}` and `{}` are no numbers.
+        if !digits(min)
+            || !max.is_none_or(digits)
+            || min.is_empty() && max.is_none_or(str::is_empty)
+        {
             return Ok(None);
         }
+        let min = if min.is_empty() { "0" } else { min };
         let number = |s: &str| match s.parse::<u32>() {
             Ok(n) if n <= MAX_REPEAT => Ok(n),
-            _ => wrong("a number in braces is too large"),
+            _ => wrong(),
         };
         let min = number(min)?;
         let max = max.map(number).transpose()?;
         if max.is_some_and(|m| m < min) {
-            return wrong("the numbers in braces are the wrong way round");
+            return wrong();
         }
         self.pos += end + 2;
         Ok(Some((min, max)))
@@ -562,7 +512,7 @@ impl Parser<'_> {
             return Ok(None);
         };
         if matches!(c, '*' | '+' | '?') || c == '{' && self.quantifier()?.is_some() {
-            return wrong("a quantifier has nothing to repeat");
+            return wrong();
         }
         self.pos += 1;
         let fold = self.flags.fold;
@@ -574,7 +524,7 @@ impl Parser<'_> {
             '$' => Node::Edge(Edge::End),
             '[' => {
                 if self.posix_end().is_some() {
-                    return wrong("a class such as [:digit:] stands in a second pair of brackets");
+                    return wrong();
                 }
                 let set = self.set()?;
                 self.keep(set)
@@ -600,7 +550,7 @@ impl Parser<'_> {
                     return Ok(None);
                 }
             }
-            return wrong("a comment does not end");
+            return wrong();
         }
         let look = |behind, not, node| Node::Look {
             behind,
@@ -637,7 +587,7 @@ impl Parser<'_> {
 
     fn close(&mut self, before: Flags) -> Res<()> {
         if !self.eat(')') {
-            return wrong("a \")\" is missing");
+            return wrong();
         }
         self.flags = before;
         Ok(())
@@ -648,7 +598,7 @@ impl Parser<'_> {
         let n = self.groups;
         if let Some(name) = name {
             if self.names.insert(name, n).is_some() {
-                return wrong("two groups have the same name");
+                return wrong();
             }
         }
         self.open.push(n);
@@ -663,7 +613,7 @@ impl Parser<'_> {
         let mut on = true;
         loop {
             let Some(c) = self.peek() else {
-                return wrong("a \")\" is missing");
+                return wrong();
             };
             self.pos += 1;
             match c {
@@ -717,10 +667,14 @@ impl Parser<'_> {
     fn escape(&mut self) -> Res<Node> {
         let fold = self.flags.fold;
         let Some(c) = self.peek() else {
-            return wrong("a \"\\\" stands at the end");
+            return wrong();
         };
         self.pos += 1;
         if let Some((kind, not)) = shorthand(c) {
+            return Ok(self.keep(Set::new(not, false, vec![Item::Kind(kind, false)])));
+        }
+        if matches!(c, 'p' | 'P') {
+            let (kind, not) = self.property(c == 'P')?;
             return Ok(self.keep(Set::new(not, false, vec![Item::Kind(kind, false)])));
         }
         Ok(match c {
@@ -741,7 +695,7 @@ impl Parser<'_> {
                     Some('<') => '>',
                     Some('{') => '}',
                     Some('\'') => '\'',
-                    _ => return wrong("\\k needs the name of a group"),
+                    _ => return wrong(),
                 };
                 self.pos += 1;
                 let name = self.name(end)?;
@@ -759,7 +713,7 @@ impl Parser<'_> {
                     Ok(0) => return unsure("the pattern calls itself"),
                     Ok(n) if before => match (self.groups + 1).checked_sub(n) {
                         Some(n) if n > 0 => Ref::Number(n),
-                        _ => return wrong("it refers to a group that is not there"),
+                        _ => return wrong(),
                     },
                     Ok(n) => Ref::Number(n),
                     Err(_) if braces && !before => {
@@ -769,7 +723,7 @@ impl Parser<'_> {
                     Err(_) => return unsure("the pattern calls one of its groups"),
                 };
                 if braces && !self.eat('}') {
-                    return wrong("a \"}\" is missing");
+                    return wrong();
                 }
                 self.back(to)
             }
@@ -784,6 +738,12 @@ impl Parser<'_> {
 
     /// The escapes that stand for one character, in and outside of classes.
     fn plain_escape(&mut self, c: char) -> Res<char> {
+        let c = self.escaped(c)?;
+        self.breaks |= matches!(c, '\n' | '\r');
+        Ok(c)
+    }
+
+    fn escaped(&mut self, c: char) -> Res<char> {
         Ok(match c {
             'n' => '\n',
             'r' => '\r',
@@ -799,16 +759,18 @@ impl Parser<'_> {
                 }
                 let digits: String = self.src[from..self.pos].iter().collect();
                 if braces && !self.eat('}') || digits.is_empty() {
-                    return unsure("\\x is not followed by the number of a character");
+                    return wrong();
                 }
                 match u32::from_str_radix(&digits, 16)
                     .ok()
                     .and_then(char::from_u32)
                 {
                     Some(c) => c,
-                    None => return wrong("there is no character with that number"),
+                    None => return wrong(),
                 }
             }
+            'F' | 'I' | 'J' | 'L' | 'M' | 'O' | 'T' | 'U' | 'Y' | 'i' | 'j' | 'l' | 'm' | 'q'
+            | 'u' | 'y' => return wrong(),
             c if c.is_ascii_alphanumeric() => {
                 return unsure(&format!(
                     "the pattern uses \\{c}, which Heseb does not know"
@@ -825,7 +787,7 @@ impl Parser<'_> {
         let mut first = true;
         loop {
             let Some(c) = self.peek() else {
-                return wrong("a \"]\" is missing");
+                return wrong();
             };
             self.pos += 1;
             if c == ']' && !first {
@@ -839,14 +801,21 @@ impl Parser<'_> {
                         self.no_range()?;
                         continue;
                     }
-                    None => '[',
+                    None => return unsure(NESTED),
                 },
+                '[' => return unsure(NESTED),
+                // Two of these take away from a class or add to it.
+                '&' | '-' | '|' | '~' if self.peek() == Some(c) => return unsure(NESTED),
                 '\\' => {
                     let Some(c) = self.peek() else {
-                        return wrong("a \"]\" is missing");
+                        return wrong();
                     };
                     self.pos += 1;
-                    if let Some((kind, not)) = shorthand(c) {
+                    let kind = match shorthand(c) {
+                        None if matches!(c, 'p' | 'P') => Some(self.property(c == 'P')?),
+                        kind => kind,
+                    };
+                    if let Some((kind, not)) = kind {
                         items.push(Item::Kind(kind, not));
                         self.no_range()?;
                         continue;
@@ -859,38 +828,36 @@ impl Parser<'_> {
             if self.peek() == Some('-') && self.at(1).is_some_and(|c| c != ']') {
                 self.pos += 1;
                 let Some(c) = self.peek() else {
-                    return wrong("a \"]\" is missing");
+                    return wrong();
                 };
                 self.pos += 1;
+                if c == '-' {
+                    return unsure(NESTED);
+                }
                 let to = match c {
                     '\\' => {
                         let Some(c) = self.peek() else {
-                            return wrong("a \"]\" is missing");
+                            return wrong();
                         };
                         self.pos += 1;
-                        if shorthand(c).is_some() {
-                            return wrong("a range in brackets ends with a class");
+                        if shorthand(c).is_some() || matches!(c, 'p' | 'P') {
+                            return wrong();
                         }
                         self.one_escaped(c)?
                     }
                     '[' if matches!(self.peek(), Some(':' | '.' | '=')) => {
-                        return unsure("a range in brackets ends with a \"[\"");
+                        return wrong();
                     }
+                    '[' => return unsure(NESTED),
                     c => c,
                 };
                 if to < one {
-                    return wrong("a range in brackets is the wrong way round");
+                    return wrong();
                 }
                 items.push(Item::Range(one, to));
             } else {
                 items.push(Item::Range(one, one));
             }
-        }
-        let cased = |i: &Item| matches!(i, Item::Kind(Kind::Upper | Kind::Lower, _));
-        if self.flags.fold && items.iter().any(cased) {
-            return unsure(
-                "what [:upper:] and [:lower:] mean without regard to case depends on how Excel is set up",
-            );
         }
         Ok(Set::new(not, self.flags.fold, items))
     }
@@ -899,6 +866,7 @@ impl Parser<'_> {
         match c {
             'b' => Ok('\u{8}'),
             'Q' | 'E' => unsure("the pattern uses \\Q or \\E in brackets"),
+            'B' | 'R' | 'X' | 'A' | 'z' | 'Z' | 'N' | 'K' | 'G' => wrong(),
             c => self.plain_escape(c),
         }
     }
@@ -906,9 +874,51 @@ impl Parser<'_> {
     /// Behind a class in brackets, "-" only stands for itself at the end.
     fn no_range(&self) -> Res<()> {
         if self.peek() == Some('-') && self.at(1).is_some_and(|c| c != ']') {
-            return unsure("a \"-\" stands behind a class in brackets");
+            return wrong();
         }
         Ok(())
+    }
+
+    /// The class in `\p{L}`, behind the `p`, and whether it stands for all
+    /// others.
+    fn property(&mut self, not: bool) -> Res<(Kind, bool)> {
+        let mut name = String::new();
+        if self.eat('{') {
+            while let Some(c) = self.peek().filter(|c| *c != '}' && name.len() < 40) {
+                self.pos += 1;
+                name.push(c);
+            }
+            if !self.eat('}') {
+                return wrong();
+            }
+        } else if let Some(c) = self.peek() {
+            self.pos += 1;
+            name.push(c);
+        }
+        let name = name.trim().to_ascii_lowercase();
+        let (not, name) = match name.strip_prefix('^') {
+            Some(n) => (!not, n),
+            None => (not, name.as_str()),
+        };
+        let kind = match name {
+            "l" => Kind::Alpha,
+            "lu" | "ll" if self.flags.fold => Kind::Cased,
+            "lu" => Kind::Upper,
+            "ll" => Kind::Lower,
+            "n" => Kind::Number,
+            "nd" => Kind::Digit,
+            "p" => Kind::Punctuation,
+            "s" => Kind::Symbol,
+            "any" => Kind::Any,
+            "xan" => Kind::Alnum,
+            "" => return wrong(),
+            _ => {
+                return unsure(&format!(
+                    "the pattern uses \\p{{{name}}}, which Heseb does not know"
+                ));
+            }
+        };
+        Ok((kind, not))
     }
 
     /// Where `[:…:]`, `[.….]` or `[=…=]` ends, behind the first bracket.
@@ -934,7 +944,7 @@ impl Parser<'_> {
             return Ok(None);
         };
         if self.peek() != Some(':') {
-            return unsure("the pattern uses a class of a language");
+            return wrong();
         }
         let name: String = self.src[self.pos + 1..end].iter().take(20).collect();
         let (not, word) = match name.strip_prefix('^') {
@@ -956,7 +966,8 @@ impl Parser<'_> {
             "print" => Kind::Print,
             "graph" => Kind::Graph,
             "ascii" => Kind::Ascii,
-            _ => return unsure("there is no class of that name in brackets"),
+            "<" | ">" => return unsure("the pattern uses [[:<:]] or [[:>:]]"),
+            _ => return wrong(),
         };
         self.pos = end + 2;
         Ok(Some(Item::Kind(kind, not)))
@@ -1015,6 +1026,8 @@ pub struct Regex {
     pub groups: usize,
     /// The groups that have names.
     pub names: HashMap<String, usize>,
+    /// Whether the pattern names a line feed or a carriage return.
+    breaks: bool,
 }
 
 struct Compiler {
@@ -1251,10 +1264,11 @@ impl Regex {
             open: Vec::new(),
             sets: Vec::new(),
             depth: 0,
+            breaks: src.iter().any(|c| matches!(c, '\n' | '\r')),
         };
         let node = p.alternatives()?;
         if p.pos < src.len() {
-            return wrong("a \")\" has no \"(\"");
+            return wrong();
         }
         let mut refs = Vec::with_capacity(p.refs.len());
         for (r, open) in &p.refs {
@@ -1263,7 +1277,7 @@ impl Regex {
                 Ref::Name(name) => p.names.get(name).copied(),
             };
             match n {
-                None => return wrong("it refers to a group that is not there"),
+                None => return wrong(),
                 Some(n) if open.contains(&n) => {
                     return unsure("a group of the pattern refers to itself");
                 }
@@ -1285,6 +1299,7 @@ impl Regex {
             slots: c.slots,
             groups: p.groups,
             names: p.names,
+            breaks: p.breaks,
         })
     }
 
@@ -1307,6 +1322,15 @@ impl Regex {
         let mut slots = vec![NOWHERE; self.slots];
         let mut stack = Vec::new();
         for start in from..=last {
+            // Between a carriage return and its line feed no match starts,
+            // unless the pattern names one of them.
+            if start > from
+                && !self.breaks
+                && text[start - 1] == '\r'
+                && text.get(start) == Some(&'\n')
+            {
+                continue;
+            }
             if let Some(end) = self.run(text, start, filled, &mut slots, &mut stack, steps)? {
                 slots[0] = start;
                 slots[1] = end;
@@ -1353,17 +1377,11 @@ impl Regex {
             let mut go_on = true;
             match &self.steps[pc] {
                 Step::Char(c, fold) => {
-                    go_on = next.map_or(Ok(false), |n| same(*c, n, *fold))?;
+                    go_on = next.is_some_and(|n| same(*c, n, *fold));
                     pos += 1;
                 }
                 Step::Any(all) => {
-                    go_on = match next {
-                        None => false,
-                        Some('\u{10000}'..) => return astral(),
-                        Some('\n') => *all,
-                        Some(c) if !all && other_break(c) => return breaks(),
-                        Some(_) => true,
-                    };
+                    go_on = next.is_some_and(|c| *all || !breaks_line(c));
                     pos += 1;
                 }
                 Step::Set(i) => {
@@ -1378,7 +1396,7 @@ impl Regex {
                     if go_on {
                         for i in a..b {
                             *steps = steps.saturating_sub(1);
-                            if !same(text[i], text[pos + i - a], *fold)? {
+                            if !same(text[i], text[pos + i - a], *fold) {
                                 go_on = false;
                                 break;
                             }
@@ -1462,32 +1480,30 @@ impl Regex {
     }
 }
 
-/// Characters that break lines only if PCRE2 was set up that way.
-fn other_break(c: char) -> bool {
-    matches!(
-        c,
-        '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
+/// The two characters that end a line, each alone or both together.
+const fn breaks_line(c: char) -> bool {
+    matches!(c, '\n' | '\r')
 }
 
-fn breaks<T>() -> Res<T> {
-    unsure("which characters besides the line feed end a line depends on how Excel is set up")
+/// How many characters the end of a line at this place has.
+fn line_end(text: &[char], pos: usize) -> usize {
+    match (text.get(pos), text.get(pos + 1)) {
+        (Some('\r'), Some('\n')) => 2,
+        (Some(c), _) if breaks_line(*c) => 1,
+        _ => 0,
+    }
 }
 
 fn edge(e: Edge, text: &[char], pos: usize) -> Res<bool> {
     let before = pos.checked_sub(1).map(|i| text[i]);
     let next = text.get(pos).copied();
     let left = text.len() - pos;
-    let odd = |c: Option<char>| c.is_some_and(other_break);
     Ok(match e {
         Edge::Start => pos == 0,
         Edge::VeryEnd => left == 0,
-        Edge::LineStart if odd(before) => return breaks(),
-        Edge::LineStart => pos == 0 || before == Some('\n') && left > 0,
-        Edge::LineEnd if odd(next) => return breaks(),
-        Edge::LineEnd => left == 0 || next == Some('\n'),
-        Edge::End if odd(next) && left <= 2 => return breaks(),
-        Edge::End => left == 0 || left == 1 && next == Some('\n'),
+        Edge::LineStart => pos == 0 || before.is_some_and(breaks_line) && left > 0,
+        Edge::LineEnd => left == 0 || next.is_some_and(breaks_line),
+        Edge::End => left == line_end(text, pos),
         Edge::Word | Edge::NotWord => {
             let word = |c: Option<char>| c.map_or(Ok(false), |c| Kind::Word.holds(c));
             (word(before)? != word(next)?) == (e == Edge::Word)
@@ -1495,35 +1511,35 @@ fn edge(e: Edge, text: &[char], pos: usize) -> Res<bool> {
     })
 }
 
-/// All matches from left to right. Where an empty one touches another match,
-/// programs differ in what they take for the next.
+/// All matches from left to right. An empty one may touch another match at
+/// both of its ends.
 pub fn all(re: &Regex, text: &[char], steps: &mut u64) -> Res<Vec<Found>> {
     let mut out: Vec<Found> = Vec::new();
     let mut from = 0;
-    // The end of the last match, if it was not empty.
-    let mut touched = None;
     let mut kept = 0usize;
-    let wide = text.iter().any(|c| *c > '\u{ffff}');
     while let Some(found) = re.find(text, from, false, steps)? {
         let (a, b) = found[0].unwrap_or((from, from));
         kept += found.len();
         if kept > MAX_KEPT {
             return unsure("the matches need too much memory");
         }
-        if a == b && wide {
-            return astral();
-        }
-        if a == b {
-            if touched == Some(a) || re.find(text, a, true, steps)?.is_some() {
-                return unsure("an empty match touches another one");
-            }
-            touched = None;
-            from = b + 1;
-        } else {
-            touched = Some(b);
-            from = b;
-        }
         out.push(found);
+        from = b;
+        if a == b {
+            // One that is not empty may begin at the same place.
+            from = b + 1;
+            if line_end(text, b) == 2 {
+                return unsure("an empty match stands before a carriage return with a line feed");
+            }
+            if let Some(filled) = re.find(text, a, true, steps)? {
+                from = filled[0].map_or(from, |(_, end)| end);
+                kept += filled.len();
+                out.push(filled);
+            } else if text.get(a).is_some_and(|c| *c > '\u{ffff}') {
+                // Excel goes on in the middle of such a character.
+                return unsure("an empty match stands before a character such as an emoji");
+            }
+        }
         if from > text.len() {
             break;
         }
@@ -1561,6 +1577,13 @@ impl Template {
                     i += 1;
                     out.push(Piece::Char('$'));
                 }
+                '$' if matches!(src.get(i), Some('&')) => {
+                    i += 1;
+                    out.push(Piece::Group(0));
+                }
+                '$' if matches!(src.get(i), Some('`' | '\'' | '_')) => {
+                    return unsure("the replacement uses a part of the text around the match");
+                }
                 '$' => {
                     let braces = src.get(i) == Some(&'{');
                     i += usize::from(braces);
@@ -1573,8 +1596,12 @@ impl Template {
                     }
                     let name: String = src[from..i].iter().collect();
                     if braces {
-                        if src.get(i) != Some(&'}') {
-                            return unsure("\"${\" in the replacement names no group");
+                        match src.get(i) {
+                            Some('}') => {}
+                            Some(':' | ' ') => {
+                                return unsure("the replacement uses a condition in \"${\"");
+                            }
+                            _ => return wrong(),
                         }
                         i += 1;
                     }
@@ -1585,12 +1612,12 @@ impl Template {
                     };
                     match n {
                         Some(n) => out.push(Piece::Group(n)),
-                        None => return unsure("\"$\" in the replacement names no group"),
+                        None => return wrong(),
                     }
                 }
                 '\\' => {
                     let Some(&c) = src.get(i) else {
-                        return unsure("the replacement ends with a \"\\\"");
+                        return wrong();
                     };
                     i += 1;
                     let case = |upper, one| Piece::Case { upper, one };
@@ -1603,11 +1630,24 @@ impl Template {
                         'n' => Piece::Char('\n'),
                         'r' => Piece::Char('\r'),
                         't' => Piece::Char('\t'),
-                        c if c.is_ascii_alphanumeric() => {
+                        'a' => Piece::Char('\u{7}'),
+                        'b' => Piece::Char('\u{8}'),
+                        'v' => Piece::Char('\u{b}'),
+                        'f' => Piece::Char('\u{c}'),
+                        'e' => Piece::Char('\u{1b}'),
+                        '1'..='9' if !src.get(i).is_some_and(char::is_ascii_digit) => {
+                            let n = c as usize - '0' as usize;
+                            if n > re.groups {
+                                return wrong();
+                            }
+                            Piece::Group(n)
+                        }
+                        '0'..='9' | 'x' | 'o' | 'c' | 'g' | 'Q' | 'N' => {
                             return unsure(&format!(
                                 "the replacement uses \\{c}, which Heseb does not know"
                             ));
                         }
+                        c if c.is_ascii_alphanumeric() => return wrong(),
                         c => Piece::Char(c),
                     });
                 }
@@ -1623,17 +1663,10 @@ impl Template {
     }
 
     /// Writes the replacement of one match behind `out`, and stops when that
-    /// holds more than `most`. Says whether the case is still being changed at
-    /// the end: PCRE2 then goes on with that in the next match.
-    pub fn write(
-        &self,
-        text: &[char],
-        found: &Found,
-        out: &mut Vec<char>,
-        most: usize,
-    ) -> Res<bool> {
-        // The case asked for, and whether for one character only.
-        let mut case: Option<(bool, bool)> = None;
+    /// holds more than `most`.
+    pub fn write(&self, text: &[char], found: &Found, out: &mut Vec<char>, most: usize) -> Res<()> {
+        // Whether the next letter, and those behind it, become large or small.
+        let (mut next, mut rest) = (None, None);
         for piece in &self.0 {
             let one;
             let chars: &[char] = match piece {
@@ -1641,46 +1674,39 @@ impl Template {
                     one = [*c];
                     &one
                 }
-                Piece::Group(n) => match found[*n] {
-                    Some((a, b)) => &text[a..b],
-                    None => return unsure("the replacement names a group that matched nothing"),
-                },
-                Piece::Case { upper, one } => {
-                    if case.is_some_and(|(_, was)| was || *one) {
-                        return unsure("the replacement changes the case twice at one place");
-                    }
-                    case = Some((*upper, *one));
+                // One that matched nothing leaves nothing.
+                Piece::Group(n) => found[*n].map_or(&[], |(a, b)| &text[a..b]),
+                // For one letter ends what was asked for all.
+                Piece::Case { upper, one: true } => {
+                    (next, rest) = (Some(*upper), None);
+                    continue;
+                }
+                Piece::Case { upper, .. } => {
+                    rest = Some(*upper);
                     continue;
                 }
                 Piece::End => {
-                    case = None;
+                    (next, rest) = (None, None);
                     continue;
                 }
             };
             for c in chars.iter().copied() {
                 if out.len() > most {
-                    return Ok(false);
+                    return Ok(());
                 }
-                let Some((upper, one)) = case else {
-                    out.push(c);
-                    continue;
-                };
-                if one {
-                    case = None;
-                }
-                if cased(c) {
-                    return unsure(&format!(
-                        "whether \"{c}\" changes its case depends on how Excel is set up"
-                    ));
-                }
-                out.push(if upper {
-                    c.to_ascii_uppercase()
-                } else {
-                    c.to_ascii_lowercase()
+                out.push(match next.take().or(rest) {
+                    None => c,
+                    Some(false) => letters::lower(c),
+                    Some(true) => match letters::upper(c) {
+                        Some(c) => c,
+                        None => {
+                            return unsure(&format!("how Excel writes \"{c}\" large is not known"));
+                        }
+                    },
                 });
             }
         }
-        Ok(case.is_some())
+        Ok(())
     }
 }
 
@@ -1744,7 +1770,25 @@ mod tests {
             ("(?x)a\u{85}b\u{2028}", "ab", Some("ab")),
             ("[[:blank:]]+", "a \tb", Some(" \t")),
             ("[[:digit:]x]+", "a1x", Some("1x")),
-            ("[[:a]+", "b:[a", Some(":[a")),
+            ("\\w+", "1 Größe", Some("1")),
+            ("[^\\W\\d]+", "1 Größe", Some("Größe")),
+            ("\\p{Lu}\\p{Ll}+", "a Öl", Some("Öl")),
+            ("(?i)ä", "Ä", Some("Ä")),
+            ("(?i)[à-ý]", "É", Some("É")),
+            ("(?i)σ", "ς", Some("ς")),
+            ("(?i)ß", "ẞ", Some("ẞ")),
+            ("(?i)i", "ı", None),
+            ("(?i)[[:upper:]]", "a", None),
+            ("(?i)\\p{Lu}", "a", Some("a")),
+            ("^.$", "😀", Some("😀")),
+            ("a.", "a\r", None),
+            ("a$", "a\r\n", Some("a")),
+            ("(?m)^b", "a\rb", Some("b")),
+            ("[^a]b", "a\r\nb", None),
+            ("[^a\\r]b", "a\r\nb", Some("\nb")),
+            ("a{,2}", "aaa", Some("aa")),
+            ("a{ 1 , 2 }", "aaa", Some("aa")),
+            ("(a)?b", "b", Some("b|-")),
             ("(?i)[k-m]+", "xKLm", Some("KLm")),
             ("[c-ea-cx]+", "zabcdexy", Some("abcdex")),
         ] {
@@ -1760,44 +1804,54 @@ mod tests {
     fn what_is_not_certain() {
         let deep = "(".repeat(5000);
         let large = "(?:(?:a{1000}){1000}){1000}";
+        for pattern in [
+            "(",
+            ")",
+            "[a",
+            "*a",
+            "a**",
+            "[b-a]",
+            "a{3,2}",
+            "a\\",
+            "(a)\\2",
+            "[:digit:]",
+            "[[=a=]]",
+            "[[:Alpha:]]",
+            "[[.a.]]",
+            "\\q",
+            "[\\w-a]",
+            "^*",
+            "\\b+",
+            "a{65536}",
+            "(?<n>a)(?<n>b)",
+            "\\p",
+        ] {
+            assert_eq!(span(pattern, "a"), Err(Not::Valid), "{pattern}");
+        }
         for (pattern, text) in [
-            ("(", "a"),
-            (")", "a"),
-            ("[a", "a"),
-            ("*a", "a"),
-            ("a**", "a"),
-            ("[b-a]", "a"),
-            ("a{3,2}", "a"),
-            ("a\\", "a"),
-            ("(a)\\2", "aa"),
             ("(a\\1)", "aa"),
-            ("\\p{L}", "a"),
             ("(?R)", "a"),
             ("(?<=a*)b", "b"),
-            ("\\w", "ä"),
-            ("(?i)ä", "Ä"),
-            (".", "😀"),
-            ("a.", "a\r"),
             ("(a|a)*b", &"a".repeat(40)),
             (&deep, "a"),
             (large, "a"),
             ("(?:(?<=a*)b){0}c", "c"),
             ("(?:a[bc]){2000}|x", "x"),
-            ("[:digit:]", "1"),
-            ("[=a=]", "a"),
             ("[[:<:]]a", "a"),
-            ("[[:Alpha:]]", "a"),
-            ("[[.a.]]", "a"),
-            ("(?i)[[:upper:]]", "a"),
-            ("[[:blank:]]", "\u{a0}"),
             ("[[:xdigit:]]", "\u{ff21}"),
-            ("(?i)σ", "ς"),
-            ("(?i)[à-ý]", "É"),
             ("a\\E+", "aa"),
+            ("[a&&b]", "a"),
+            ("[a[b]]", "a"),
+            ("[a--b]", "a"),
+            ("\\p{Foo}", "a"),
+            ("\\w", "\u{1f130}"),
             ("a\\Q\\E+", "aa"),
             ("a\\d?(,)?+1", "a1"),
         ] {
-            assert!(span(pattern, text).is_err(), "{pattern}");
+            assert!(
+                matches!(span(pattern, text), Err(Not::Unsure(_))),
+                "{pattern}"
+            );
         }
     }
 }

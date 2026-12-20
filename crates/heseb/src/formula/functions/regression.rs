@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::{FuncDef, NONE, func_a};
+use super::{FuncDef, func_a};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::{Cx, finite};
@@ -64,6 +64,14 @@ fn points(cx: &Cx, a: &[Value], logarithms: bool) -> R<Points> {
     let (x, by_columns) = if left_out(a.get(1)) {
         (vec![(1..=n).map(|i| i as f64).collect()], rows > 1)
     } else {
+        // A single thing that is no number is no list of them.
+        if let Value::Empty | Value::Text(_) | Value::Bool(_) = match &a[1] {
+            Value::Array(_) => Value::Num(0.0),
+            Value::Ref(r) if r.range.area() > 1 => Value::Num(0.0),
+            v => cx.first(v)?,
+        } {
+            return Err(ErrKind::Ref.into());
+        }
         let (v, xr, xc) = numbers(cx, &a[1])?;
         if (xr, xc) == (rows, cols) {
             // One variable, whatever the shape.
@@ -368,8 +376,8 @@ fn predict(cx: &mut Cx, a: &[Value], logarithms: bool) -> R<Value> {
 }
 
 pub const FUNCS: &[FuncDef] = &[
-    func_a("LINEST", 1, 4, NONE, |cx, a| estimate(cx, a, false)),
-    func_a("LOGEST", 1, 4, NONE, |cx, a| estimate(cx, a, true)),
-    func_a("TREND", 1, 4, NONE, |cx, a| predict(cx, a, false)),
-    func_a("GROWTH", 1, 4, NONE, |cx, a| predict(cx, a, true)),
+    func_a("LINEST", 1, 4, 0b1100, |cx, a| estimate(cx, a, false)),
+    func_a("LOGEST", 1, 4, 0b1100, |cx, a| estimate(cx, a, true)),
+    func_a("TREND", 1, 4, 0b1000, |cx, a| predict(cx, a, false)),
+    func_a("GROWTH", 1, 4, 0b1000, |cx, a| predict(cx, a, true)),
 ];

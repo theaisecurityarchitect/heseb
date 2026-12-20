@@ -265,27 +265,29 @@ left to Excel, which calculates everything again when it opens the file:
 - `RAND`, `RANDBETWEEN`, `RANDARRAY`, and `TODAY` and `NOW` without `now`
 - functions that ask a server or read something outside the cells: the
   `CUBE…` functions, `WEBSERVICE`, `IMAGE`, `STOCKHISTORY`, `RTD`,
-  `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, `CELL`
+  `TRANSLATE`, `DETECTLANGUAGE`, `COPILOT`, `INFO`, and `CELL` when it is
+  asked for more than the row, the column, the contents, the type or the
+  address of a cell it is given
+- functions that follow the language of the system: `ASC`, `DBCS`,
+  `PHONETIC`, `USDOLLAR`, and the functions that count bytes, such as `LENB`,
+  for letters beyond ASCII
+- `FILTERXML` and `EUROCONVERT`
 - `FORECAST.ETS` and its relatives when they are to find the season by
   themselves and it is not plain (give the season: `12` for months, `0` for
   none), and for times at uneven distances
-- `FILTERXML`, `EUROCONVERT`, and the functions for
-  Japanese and Thai text
-- `VDB` from the middle of a period, `CONVERT` with the units `u` and `eV`,
-  and `LINEST` and its relatives when the variables depend on each other
-- `ACCRINT` and the `ODD…` functions for securities where Microsoft's
-  description allows two readings, mostly with the bases 2 and 3 over more
-  than one whole period, and yields below 0 from `ODDFYIELD`
+- `LINEST` and its relatives when the variables depend on each other
+- `ODDLPRICE` and `ODDLYIELD` when the last coupon falls on the last day of a
+  month, and `AMORLINC` and `AMORDEGRC` for a part of the first period
 
 `REGEXTEST`, `REGEXEXTRACT` and `REGEXREPLACE` are calculated with a search
 of Heseb's own that reads patterns as PCRE2 does, which Excel uses: groups,
 also with names, looks ahead and behind, references back, lazy and possessive
-repeats, flags such as `(?i)`. Where the answer depends on how Excel set up
-PCRE2 (`\w` on a letter such as "é", upper and lower case beyond A to Z,
-characters such as emoji), or a pattern uses something rarer (`\p{L}`,
-recursion, a possessive group that may be missing), is not valid or searches for too long, the result is left to
-Excel, with the reason. So is a search for a regular expression with `XLOOKUP`
-and `XMATCH` if upper and lower case make a difference.
+repeats, flags such as `(?i)`, kinds of letters such as `\p{L}`. `\w` takes
+"é" and "ß" as letters, and upper and lower case are known beyond A to Z. A
+pattern that is not valid gives `#VALUE!`, as in Excel. Rarer things are left
+to Excel with the reason: patterns that call themselves, `\K`, groups with
+alternatives numbered anew (`(?|…)`), conditions in the replacement, and
+searches that take too long.
 
 Whole columns such as `A:A` count with all their rows, also in `VSTACK`,
 `TAKE` and `SCAN`. `A1:.A99`, `A1.:A99` and `A1.:.A99` leave out the empty
@@ -293,12 +295,25 @@ cells at the end, at the beginning or at both. `TEXT` shows numbers as Excel
 does, with fractions, exponents and conditions, and months and days in the
 language a format names: `"[$-407]mmmm"` is German. A text that says a number,
 such as `"12.5"`, is shown as that number. A format for which the result is not
-known, such as `"@"` for a number with many digits, is left to Excel. So are a
-few other questions without a sure answer: `INDEX` with a row but no column in
-several columns (write `INDEX(A1:B6,3,0)`), `MATCH(…,-1)` in values that are
-equal or not sorted, and amounts such as `"€5"` read from a text.
+known, such as `"@"` for a number with many digits, is left to Excel, and so are
+amounts such as `"€5"` and dates with the names of months read from a text,
+which depend on the region of the system.
 Where the size of a result is not known, as with `RANDARRAY`, formulas that read
 the empty cells below it or beside it are left to Excel as well.
+
+Numbers are treated as Excel treats them, which is not always what
+arithmetic says. Digits after the fifteenth are cut off when a number is read.
+`ROUND`, `INT`, `TRUNC`, `CEILING` and their relatives look at fifteen digits
+only, so that `INT(19.99*100)` is 1999. `MOD` gives `#NUM!` once the quotient is
+above about 1.1E+12. Functions that search step by step for their result, such
+as `XIRR`, `YIELD` and `RATE`, agree with Excel to about eight digits.
+
+These rules were found by asking Excel for Mac (16.118, in German) itself: of
+26,500 formulas over every function Heseb calculates, 26,056 gave the same, 412
+were left to Excel, and 21 differed, nearly all because a German Excel writes
+some texts in its language. What a formula gives in a text may depend on the
+language in this way: formats such as `"yyyy"` in `TEXT`, and references in
+the R1C1 form in `INDIRECT` and `ADDRESS`.
 
 `WEBSERVICE`, `IMAGE`, `RTD`, the `CUBE…` functions, `STOCKHISTORY`,
 `TRANSLATE`, `DETECTLANGUAGE` and `COPILOT` send what they are given out of

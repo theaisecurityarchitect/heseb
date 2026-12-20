@@ -7,21 +7,24 @@ use super::{ALL, FuncDef, func, func_a};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::Cx;
-use crate::formula::regex::{Found, Regex, Template, Unsure, all};
+use crate::formula::regex::{Found, Not, Regex, Template, all};
 use crate::formula::value::{Array, Value};
 
 /// The steps one search may take. PCRE2 gives up at about as many.
 const MAX_STEPS: u64 = 10_000_000;
 
-fn left_to_excel(u: Unsure) -> Stop {
-    Stop::Unknown(u.0)
+fn left_to_excel(why: Not) -> Stop {
+    match why {
+        Not::Unsure(why) => Stop::Unknown(why),
+        Not::Valid => ErrKind::Value.into(),
+    }
 }
 
 /// An optional number, 0 if it is left out.
 fn option(cx: &Cx, v: Option<&Value>) -> R<i64> {
     match v {
         None | Some(Value::Empty) => Ok(0),
-        Some(v) => cx.int(v),
+        Some(v) => cx.int_cut(v),
     }
 }
 
@@ -59,7 +62,7 @@ fn prepared(cx: &Cx, text: &str, pattern: &str, fold: bool) -> R<(Vec<char>, Arc
 }
 
 /// Runs a search and counts its steps.
-fn counted<T>(cx: &Cx, search: impl FnOnce(&mut u64) -> Result<T, Unsure>) -> R<T> {
+fn counted<T>(cx: &Cx, search: impl FnOnce(&mut u64) -> Result<T, Not>) -> R<T> {
     let mut steps = MAX_STEPS;
     let found = search(&mut steps);
     cx.eng.tick((MAX_STEPS - steps) / 4)?;
@@ -86,24 +89,24 @@ fn extract(cx: &mut Cx, a: &[Value]) -> R<Value> {
     } else {
         match counted(cx, |s| re.find(&text, 0, false, s))? {
             None => Vec::new(),
-            Some(f) if f[0].is_some_and(|(a, b)| a == b) => {
-                return Err(super::open_question("for a match that is empty"));
-            }
             Some(f) if mode == 0 => f[0].iter().map(|at| piece(&text, *at)).collect(),
             Some(f) => {
-                if f.len() == 1 || f.contains(&None) {
-                    return Err(super::open_question("for a group that matched nothing"));
+                // The pattern has no groups.
+                if f.len() == 1 {
+                    return Err(ErrKind::Value.into());
                 }
                 f[1..]
                     .iter()
-                    .flatten()
-                    .map(|at| piece(&text, *at))
+                    .map(|at| at.map_or(Value::Err(ErrKind::NA), |at| piece(&text, at)))
                     .collect()
             }
         }
     };
     if data.is_empty() {
         return Err(ErrKind::NA.into());
+    }
+    if mode == 0 {
+        return Ok(data[0].clone());
     }
     Ok(Array {
         rows: 1,
@@ -117,8 +120,14 @@ fn extract(cx: &mut Cx, a: &[Value]) -> R<Value> {
 fn replace(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let which = option(cx, a.get(3))?;
     let (text, re) = read(cx, a, 4)?;
-    let with = Template::new(&cx.text(&a[2])?, &re).map_err(left_to_excel)?;
+    let with = Template::new(&cx.text(&a[2])?, &re);
     let found = counted(cx, |s| all(&re, &text, s))?;
+    if matches!(with, Err(Not::Valid)) && (found.is_empty() || which != 0) {
+        return Err(super::open_question(
+            "for a replacement that cannot be read and is not needed",
+        ));
+    }
+    let with = with.map_err(left_to_excel)?;
     if found.is_empty() {
         return txt(text.into_iter().collect());
     }
@@ -132,25 +141,18 @@ fn replace(cx: &mut Cx, a: &[Value]) -> R<Value> {
         };
         match i.and_then(|i| found.get(i)) {
             Some(f) => std::slice::from_ref(f),
-            None => {
-                return Err(super::open_question("when there are fewer matches"));
-            }
+            // There are not so many.
+            None => return txt(text.into_iter().collect()),
         }
     };
     let mut out = Vec::with_capacity(text.len());
     let mut from = 0;
-    let mut open = false;
     for f in chosen {
-        if open {
-            return Err(super::open_question(
-                "when the case is not set back with \\E at the end of the replacement",
-            ));
-        }
         let (start, end) = f[0].unwrap_or((from, from));
         let before = out.len();
         out.extend_from_slice(&text[from..start]);
-        open = with
-            .write(&text, f, &mut out, MAX_TEXT)
+        // Upper or lower case ends with the replacement.
+        with.write(&text, f, &mut out, MAX_TEXT)
             .map_err(left_to_excel)?;
         cx.eng.tick((out.len() - before) as u64 + with.size())?;
         from = end;

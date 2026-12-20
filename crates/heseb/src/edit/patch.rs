@@ -62,12 +62,17 @@ pub fn number_text(n: f64) -> String {
     if n == 0.0 {
         return "0".into();
     }
-    let plain = format!("{n}");
-    if plain.len() <= 24 {
-        plain
-    } else {
+    if needs_exponent(n) {
         format!("{n:e}").replace('e', "E")
+    } else {
+        format!("{n}")
     }
+}
+
+/// Whether a number is written with an exponent, for it is long without.
+pub fn needs_exponent(n: f64) -> bool {
+    let size = n.abs();
+    n != 0.0 && !(1e-15..1e21).contains(&size)
 }
 
 /// A text as a cell stores it. A workbook writes characters that XML cannot

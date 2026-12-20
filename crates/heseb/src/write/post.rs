@@ -131,7 +131,7 @@ fn custom(out: &mut String, (op, value): &(FilterOp, FilterValue)) {
         _ => "",
     };
     let value = match value {
-        FilterValue::Number(n) => format!("{n}"),
+        FilterValue::Number(n) => number_text(*n),
         FilterValue::Text(t) => {
             let t = super::literal(t);
             match op {
@@ -270,7 +270,10 @@ fn sizes(plan: &Plan, r: ChartRange) -> String {
                 Some(_) => Some(0.0),
             };
             if let Some(v) = value {
-                out.push_str(&format!("<c:pt idx=\"{i}\"><c:v>{v}</c:v></c:pt>"));
+                out.push_str(&format!(
+                    "<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>",
+                    number_text(v)
+                ));
             }
             i += 1;
         }
@@ -417,7 +420,30 @@ fn chart(plan: &Plan, c: &PlanChart, xml: &str) -> Result<String, String> {
                 "</c:ser><c:bubbleScale val=\"100\"/><c:showNegBubbles val=\"0\"/><c:axId ",
             );
     }
-    Ok(out)
+    Ok(short_numbers(&out))
+}
+
+/// Writes the limits of axes with an exponent where they are long without:
+/// Excel cannot read hundreds of noughts. Texts cannot hold the quotes.
+fn short_numbers(xml: &str) -> String {
+    const OPEN: &str = " val=\"";
+    let mut out = String::with_capacity(xml.len());
+    for (i, part) in xml.split(OPEN).enumerate() {
+        if i > 0 {
+            out.push_str(OPEN);
+        }
+        let end = part.find('"').unwrap_or(0);
+        let digits = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'-');
+        let long = end > 21 && part[..end].bytes().all(digits);
+        match part[..end].parse() {
+            Ok(n) if i > 0 && long => {
+                out.push_str(&number_text(n));
+                out.push_str(&part[end..]);
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
 }
 
 /// Where the columns and rows of a sheet start, in pixels.
@@ -923,6 +949,7 @@ fn pivot_source(all: &BTreeMap<usize, &[PivotLabel]>, xml: &str) -> Result<Strin
 fn has_marks(s: &PlanSheet) -> bool {
     s.cells.values().any(|c| match &c.content {
         Content::Formula(f) => super::marked(f.result.as_ref()).is_some(),
+        Content::Spilled(Value::Num(n)) | Content::Number(n) => super::needs_exponent(*n),
         Content::Spilled(v) => matches!(v, Value::Err(_)),
         Content::Error(_) => true,
         _ => false,

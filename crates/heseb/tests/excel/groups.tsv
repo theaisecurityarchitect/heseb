@@ -1,0 +1,400 @@
+GROUPBY(D!A2:A13,D!D2:D13,PERCENTOF)	"East"	0.23	;	"North"	0.185	;	"South"	0.35	;	"West"	0.235	;	"Total"	1
+GROUPBY({"m";"d";"l";"g";"k";"q";"h";"o";"c";"j";"a";"p";"f";"n";"i";"b";"e"},{1;3;2;2;3;3;1;1;2;2;1;1;2;3;3;2;1},SUM,,0,2)	"a"	1	;	"e"	1	;	"h"	1	;	"m"	1	;	"o"	1	;	"p"	1	;	"b"	2	;	"c"	2	;	"f"	2	;	"g"	2	;	"j"	2	;	"l"	2	;	"d"	3	;	"i"	3	;	"k"	3	;	"n"	3	;	"q"	3
+GROUPBY(D!A2:A5,VSTACK(5,"x","y","z"),COUNTA)	"East"	1	;	"North"	2	;	"South"	1	;	"Total"	4
+GROUPBY(D!A1:A13,D!D1:D13,HSTACK(SUM,COUNT),1)	""	"SUM"	"COUNT"	;	"East"	46	3	;	"North"	37	4	;	"South"	70	3	;	"West"	47	2	;	"Total"	200	12
+PIVOTBY(D!A1:A13,D!B1:B13,D!D1:D13,SUM)	""	"Bolt"	"Cam"	"Nut"	"Total"	;	"East"		12	34	46	;	"North"	7	17	13	37	;	"South"	30		40	70	;	"West"	17	30		47	;	"Total"	54	59	87	200
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(SUM,LAMBDA(x,MAX(x))))	"East"	"SUM"	46	;	"East"	"CUSTOM"	25	;	"North"	"SUM"	37	;	"North"	"CUSTOM"	17	;	"South"	"SUM"	70	;	"South"	"CUSTOM"	40	;	"West"	"SUM"	47	;	"West"	"CUSTOM"	30	;	"Total"	"SUM"	200	;	"Total"	"CUSTOM"	40
+GROUPBY({"f","v";"a","u";"e","v";"c","u";"b","y";"e","u";"e","x";"a","z"},{2;1;1;2;2;2;1;1},SUM,,0,3,,1)	"a"	"u"	1	;	"a"	"z"	1	;	"e"	"v"	1	;	"e"	"x"	1	;	"b"	"y"	2	;	"c"	"u"	2	;	"e"	"u"	2	;	"f"	"v"	2
+GROUPBY(D!A2:A5,VSTACK(D!F3,"x","y","z"),COUNTA)	"East"	1	;	"North"	2	;	"South"	1	;	"Total"	4
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,TAKE(x,1)))	"a"	#VALUE!	;	"b"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY({"c","v";"b","u";"a","z";"c","w";"e","y";"b","v"},{2;1;1;1;2;2},SUM,,0,3,,1)	"a"	"z"	1	;	"b"	"u"	1	;	"c"	"w"	1	;	"c"	"v"	2	;	"e"	"y"	2	;	"b"	"v"	2
+PIVOTBY(,{1;2;3},,SUM)	1	2	3	"Total"
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,VSTACK(COUNT,SUM),,,,,2)	""		2023	2024	"Total"	;	"East"	"COUNT"	1	2	3	;	"East"	"SUM"	25	21	46	;	"North"	"COUNT"	2	2	4	;	"North"	"SUM"	27	10	37	;	"South"	"COUNT"	1	2	3	;	"South"	"SUM"	25	45	70	;	"West"	"COUNT"	2		2	;	"West"	"SUM"	47		47	;	"Total"	"COUNT"	6	6	12	;	"Total"	"SUM"	124	76	200
+GROUPBY(D!A2:A13,D!F2:F13,LAMBDA(x,TYPE(INDEX(x,1))),0)	"East"	64	;	"North"	64	;	"South"	64	;	"West"	64	;	"Total"	64
+GROUPBY(D!A2:A13,D!G2:G13,SUM,,0,-2)	"East"	#N/A	;	"South"	#DIV/0!	;	"North"	21	;	"West"	17
+GROUPBY({"c","w";"d","u";"f","w";"a","w";"c","z";"f","u";"b","w"},{2;2;1;2;2;1;2},SUM,,0,3,,1)	"f"	"u"	1	;	"f"	"w"	1	;	"a"	"w"	2	;	"b"	"w"	2	;	"c"	"w"	2	;	"d"	"u"	2	;	"c"	"z"	2
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,{1,1})	#VALUE!
+PIVOTBY(D!A2:B13,D!C2:C13,D!D2:D13,PERCENTOF,,,-3,,,,3)	""		2023	2024	"Total"	;	"East"	"Cam"		1	1	;	"East"	"Nut"	0.735294117647	0.264705882353	1	;	"East"		0.54347826087	0.45652173913	1	;	"North"	"Bolt"		1	1	;	"North"	"Cam"	1		1	;	"North"	"Nut"	0.769230769231	0.230769230769	1	;	"North"		0.72972972973	0.27027027027	1	;	"South"	"Bolt"	0.833333333333	0.166666666667	1	;	"South"	"Nut"		1	1	;	"South"		0.357142857143	0.642857142857	1	;	"West"	"Bolt"	1		1	;	"West"	"Cam"	1		1	;	"West"		1		1	;	"Grand Total"		0.62	0.38	1
+PIVOTBY(,{"a";"b";"c"},{1,9;2,8;3,7},VSTACK(SUM,MAX),2)	""		"Column Field 1"				;			"a"	"b"	"c"	"Total"	;	"SUM"	"Value 1"	1	2	3	6	;	"MAX"	"Value 2"	9	8	7	9
+GROUPBY({"h";"y";"q";"g";"c";"ab";"s";"fb";"l";"t";"d";"db";"j";"gb";"p";"n";"z";"b";"cb";"m";"v";"bb";"eb";"k";"a";"f";"o";"w";"x";"r";"i";"u";"e"},{2;2;2;2;1;2;1;2;2;2;1;2;1;2;2;2;2;2;1;2;2;2;2;1;1;1;2;1;2;2;2;2;2},SUM,,0,2)	"a"	1	;	"c"	1	;	"cb"	1	;	"d"	1	;	"f"	1	;	"j"	1	;	"k"	1	;	"s"	1	;	"w"	1	;	"ab"	2	;	"b"	2	;	"bb"	2	;	"db"	2	;	"e"	2	;	"eb"	2	;	"fb"	2	;	"g"	2	;	"gb"	2	;	"h"	2	;	"i"	2	;	"l"	2	;	"m"	2	;	"n"	2	;	"o"	2	;	"p"	2	;	"q"	2	;	"r"	2	;	"t"	2	;	"u"	2	;	"v"	2	;	"x"	2	;	"y"	2	;	"z"	2
+GROUPBY(D!A2:A5,VSTACK(D!F3,1,2,3),SUM)	"East"	3	;	"North"	2	;	"South"	1	;	"Total"	6
+GROUPBY(D!A2:A5,HSTACK(VSTACK("v",1,2,3),VSTACK("w","x","y","z")),COUNTA)	"East"	1	1	;	"North"	1	1	;	"South"	1	1	;	"Total"	3	3
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,,3)	"North"	"Bolt"	7	;	"North"	"Nut"	13	;	"North"	"Cam"	17	;	"North"		37	;	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"East"		46	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"West"		47	;	"South"	"Bolt"	30	;	"South"	"Nut"	40	;	"South"		70	;	"Grand Total"		200
+PIVOTBY({1;2},{1;2},{3,5;4,6},VSTACK(SUM,"s"),2)	""	"Column Field 1"						;		1	1	2	2	"Total"	"Total"	;		"s"	"s"	"s"	"s"	"s"	"s"	;	"Row Field 1"	"Value 1"	"Value 2"	"Value 1"	"Value 2"	"Value 1"	"Value 2"	;	1	3	5					;	2			4	6			;	"Total"	3	5	4	6		
+PIVOTBY(,,{1;2;3},HSTACK(SUM,MAX))	"SUM"	"MAX"	;	6	3
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:E13,SUM,,0,,0)	""	2023	2023	2024	2024	;	"East"	25	4	21	19	;	"North"	27	12	10	9	;	"South"	25	2	45	15	;	"West"	47	17		
+GROUPBY(D!A2:A5,VSTACK("a","b","","c"),COUNTA)	"East"	1	;	"North"	2	;	"South"	1	;	"Total"	4
+GROUPBY(D!A2:A13,D!D2:D13,HSTACK(MODE.SNGL,STDEV.S,MEDIAN,PRODUCT,VAR.S,AVERAGE),,0)	""	"MODE.SNGL"	"STDEV.S"	"MEDIAN"	"PRODUCT"	"VAR.S"	"AVERAGE"	;	"East"	#N/A	8.50490054812	12	2700	72.3333333333	15.3333333333	;	"North"	#N/A	5.90903263375	8.5	3570	34.9166666667	9.25	;	"South"	#N/A	17.5594229214	25	5000	308.333333333	23.3333333333	;	"West"	#N/A	9.19238815543	23.5	510	84.5	23.5
+GROUPBY({"c","y";"d","y";"e","w";"f","x";"c","v";"f","z";"d","v";"c","x";"d","u";"d","x";"f","u";"b","w";"f","y";"e","v"},{1;1;1;1;2;1;2;2;2;3;1;2;1;3},SUM,,0,-3,,1)	"e"	"v"	3	;	"d"	"x"	3	;	"b"	"w"	2	;	"c"	"v"	2	;	"d"	"u"	2	;	"c"	"x"	2	;	"d"	"v"	2	;	"f"	"u"	1	;	"e"	"w"	1	;	"f"	"x"	1	;	"c"	"y"	1	;	"f"	"y"	1	;	"d"	"y"	1	;	"f"	"z"	1
+GROUPBY(D!A2:B13,D!I2:I13,CONCAT,,2,3)	"West"	"Cam"	"s"	;	"West"	"Bolt"	"t"	;	"West"		"ts"	;	"East"	"Cam"	"u"	;	"East"	"Nut"	"xp"	;	"East"		"xup"	;	"North"	"Cam"	"q"	;	"North"	"Nut"	"xv"	;	"North"	"Bolt"	"z"	;	"North"		"xzvq"	;	"South"	"Nut"	"w"	;	"South"	"Bolt"	"yr"	;	"South"		"ywr"	;	"Grand Total"		"xyzxwvutsrqp"
+PIVOTBY(,D!A1:A13,D!D1:D13,SUM,3)	"Reg"					;	"East"	"North"	"South"	"West"	"Total"	;	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	;	46	37	70	47	200
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,0)	#VALUE!
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,-2,,1)	"East"	"Nut"	34	;	"North"	"Nut"	13	;	"South"	"Nut"	40	;	"East"	"Cam"	12	;	"North"	"Cam"	17	;	"West"	"Cam"	30	;	"North"	"Bolt"	7	;	"South"	"Bolt"	30	;	"West"	"Bolt"	17
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,{-3,1})	#VALUE!
+PIVOTBY({1;2;3},{"a";"b";"c"},,SUM,,0,,0)	""	"a"	"b"	"c"	;	1				;	2				;	3			
+GROUPBY({"c","y";"c","v";"a","x";"d","w";"d","y";"b","x";"f","w";"b","v";"a","v";"f","u";"a","w"},{2;3;3;3;3;2;2;1;3;3;1},SUM,,0,3)	"b"	"v"	1	;	"b"	"x"	2	;	"c"	"y"	2	;	"c"	"v"	3	;	"f"	"w"	2	;	"f"	"u"	3	;	"d"	"w"	3	;	"d"	"y"	3	;	"a"	"w"	1	;	"a"	"v"	3	;	"a"	"x"	3
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,,3,,1)	"North"	"Bolt"	7	;	"East"	"Cam"	12	;	"North"	"Nut"	13	;	"West"	"Bolt"	17	;	"North"	"Cam"	17	;	"South"	"Bolt"	30	;	"West"	"Cam"	30	;	"East"	"Nut"	34	;	"South"	"Nut"	40	;	"Total"		200
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,VSTACK(COUNT,SUM),,,-3)	#VALUE!
+PIVOTBY(,{1;2},{3;4},SUM,,,1)	#VALUE!
+GROUPBY(D!A2:A13,D!D2:D13,SUM,,,,TRUE)	"East"	46	;	"North"	37	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY(HSTACK(D!H2:H13,D!B2:B13),D!D2:D13,SUM,,0,{-2,-1})	"gh"	"Cam"	30	;	"gh"	"Bolt"	5	;	"ef"	"Cam"	12	;	"ef"	"Bolt"	17	;	"CD"	"Nut"	49	;	"CD"	"Bolt"	7	;	"ab"	"Nut"	38	;	"ab"	"Cam"	17	;	"ab"	"Bolt"	25
+GROUPBY(D!A2:A5,VSTACK("a","b","c",5),SUM)	#VALUE!
+MAP({1;2},{3;4},ABS)	#VALUE!
+GROUPBY({"c","z";"b","y";"e","u";"b","z";"a","x";"b","x";"a","y";"e","v";"f","v";"c","w"},{2;1;1;1;3;2;3;3;1;1},SUM,,0,-3)	"a"	"x"	3	;	"a"	"y"	3	;	"b"	"x"	2	;	"b"	"y"	1	;	"b"	"z"	1	;	"e"	"v"	3	;	"e"	"u"	1	;	"c"	"z"	2	;	"c"	"w"	1	;	"f"	"v"	1
+GROUPBY(D!A2:B13,D!D2:D13,LAMBDA(x,y,ROWS(y)),,2)	"East"	"Cam"	12	;	"East"	"Nut"	12	;	"East"		12	;	"North"	"Bolt"	12	;	"North"	"Cam"	12	;	"North"	"Nut"	12	;	"North"		12	;	"South"	"Bolt"	12	;	"South"	"Nut"	12	;	"South"		12	;	"West"	"Bolt"	12	;	"West"	"Cam"	12	;	"West"		12	;	"Grand Total"		12
+GROUPBY(,{1;2;3},VSTACK(SUM,MAX))	"SUM"	6	;	"MAX"	3
+MAKEARRAY(2,2,SUM)	2	3	;	3	4
+GROUPBY({"d";"l";"f";"n";"m";"h";"o";"c";"k";"j";"e";"g";"a";"b";"p";"i"},{3;1;2;3;1;3;2;1;3;2;1;2;3;1;1;1},SUM,,0,2)	"b"	1	;	"c"	1	;	"e"	1	;	"i"	1	;	"l"	1	;	"m"	1	;	"p"	1	;	"f"	2	;	"g"	2	;	"j"	2	;	"o"	2	;	"a"	3	;	"d"	3	;	"h"	3	;	"k"	3	;	"n"	3
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(HSTACK(SUM,MAX),HSTACK("a","b"),HSTACK("c","d")))	""	"a"	"b"	;	"East"	46	25	;	"North"	37	17	;	"South"	70	40	;	"West"	47	30	;	"Total"	200	40
+PIVOTBY(D!B2:B13,HSTACK(D!A2:A13,D!C2:C13),D!D2:D13,SUM,,,,-2,3)	""	"Grand Total"	"North"	"North"	"North"	"East"	"East"	"East"	"West"	"West"	"South"	"South"	"South"	;				2024	2023		2024	2023		2023		2023	2024	;	"Bolt"	54	7	7					17	17	30	25	5	;	"Cam"	59	17		17	12	12		30	30				;	"Nut"	87	13	3	10	34	9	25			40		40	;	"Total"	200	37	10	27	46	21	25	47	47	70	25	45
+GROUPBY(D!A2:A13,HSTACK(D!D2:E13,D!J2:J13),HSTACK(SUM,MAX))	#VALUE!
+PIVOTBY(,,{1;2},HSTACK(SUM,MAX))	"SUM"	"MAX"	;	3	2
+GROUPBY(D!A1:A13,D!D1:D13,SUM,1,,,D!D2:D13>20)	"East"	25	;	"South"	65	;	"West"	30	;	"Total"	120
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,SUM(x)+{1}))	"a"	#VALUE!	;	"b"	#VALUE!	;	"Total"	#VALUE!
+PIVOTBY(D!A2:A13,D!B2:C13,D!D2:D13,SUM,,,,,3)	""	"Bolt"	"Bolt"	"Bolt"	"Cam"	"Cam"	"Cam"	"Nut"	"Nut"	"Nut"	"Grand Total"	;		2024	2023		2024	2023		2023	2024			;	"East"				12		12	25	9	34	46	;	"North"	7		7		17	17	10	3	13	37	;	"South"	5	25	30					40	40	70	;	"West"		17	17		30	30				47	;	"Total"	12	42	54	12	47	59	35	52	87	200
+GROUPBY(D!A2:A5,VSTACK("v","x",D!F3,"z"),COUNTA)	#VALUE!
+GROUPBY({"d","y";"a","y";"b","x";"c","x";"e","x";"e","z"},{5;5;5;5;7;7},SUM,,0,-2,,1)	"e"	"z"	7	;	"a"	"y"	5	;	"d"	"y"	5	;	"b"	"x"	5	;	"c"	"x"	5	;	"e"	"x"	7
+GROUPBY({"d";"l";"f";"n";"m";"h";"o";"c";"k";"j";"e";"g";"a";"b";"p";"i"},{3;1;2;3;1;3;2;1;3;2;1;2;3;1;1;1},SUM,,0,-2,,1)	"a"	3	;	"d"	3	;	"h"	3	;	"k"	3	;	"n"	3	;	"f"	2	;	"g"	2	;	"j"	2	;	"o"	2	;	"b"	1	;	"c"	1	;	"e"	1	;	"i"	1	;	"l"	1	;	"m"	1	;	"p"	1
+GROUPBY({"a";"b";"a"},,SUM,,,,{1;0;1})	"a"	;	"Total"
+GROUPBY(D!A2:A13,D!F2:F13,ARRAYTOTEXT)	#VALUE!
+GROUPBY({"a";"b";"a"},{"x";"";2},COUNTA)	#VALUE!
+GROUPBY({"c","k";"a","p";"b","m";"a","q";"b","n";"a","r";"c","l"},{1;2;1;2;1;2;1},SUM,0,0,3,,1)	"b"	"m"	1	;	"c"	"k"	1	;	"b"	"n"	1	;	"c"	"l"	1	;	"a"	"p"	2	;	"a"	"q"	2	;	"a"	"r"	2
+GROUPBY(D!A2:A5,VSTACK("a","b","c",D!F3),COUNTA)	#VALUE!
+PIVOTBY(D!A2:A13,D!B2:B13,D!D2:D13,PERCENTOF)	""	"Bolt"	"Cam"	"Nut"	"Total"	;	"East"		0.203389830508	0.390804597701	0.23	;	"North"	0.12962962963	0.28813559322	0.149425287356	0.185	;	"South"	0.555555555556		0.459770114943	0.35	;	"West"	0.314814814815	0.508474576271		0.235	;	"Total"	1	1	1	1
+GROUPBY(D!A2:A13,D!D2:D13,HSTACK(VSTACK(SUM,MAX),VSTACK("s","m")))	"East"	"s"	46	;	"East"	"m"	25	;	"North"	"s"	37	;	"North"	"m"	17	;	"South"	"s"	70	;	"South"	"m"	40	;	"West"	"s"	47	;	"West"	"m"	30	;	"Total"	"s"	200	;	"Total"	"m"	40
+PIVOTBY(D!F2:F13,D!H2:H13,D!D2:D13,SUM)	""	"ab"	"cd"	"ef"	"gh"	"Total"	;	"a"	35			30	65	;	"b"	17	7	12		36	;	"c"	3	9			12	;	0	25	40	17	5	87	;	"Total"	80	56	29	35	200
+GROUPBY(D!A2:A5,D!F2:F5,SUM)	#VALUE!
+GROUPBY(D!A7:A13,D!F7:F13,COUNTA)	#VALUE!
+GROUPBY({"c";"a";"e";"i";"d";"f";"b";"h";"g"},{1;1;2;2;1;1;1;2;2},SUM,,0,-2)	"e"	2	;	"g"	2	;	"h"	2	;	"i"	2	;	"a"	1	;	"b"	1	;	"c"	1	;	"d"	1	;	"f"	1
+GROUPBY(D!A2:A5,VSTACK("v",1,"x",3),SUM)	#VALUE!
+GROUPBY({"e";"d";"f";"b";"a";"h";"i";"c";"g"},{3;2;3;2;2;1;1;1;1},SUM,,0,2,,1)	"c"	1	;	"g"	1	;	"h"	1	;	"i"	1	;	"a"	2	;	"b"	2	;	"d"	2	;	"e"	3	;	"f"	3
+GROUPBY(,{1,2;2,3},HSTACK(SUM,"n"))	"n"	3	;	"n"	5
+GROUPBY({"a";"b"},{"x";"y"},COUNTA)	"a"	1	;	"b"	1	;	"Total"	2
+PIVOTBY(D!A2:B13,D!C2:C13,D!D2:D13,PERCENTOF,,2,,,,,4)	""		2023	2024	"Total"	;	"East"	"Cam"		0.571428571429	0.260869565217	;	"East"	"Nut"	1	0.428571428571	0.739130434783	;	"East"		0.201612903226	0.276315789474	0.23	;	"North"	"Bolt"		0.7	0.189189189189	;	"North"	"Cam"	0.62962962963		0.459459459459	;	"North"	"Nut"	0.37037037037	0.3	0.351351351351	;	"North"		0.217741935484	0.131578947368	0.185	;	"South"	"Bolt"	1	0.111111111111	0.428571428571	;	"South"	"Nut"		0.888888888889	0.571428571429	;	"South"		0.201612903226	0.592105263158	0.35	;	"West"	"Bolt"	0.36170212766		0.36170212766	;	"West"	"Cam"	0.63829787234		0.63829787234	;	"West"		0.379032258065		0.235	;	"Grand Total"		1	1	1
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,SUM,,,-2,0)	""	2023	2024	;	"East"	25	21	;	"North"	27	10	;	"South"	25	45	;	"West"	47		;	"Total"	124	76
+GROUPBY({"b";"h";"i";"t";"c";"a";"k";"j";"r";"p";"n";"g";"m";"f";"l";"q";"o";"s";"e";"d"},{3;2;2;3;2;1;3;3;1;2;2;1;2;3;1;3;3;3;3;1},SUM,,0,-2,,1)	"b"	3	;	"e"	3	;	"f"	3	;	"j"	3	;	"k"	3	;	"o"	3	;	"q"	3	;	"s"	3	;	"t"	3	;	"c"	2	;	"h"	2	;	"i"	2	;	"m"	2	;	"n"	2	;	"p"	2	;	"a"	1	;	"d"	1	;	"g"	1	;	"l"	1	;	"r"	1
+GROUPBY({"c";"a";"e";"i";"d";"f";"b";"h";"g"},{1;1;2;2;1;1;1;2;2},SUM,,0,2,,1)	"a"	1	;	"b"	1	;	"c"	1	;	"d"	1	;	"f"	1	;	"e"	2	;	"g"	2	;	"h"	2	;	"i"	2
+GROUPBY({"d","v";"a","w";"a","x";"e","u";"d","u";"e","x";"f","z";"b","w"},{2;2;2;2;1;2;1;1},SUM,,0,-3,,1)	"a"	"w"	2	;	"e"	"u"	2	;	"a"	"x"	2	;	"d"	"v"	2	;	"e"	"x"	2	;	"b"	"w"	1	;	"d"	"u"	1	;	"f"	"z"	1
+GROUPBY({"d","x";"a","y";"b","x";"c","y"},{5;5;5;5},SUM,,0,3,,1)	"a"	"y"	5	;	"b"	"x"	5	;	"c"	"y"	5	;	"d"	"x"	5
+GROUPBY({"c","y";"d","y";"e","w";"f","x";"c","v";"f","z";"d","v";"c","x";"d","u";"d","x";"f","u";"b","w";"f","y";"e","v"},{1;1;1;1;2;1;2;2;2;3;1;2;1;3},SUM,,0,3,,1)	"f"	"u"	1	;	"e"	"w"	1	;	"f"	"x"	1	;	"c"	"y"	1	;	"f"	"y"	1	;	"d"	"y"	1	;	"f"	"z"	1	;	"b"	"w"	2	;	"c"	"v"	2	;	"d"	"u"	2	;	"c"	"x"	2	;	"d"	"v"	2	;	"e"	"v"	3	;	"d"	"x"	3
+GROUPBY(D!A1:A13,D!D1:E13,SUM,,0,{2,3})	#VALUE!
+GROUPBY({"e","z";"a","u";"d","v";"b","w";"c","u";"d","z";"c","y"},{1;2;1;3;3;2;2},SUM,,0,3,,1)	"d"	"v"	1	;	"e"	"z"	1	;	"a"	"u"	2	;	"c"	"y"	2	;	"d"	"z"	2	;	"b"	"w"	3	;	"c"	"u"	3
+GROUPBY(D!A2:A13,D!D2:D13,SUM,,,,"x")	#VALUE!
+PIVOTBY(D!A2:A13,HSTACK(D!C2:C13,D!B2:B13),D!D2:D13,SUM,3)	""	"2023; Nut"							;		2023	2023	2023	2024	2024	2024	"Total"	;		"Bolt"	"Cam"	"Nut"	"Bolt"	"Cam"	"Nut"		;	"North"	10	10	10	10	10	10	10	;	"East"			25		12	9	46	;	"North"		17		7		3	27	;	"South"	25			5		40	70	;	"West"	17	30					47	;	"Total"	42	47	25	12	12	52	190
+GROUPBY({"d","y";"a","y";"b","x";"c","x";"e","x";"e","z"},{5;5;5;5;7;7},SUM,,0,3,,1)	"a"	"y"	5	;	"b"	"x"	5	;	"c"	"x"	5	;	"d"	"y"	5	;	"e"	"x"	7	;	"e"	"z"	7
+GROUPBY(,{1;2},HSTACK(SUM,MAX))	"SUM"	"MAX"	;	3	2
+GROUPBY(D!A2:A13,D!D2:D13,LAMBDA(x,IF(SUM(x)>46,"",SUM(x))),,,2)	"North"	37	;	"East"	46	;	"South"		;	"West"		;	"Total"	
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:E13,SUM,,,-2)	""	2023	2023	2024	2024	"Total"	"Total"	;	"South"	25	2	45	15			;	"West"	47	17					;	"East"	25	4	21	19			;	"North"	27	12	10	9			;	"Total"	124	35	76	43		
+GROUPBY({"i";"o";"b";"n";"m";"l";"c";"p";"a";"g";"k";"e";"f";"j";"h";"d"},{1;1;2;1;1;2;2;2;1;1;1;2;1;1;1;1},SUM,,0,-2,,1)	"b"	2	;	"c"	2	;	"e"	2	;	"l"	2	;	"p"	2	;	"a"	1	;	"d"	1	;	"f"	1	;	"g"	1	;	"h"	1	;	"i"	1	;	"j"	1	;	"k"	1	;	"m"	1	;	"n"	1	;	"o"	1
+GROUPBY(VSTACK("k","a","b"),D!F1:F3,COUNTA)	#VALUE!
+PIVOTBY(,,{1;2},SUM,,,1)	#VALUE!
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,HSTACK(SUM,COUNT),,,3)	""	2023	2023	2024	2024	"Total"	"Total"	;		"SUM"	"COUNT"	"SUM"	"COUNT"	"SUM"	"COUNT"	;	"West"	47	2			47	2	;	"East"	25	1	21	2	46	3	;	"South"	25	1	45	2	70	3	;	"North"	27	2	10	2	37	4	;	"Total"	124	6	76	6	200	12
+GROUPBY(D!F2:F13,D!D2:D13,SUM)	"a"	65	;	"b"	36	;	"c"	12	;	0	87	;	"Total"	200
+GROUPBY(,{1;2;3},SUM,2)	"Value 1"	;	6
+GROUPBY(,{1;2},HSTACK(SUM,MAX),2)	"SUM"	"MAX"	;	"Value 1"	"Value 1"	;	3	2
+GROUPBY({"e";"d";"f";"b";"a";"h";"i";"c";"g"},{3;2;3;2;2;1;1;1;1},SUM,,0,-2)	"e"	3	;	"f"	3	;	"a"	2	;	"b"	2	;	"d"	2	;	"c"	1	;	"g"	1	;	"h"	1	;	"i"	1
+GROUPBY(D!A1:A13,D!D1:D13,SUM,3,,,D!D1:D13="q")	#VALUE!
+GROUPBY(D!A2:B13,D!D2:D13,SUM,,,{1;-2})	"East"	"Nut"	34	;	"East"	"Cam"	12	;	"North"	"Nut"	13	;	"North"	"Cam"	17	;	"North"	"Bolt"	7	;	"South"	"Nut"	40	;	"South"	"Bolt"	30	;	"West"	"Cam"	30	;	"West"	"Bolt"	17	;	"Total"		200
+GROUPBY({"b","w";"c","v";"c","x";"d","u";"d","w";"c","y";"e","v";"b","z";"a","z"},{2;2;1;1;2;2;2;1;1},SUM,,0,-3,,1)	"b"	"w"	2	;	"c"	"v"	2	;	"e"	"v"	2	;	"d"	"w"	2	;	"c"	"y"	2	;	"a"	"z"	1	;	"d"	"u"	1	;	"b"	"z"	1	;	"c"	"x"	1
+GROUPBY({"a";"b";"c"},{1;2;3},ROWS)	"a"	1	;	"b"	1	;	"c"	1	;	"Total"	3
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:E13,SUM,,,,-1)	""	"Total"	"Total"	2023	2023	2024	2024	;	"East"			25	4	21	19	;	"North"			27	12	10	9	;	"South"			25	2	45	15	;	"West"			47	17			;	"Total"			124	35	76	43
+GROUPBY({"c","w";"d","u";"f","w";"a","w";"c","z";"f","u";"b","w"},{2;2;1;2;2;1;2},SUM,,0,-3,,1)	"a"	"w"	2	;	"b"	"w"	2	;	"c"	"w"	2	;	"d"	"u"	2	;	"c"	"z"	2	;	"f"	"u"	1	;	"f"	"w"	1
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,{1,-1})	#VALUE!
+GROUPBY({"f";"e";"g";"d";"a";"c";"b"},{1;1;1;2;2;1;1},SUM,,0,-2)	"a"	2	;	"d"	2	;	"b"	1	;	"c"	1	;	"e"	1	;	"f"	1	;	"g"	1
+GROUPBY(D!A1:C13,D!D1:D13,SUM,,3)	"East"	"Cam"	2024	12	;	"East"	"Cam"		12	;	"East"	"Nut"	2023	25	;	"East"	"Nut"	2024	9	;	"East"	"Nut"		34	;	"East"			46	;	"North"	"Bolt"	2024	7	;	"North"	"Bolt"		7	;	"North"	"Cam"	2023	17	;	"North"	"Cam"		17	;	"North"	"Nut"	2023	10	;	"North"	"Nut"	2024	3	;	"North"	"Nut"		13	;	"North"			37	;	"South"	"Bolt"	2023	25	;	"South"	"Bolt"	2024	5	;	"South"	"Bolt"		30	;	"South"	"Nut"	2024	40	;	"South"	"Nut"		40	;	"South"			70	;	"West"	"Bolt"	2023	17	;	"West"	"Bolt"		17	;	"West"	"Cam"	2023	30	;	"West"	"Cam"		30	;	"West"			47	;	"Grand Total"			200
+PIVOTBY(D!A2:A13,D!B2:C13,D!D2:D13,PERCENTOF,,0,,0,,,3)	""	"Bolt"	"Bolt"	"Cam"	"Cam"	"Nut"	"Nut"	;		2023	2024	2023	2024	2023	2024	;	"East"				1	0.735294117647	0.264705882353	;	"North"		1	1		0.769230769231	0.230769230769	;	"South"	0.833333333333	0.166666666667				1	;	"West"	1		1			
+GROUPBY({"c","y";"e","z";"c","u";"c","w";"d","y";"c","x";"a","y";"e","x";"b","u";"d","w";"e","u";"b","v";"a","v";"b","z";"a","z";"c","z";"b","x";"d","v";"b","y";"f","x";"b","w";"e","v";"f","z";"f","v";"e","y"},{1;1;2;2;1;2;1;2;1;1;1;2;1;1;1;1;1;1;2;1;1;2;2;2;2},SUM,,0,-3,,1)	"c"	"u"	2	;	"f"	"v"	2	;	"b"	"v"	2	;	"c"	"w"	2	;	"e"	"v"	2	;	"c"	"x"	2	;	"e"	"x"	2	;	"f"	"z"	2	;	"e"	"y"	2	;	"b"	"y"	2	;	"a"	"v"	1	;	"b"	"u"	1	;	"d"	"v"	1	;	"e"	"u"	1	;	"a"	"y"	1	;	"d"	"w"	1	;	"f"	"x"	1	;	"a"	"z"	1	;	"b"	"w"	1	;	"d"	"y"	1	;	"b"	"x"	1	;	"c"	"y"	1	;	"c"	"z"	1	;	"e"	"z"	1	;	"b"	"z"	1
+GROUPBY({"t";"s";"y";"g";"x";"k";"e";"m";"j";"l";"i";"n";"a";"w";"q";"f";"z";"r";"p";"v";"h";"u";"d";"o";"b";"c"},{1;2;1;2;2;1;1;2;1;2;1;1;1;1;2;2;2;1;1;1;2;2;2;1;1;1},SUM,,0,2,,1)	"a"	1	;	"b"	1	;	"c"	1	;	"e"	1	;	"i"	1	;	"j"	1	;	"k"	1	;	"n"	1	;	"o"	1	;	"p"	1	;	"r"	1	;	"t"	1	;	"v"	1	;	"w"	1	;	"y"	1	;	"d"	2	;	"f"	2	;	"g"	2	;	"h"	2	;	"l"	2	;	"m"	2	;	"q"	2	;	"s"	2	;	"u"	2	;	"x"	2	;	"z"	2
+GROUPBY({"l";"a";"o";"g";"d";"e";"t";"h";"k";"q";"s";"c";"m";"f";"p";"j";"n";"r";"i";"b"},{1;2;2;2;1;2;1;2;2;2;1;2;2;2;2;1;2;1;1;2},SUM,,0,-2)	"a"	2	;	"b"	2	;	"c"	2	;	"e"	2	;	"f"	2	;	"g"	2	;	"h"	2	;	"k"	2	;	"m"	2	;	"n"	2	;	"o"	2	;	"p"	2	;	"q"	2	;	"d"	1	;	"i"	1	;	"j"	1	;	"l"	1	;	"r"	1	;	"s"	1	;	"t"	1
+GROUPBY({"d","x";"a","y";"b","x";"c","y"},{5;5;5;5},SUM,,0,-3,,1)	"a"	"y"	5	;	"b"	"x"	5	;	"c"	"y"	5	;	"d"	"x"	5
+GROUPBY({"a";"b";"a"},,COUNTA)	"a"	;	"b"	;	"Total"
+GROUPBY(HSTACK(D!D2:D13>10,D!A2:A13),D!D2:D13,SUM,,,3)	false	"South"	5	;	false	"East"	9	;	false	"North"	20	;	false		34	;	true	"North"	17	;	true	"East"	37	;	true	"West"	47	;	true	"South"	65	;	true		166	;	"Grand Total"		200
+GROUPBY(D!A2:A13,D!D2:D13>10,SUM)	"East"	0	;	"North"	0	;	"South"	0	;	"West"	0	;	"Total"	0
+GROUPBY({"d","v";"a","w";"a","x";"e","u";"d","u";"e","x";"f","z";"b","w"},{2;2;2;2;1;2;1;1},SUM,,0,3)	"b"	"w"	1	;	"f"	"z"	1	;	"d"	"u"	1	;	"d"	"v"	2	;	"a"	"w"	2	;	"a"	"x"	2	;	"e"	"u"	2	;	"e"	"x"	2
+GROUPBY(D!A2:A13,D!D2:E13,HSTACK(LAMBDA(x,SUM(x)),MAX))	""	"CUSTOM"	"MAX"	;	"East"	46	12	;	"North"	37	11	;	"South"	70	10	;	"West"	47	9	;	"Total"	200	12
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,,,,1)	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"North"	"Bolt"	7	;	"North"	"Cam"	17	;	"North"	"Nut"	13	;	"South"	"Bolt"	30	;	"South"	"Nut"	40	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"Total"		200
+GROUPBY(D!G2:G13,D!D2:D13,SUM,,,-1)	#N/A	25	;	#DIV/0!	40	;	12	9	;	11	17	;	10	5	;	9	30	;	8	17	;	7	12	;	6	3	;	3	7	;	2	25	;	1	10	;	"Total"	200
+GROUPBY({"g";"j";"h";"k";"b";"d";"f";"i";"c";"l";"a";"e"},{3;1;3;3;1;3;2;1;1;2;2;3},SUM,,0,-2)	"d"	3	;	"e"	3	;	"g"	3	;	"h"	3	;	"k"	3	;	"a"	2	;	"f"	2	;	"l"	2	;	"b"	1	;	"c"	1	;	"i"	1	;	"j"	1
+GROUPBY({"a";"b";"c"},{1;2;3},ABS)	"a"	#VALUE!	;	"b"	#VALUE!	;	"c"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(HSTACK(SUM,MAX),HSTACK(1,TRUE)))	""	1	true	;	"East"	46	25	;	"North"	37	17	;	"South"	70	40	;	"West"	47	30	;	"Total"	200	40
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,SUM,3)	""	"2023"			;		2023	2024	"Total"	;	"North"	10	10	10	;	"East"	25	21	46	;	"North"	17	10	27	;	"South"	25	45	70	;	"West"	47		47	;	"Total"	114	76	190
+GROUPBY({"a";"c";"g";"h";"j";"d";"e";"i";"b";"f"},{1;2;2;1;1;1;2;2;2;2},SUM,,0,2)	"a"	1	;	"d"	1	;	"h"	1	;	"j"	1	;	"b"	2	;	"c"	2	;	"e"	2	;	"f"	2	;	"g"	2	;	"i"	2
+PIVOTBY(D!B2:B13,HSTACK(D!A2:A13,D!C2:C13),D!D2:D13,SUM,,,,2,3)	""	"North"	"North"	"North"	"East"	"East"	"East"	"West"	"West"	"South"	"South"	"South"	"Grand Total"	;		2024	2023		2024	2023		2023		2023	2024			;	"Bolt"	7		7				17	17	25	5	30	54	;	"Cam"		17	17	12		12	30	30				59	;	"Nut"	3	10	13	9	25	34				40	40	87	;	"Total"	10	27	37	21	25	46	47	47	25	45	70	200
+GROUPBY({"l";"a";"o";"g";"d";"e";"t";"h";"k";"q";"s";"c";"m";"f";"p";"j";"n";"r";"i";"b"},{1;2;2;2;1;2;1;2;2;2;1;2;2;2;2;1;2;1;1;2},SUM,,0,2,,1)	"d"	1	;	"i"	1	;	"j"	1	;	"l"	1	;	"r"	1	;	"s"	1	;	"t"	1	;	"a"	2	;	"b"	2	;	"c"	2	;	"e"	2	;	"f"	2	;	"g"	2	;	"h"	2	;	"k"	2	;	"m"	2	;	"n"	2	;	"o"	2	;	"p"	2	;	"q"	2
+PIVOTBY(,D!A2:A13,D!D2:D13,SUM,,,,0,3)	#VALUE!
+PIVOTBY({"a";"b"},{"x",1;"y",2},{1,2;3,4},VSTACK(SUM,MAX),,,,2)	""		"x"	"x"	"y"	"y"	"Grand Total"	;			1		2			;	"a"	"SUM"	1	1			1	;	"a"	"MAX"	2	2			2	;	"b"	"SUM"			3	3	3	;	"b"	"MAX"			4	4	4	;	"Total"	"SUM"	1	1	3	3	4	;	"Total"	"MAX"	2	2	4	4	4
+PIVOTBY(D!A1:A13,D!C1:C13,D!D1:D13,HSTACK(SUM,COUNT),3)	""	"Year"						;		2023	2023	2024	2024	"Total"	"Total"	;		"SUM"	"COUNT"	"SUM"	"COUNT"	"SUM"	"COUNT"	;	"Reg"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	;	"East"	25	1	21	2	46	3	;	"North"	27	2	10	2	37	4	;	"South"	25	1	45	2	70	3	;	"West"	47	2			47	2	;	"Total"	124	6	76	6	200	12
+GROUPBY(,{1,2;2,3},SUM,2)	"Value 1"	"Value 2"	;	3	5
+PIVOTBY({1;2},,{3;4},SUM,,,,,1)	#VALUE!
+GROUPBY({"h";"y";"q";"g";"c";"ab";"s";"fb";"l";"t";"d";"db";"j";"gb";"p";"n";"z";"b";"cb";"m";"v";"bb";"eb";"k";"a";"f";"o";"w";"x";"r";"i";"u";"e"},{2;2;2;2;1;2;1;2;2;2;1;2;1;2;2;2;2;2;1;2;2;2;2;1;1;1;2;1;2;2;2;2;2},SUM,,0,2,,1)	"a"	1	;	"c"	1	;	"cb"	1	;	"d"	1	;	"f"	1	;	"j"	1	;	"k"	1	;	"s"	1	;	"w"	1	;	"ab"	2	;	"b"	2	;	"bb"	2	;	"db"	2	;	"e"	2	;	"eb"	2	;	"fb"	2	;	"g"	2	;	"gb"	2	;	"h"	2	;	"i"	2	;	"l"	2	;	"m"	2	;	"n"	2	;	"o"	2	;	"p"	2	;	"q"	2	;	"r"	2	;	"t"	2	;	"u"	2	;	"v"	2	;	"x"	2	;	"y"	2	;	"z"	2
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,1,3)	"North"	"Bolt"	7	;	"North"	"Nut"	13	;	"North"	"Cam"	17	;	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"South"	"Bolt"	30	;	"South"	"Nut"	40	;	"Total"		200
+PIVOTBY(D!B2:B13,HSTACK(D!A2:A13,D!C2:C13),D!D2:D13,PERCENTOF,,,,,-3)	""	"East"	"East"	"East"	"North"	"North"	"North"	"South"	"South"	"South"	"West"	"West"	"Grand Total"	;		2023	2024		2023	2024		2023	2024		2023			;	"Bolt"					0.7	0.189189189189	1	0.111111111111	0.428571428571	0.36170212766	0.36170212766	0.27	;	"Cam"		0.571428571429	0.260869565217	0.62962962963		0.459459459459				0.63829787234	0.63829787234	0.295	;	"Nut"	1	0.428571428571	0.739130434783	0.37037037037	0.3	0.351351351351		0.888888888889	0.571428571429			0.435	;	"Total"	1	1	1	1	1	1	1	1	1	1	1	1
+GROUPBY({"b","z";"b","y";"a","y";"d","x";"c","u";"e","w";"e","x";"a","v"},{3;1;1;2;1;3;1;2},SUM,,0,-3)	"b"	"z"	3	;	"b"	"y"	1	;	"e"	"w"	3	;	"e"	"x"	1	;	"a"	"v"	2	;	"a"	"y"	1	;	"d"	"x"	2	;	"c"	"u"	1
+GROUPBY(D!A2:A13,D!D2:D13,LAMBDA(x,x))	"East"	#VALUE!	;	"North"	#VALUE!	;	"South"	#VALUE!	;	"West"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY({"b","w";"c","v";"c","x";"d","u";"d","w";"c","y";"e","v";"b","z";"a","z"},{2;2;1;1;2;2;2;1;1},SUM,,0,3,,1)	"a"	"z"	1	;	"d"	"u"	1	;	"b"	"z"	1	;	"c"	"x"	1	;	"b"	"w"	2	;	"c"	"v"	2	;	"e"	"v"	2	;	"d"	"w"	2	;	"c"	"y"	2
+GROUPBY({"h";"n";"a";"e";"q";"c";"o";"d";"b";"i";"m";"p";"f";"k";"j";"g";"l"},{1;1;2;2;2;1;2;2;1;1;2;2;2;2;1;2;1},SUM,,0,2)	"b"	1	;	"c"	1	;	"h"	1	;	"i"	1	;	"j"	1	;	"l"	1	;	"n"	1	;	"a"	2	;	"d"	2	;	"e"	2	;	"f"	2	;	"g"	2	;	"k"	2	;	"m"	2	;	"o"	2	;	"p"	2	;	"q"	2
+GROUPBY(HSTACK(D!B2:B13,D!H2:H13),D!D2:D13,SUM,,2)	"Bolt"	"AB"	25	;	"Bolt"	"cd"	7	;	"Bolt"	"Ef"	17	;	"Bolt"	"GH"	5	;	"Bolt"		54	;	"Cam"	"ab"	17	;	"Cam"	"ef"	12	;	"Cam"	"gh"	30	;	"Cam"		59	;	"Nut"	"ab"	38	;	"Nut"	"CD"	49	;	"Nut"		87	;	"Grand Total"		200
+PIVOTBY({1;2;3},{"a";"b";"c"},{1,9;2,8;3,7},SUM,,,,0,-2)	""	"c"	"c"	"b"	"b"	"a"	"a"	;	1					1	9	;	2			2	8			;	3	3	7					;	"Total"	3	7	2	8	1	9
+GROUPBY(D!A1:A13,D!D1:D13,SUM,3)	"Reg"	"Sales"	;	"East"	46	;	"North"	37	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY({"e","z";"a","u";"d","v";"b","w";"c","u";"d","z";"c","y"},{1;2;1;3;3;2;2},SUM,,0,-3)	"c"	"u"	3	;	"c"	"y"	2	;	"b"	"w"	3	;	"d"	"z"	2	;	"d"	"v"	1	;	"a"	"u"	2	;	"e"	"z"	1
+PIVOTBY(D!A2:B13,D!C2:C13,D!D2:D13,SUM,,,-3,0)	""		2023	2024	;	"East"	"Cam"		12	;	"East"	"Nut"	25	9	;	"East"		25	21	;	"North"	"Bolt"		7	;	"North"	"Cam"	17		;	"North"	"Nut"	10	3	;	"North"		27	10	;	"South"	"Bolt"	25	5	;	"South"	"Nut"		40	;	"South"		25	45	;	"West"	"Bolt"	17		;	"West"	"Cam"	30		;	"West"		47		;	"Grand Total"		124	76
+GROUPBY({"m";"d";"l";"g";"k";"q";"h";"o";"c";"j";"a";"p";"f";"n";"i";"b";"e"},{1;3;2;2;3;3;1;1;2;2;1;1;2;3;3;2;1},SUM,,0,2,,1)	"a"	1	;	"e"	1	;	"h"	1	;	"m"	1	;	"o"	1	;	"p"	1	;	"b"	2	;	"c"	2	;	"f"	2	;	"g"	2	;	"j"	2	;	"l"	2	;	"d"	3	;	"i"	3	;	"k"	3	;	"n"	3	;	"q"	3
+GROUPBY({"d";"l";"f";"n";"m";"h";"o";"c";"k";"j";"e";"g";"a";"b";"p";"i"},{3;1;2;3;1;3;2;1;3;2;1;2;3;1;1;1},SUM,,0,2,,1)	"b"	1	;	"c"	1	;	"e"	1	;	"i"	1	;	"l"	1	;	"m"	1	;	"p"	1	;	"f"	2	;	"g"	2	;	"j"	2	;	"o"	2	;	"a"	3	;	"d"	3	;	"h"	3	;	"k"	3	;	"n"	3
+PIVOTBY({1;2},,{3;4},HSTACK(SUM,MAX),2)	""	"SUM"	"MAX"	;	"Row Field 1"	"Value 1"	"Value 1"	;	1	3	3	;	2	4	4	;	"Total"	7	4
+GROUPBY({"d","v";"a","w";"a","x";"e","u";"d","u";"e","x";"f","z";"b","w"},{2;2;2;2;1;2;1;1},SUM,,0,-3)	"a"	"w"	2	;	"a"	"x"	2	;	"e"	"u"	2	;	"e"	"x"	2	;	"d"	"v"	2	;	"d"	"u"	1	;	"b"	"w"	1	;	"f"	"z"	1
+GROUPBY({"d";"a";"b";"c";"a"},{5;5;5;5;0},SUM,,0,2,,1)	"a"	5	;	"b"	5	;	"c"	5	;	"d"	5
+GROUPBY({"b";"a";"f";"g";"e";"d";"h";"c"},{2;1;1;1;2;1;1;2},SUM,,0,-2)	"b"	2	;	"c"	2	;	"e"	2	;	"a"	1	;	"d"	1	;	"f"	1	;	"g"	1	;	"h"	1
+PIVOTBY(D!B2:B13,D!A2:C13,D!D2:D13,SUM,,,,1,4)	""	"East"	"East"	"East"	"North"	"North"	"North"	"North"	"South"	"South"	"South"	"West"	"West"	"Total"	;		"Cam"	"Nut"	"Nut"	"Bolt"	"Cam"	"Nut"	"Nut"	"Bolt"	"Bolt"	"Nut"	"Bolt"	"Cam"		;		2024	2024	2023	2024	2023	2024	2023	2024	2023	2024	2023	2023		;	"Bolt"				7				5	25		17		54	;	"Cam"	12				17							30	59	;	"Nut"		9	25			3	10			40			87	;	"Total"	12	9	25	7	17	3	10	5	25	40	17	30	200
+GROUPBY(D!A3:A13,D!F3:F13,COUNTA)	"East"	3	;	"North"	3	;	"South"	3	;	"West"	2	;	"Total"	11
+PIVOTBY(D!B2:B13,HSTACK(D!A2:A13,D!C2:C13),D!D2:D13,SUM,,,,1,-3)	""	"East"	"East"	"North"	"North"	"South"	"South"	"West"	"Total"	;		2023	2024	2023	2024	2024	2023	2023		;	"Bolt"				7	5	25	17	54	;	"Cam"		12	17				30	59	;	"Nut"	25	9	10	3	40			87	;	"Total"	25	21	27	10	45	25	47	200
+GROUPBY(D!A1:B13,D!D1:D13,SUM)	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"North"	"Bolt"	7	;	"North"	"Cam"	17	;	"North"	"Nut"	13	;	"South"	"Bolt"	30	;	"South"	"Nut"	40	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"Total"		200
+GROUPBY({"g";"j";"h";"k";"b";"d";"f";"i";"c";"l";"a";"e"},{3;1;3;3;1;3;2;1;1;2;2;3},SUM,,0,2,,1)	"b"	1	;	"c"	1	;	"i"	1	;	"j"	1	;	"a"	2	;	"f"	2	;	"l"	2	;	"d"	3	;	"e"	3	;	"g"	3	;	"h"	3	;	"k"	3
+GROUPBY({"g";"j";"h";"k";"b";"d";"f";"i";"c";"l";"a";"e"},{3;1;3;3;1;3;2;1;1;2;2;3},SUM,,0,-2,,1)	"d"	3	;	"e"	3	;	"g"	3	;	"h"	3	;	"k"	3	;	"a"	2	;	"f"	2	;	"l"	2	;	"b"	1	;	"c"	1	;	"i"	1	;	"j"	1
+GROUPBY({"a","x",1;"a","x",2;"a","y",1;"b","x",1;"b","z",2;"b","z",1;"c","w",3},{1;1;1;1;1;1;1},SUM,0,0,4,,1)	"a"	"x"	1	1	;	"a"	"y"	1	1	;	"b"	"x"	1	1	;	"b"	"z"	1	1	;	"c"	"w"	3	1	;	"a"	"x"	2	1	;	"b"	"z"	2	1
+GROUPBY({"c","y";"e","z";"c","u";"c","w";"d","y";"c","x";"a","y";"e","x";"b","u";"d","w";"e","u";"b","v";"a","v";"b","z";"a","z";"c","z";"b","x";"d","v";"b","y";"f","x";"b","w";"e","v";"f","z";"f","v";"e","y"},{1;1;2;2;1;2;1;2;1;1;1;2;1;1;1;1;1;1;2;1;1;2;2;2;2},SUM,,0,3,,1)	"a"	"v"	1	;	"b"	"u"	1	;	"d"	"v"	1	;	"e"	"u"	1	;	"a"	"y"	1	;	"d"	"w"	1	;	"f"	"x"	1	;	"a"	"z"	1	;	"b"	"w"	1	;	"d"	"y"	1	;	"b"	"x"	1	;	"c"	"y"	1	;	"c"	"z"	1	;	"e"	"z"	1	;	"b"	"z"	1	;	"c"	"u"	2	;	"f"	"v"	2	;	"b"	"v"	2	;	"c"	"w"	2	;	"e"	"v"	2	;	"c"	"x"	2	;	"e"	"x"	2	;	"f"	"z"	2	;	"e"	"y"	2	;	"b"	"y"	2
+PIVOTBY(,D!A2:A13,D!D2:D13,VSTACK(SUM,COUNT))	""	"East"	"North"	"South"	"West"	"Total"	;	"SUM"	46	37	70	47	200	;	"COUNT"	3	4	3	2	12
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,UNIQUE(x)))	"a"	#VALUE!	;	"b"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY({"g";"m";"b";"v";"a";"t";"f";"n";"r";"j";"h";"u";"q";"w";"z";"d";"e";"s";"i";"p";"y";"c";"k";"l";"o";"x"},{3;2;3;1;1;2;3;1;3;2;2;1;1;2;1;3;1;2;3;1;1;2;3;3;2;2},SUM,,0,2)	"a"	1	;	"e"	1	;	"n"	1	;	"p"	1	;	"q"	1	;	"u"	1	;	"v"	1	;	"y"	1	;	"z"	1	;	"c"	2	;	"h"	2	;	"j"	2	;	"m"	2	;	"o"	2	;	"s"	2	;	"t"	2	;	"w"	2	;	"x"	2	;	"b"	3	;	"d"	3	;	"f"	3	;	"g"	3	;	"i"	3	;	"k"	3	;	"l"	3	;	"r"	3
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,2,{1,-3})	#VALUE!
+GROUPBY(D!A2:A13,HSTACK(D!D2:E13,D!J2:J13),VSTACK(HSTACK(SUM,MAX,COUNT),HSTACK("s","m","c")))	""	"s"	"m"	"c"	;	"East"	46	12	3	;	"North"	37	11	4	;	"South"	70	10	3	;	"West"	47	9	2	;	"Total"	200	12	12
+GROUPBY({"a","x";"b","y";"a","z"},,SUM)	"a"	"x"	;	"a"	"z"	;	"b"	"y"	;	"Total"	
+GROUPBY(D!A2:A13,D!F2:F13,COUNTA,1)	"East"	3	;	"North"	3	;	"South"	3	;	"West"	2	;	"Total"	11
+GROUPBY({"f","z";"b","y";"e","x";"c","y";"e","y";"c","u";"d","z";"b","z";"a","z";"c","w";"c","v";"b","v";"a","u"},{2;1;1;1;2;2;2;2;2;2;2;1;2},SUM,,0,3,,1)	"b"	"v"	1	;	"e"	"x"	1	;	"b"	"y"	1	;	"c"	"y"	1	;	"a"	"u"	2	;	"c"	"u"	2	;	"d"	"z"	2	;	"f"	"z"	2	;	"a"	"z"	2	;	"c"	"v"	2	;	"e"	"y"	2	;	"b"	"z"	2	;	"c"	"w"	2
+GROUPBY({"b";"h";"i";"t";"c";"a";"k";"j";"r";"p";"n";"g";"m";"f";"l";"q";"o";"s";"e";"d"},{3;2;2;3;2;1;3;3;1;2;2;1;2;3;1;3;3;3;3;1},SUM,,0,2)	"a"	1	;	"d"	1	;	"g"	1	;	"l"	1	;	"r"	1	;	"c"	2	;	"h"	2	;	"i"	2	;	"m"	2	;	"n"	2	;	"p"	2	;	"b"	3	;	"e"	3	;	"f"	3	;	"j"	3	;	"k"	3	;	"o"	3	;	"q"	3	;	"s"	3	;	"t"	3
+GROUPBY(D!A2:A13,D!F2:F13,SUM,0)	"East"	0	;	"North"	0	;	"South"	0	;	"West"	0	;	"Total"	0
+GROUPBY(D!G2:G13,D!D2:D13,SUM)	1	10	;	2	25	;	3	7	;	6	3	;	7	12	;	8	17	;	9	30	;	10	5	;	11	17	;	12	9	;	#DIV/0!	40	;	#N/A	25	;	"Total"	200
+GROUPBY({"f","z";"b","y";"e","x";"c","y";"e","y";"c","u";"d","z";"b","z";"a","z";"c","w";"c","v";"b","v";"a","u"},{2;1;1;1;2;2;2;2;2;2;2;1;2},SUM,,0,-3)	"c"	"u"	2	;	"c"	"v"	2	;	"c"	"w"	2	;	"c"	"y"	1	;	"a"	"u"	2	;	"a"	"z"	2	;	"b"	"z"	2	;	"b"	"v"	1	;	"b"	"y"	1	;	"e"	"y"	2	;	"e"	"x"	1	;	"d"	"z"	2	;	"f"	"z"	2
+BYROW({1;2},LAMBDA(x,[y],IF(ISOMITTED(y),5,6)))	5	;	5
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,-4)	#VALUE!
+GROUPBY(D!A2:B13,D!D2:D13,VSTACK(SUM,COUNT),,2)	"East"	"Cam"	"SUM"	12	;	"East"	"Cam"	"COUNT"	1	;	"East"	"Nut"	"SUM"	34	;	"East"	"Nut"	"COUNT"	2	;	"East"		"SUM"	46	;	"East"		"COUNT"	3	;	"North"	"Bolt"	"SUM"	7	;	"North"	"Bolt"	"COUNT"	1	;	"North"	"Cam"	"SUM"	17	;	"North"	"Cam"	"COUNT"	1	;	"North"	"Nut"	"SUM"	13	;	"North"	"Nut"	"COUNT"	2	;	"North"		"SUM"	37	;	"North"		"COUNT"	4	;	"South"	"Bolt"	"SUM"	30	;	"South"	"Bolt"	"COUNT"	2	;	"South"	"Nut"	"SUM"	40	;	"South"	"Nut"	"COUNT"	1	;	"South"		"SUM"	70	;	"South"		"COUNT"	3	;	"West"	"Bolt"	"SUM"	17	;	"West"	"Bolt"	"COUNT"	1	;	"West"	"Cam"	"SUM"	30	;	"West"	"Cam"	"COUNT"	1	;	"West"		"SUM"	47	;	"West"		"COUNT"	2	;	"Grand Total"		"SUM"	200	;	"Grand Total"		"COUNT"	12
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(COUNT,SUM),,,2)	"West"	"COUNT"	2	;	"West"	"SUM"	47	;	"East"	"COUNT"	3	;	"East"	"SUM"	46	;	"South"	"COUNT"	3	;	"South"	"SUM"	70	;	"North"	"COUNT"	4	;	"North"	"SUM"	37	;	"Total"	"COUNT"	12	;	"Total"	"SUM"	200
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,2,{-2,1})	"East"	"Nut"	34	;	"East"	"Cam"	12	;	"East"		46	;	"North"	"Nut"	13	;	"North"	"Cam"	17	;	"North"	"Bolt"	7	;	"North"		37	;	"South"	"Nut"	40	;	"South"	"Bolt"	30	;	"South"		70	;	"West"	"Cam"	30	;	"West"	"Bolt"	17	;	"West"		47	;	"Grand Total"		200
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,x))	"a"	#VALUE!	;	"b"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,,{2,1})	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"North"	"Bolt"	7	;	"North"	"Cam"	17	;	"North"	"Nut"	13	;	"South"	"Bolt"	30	;	"South"	"Nut"	40	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"Total"		200
+PIVOTBY(D!A2:B13,D!C2:C13,D!D2:D13,SUM,,-2,-3)	""		2023	2024	"Total"	;	"Grand Total"		124	76	200	;	"South"		25	45	70	;	"South"	"Nut"		40	40	;	"South"	"Bolt"	25	5	30	;	"West"		47		47	;	"West"	"Cam"	30		30	;	"West"	"Bolt"	17		17	;	"East"		25	21	46	;	"East"	"Nut"	25	9	34	;	"East"	"Cam"		12	12	;	"North"		27	10	37	;	"North"	"Cam"	17		17	;	"North"	"Nut"	10	3	13	;	"North"	"Bolt"		7	7
+GROUPBY(D!A2:B13,D!D2:D13,SUM,0,0,{1,2;-1,-2})	#VALUE!
+GROUPBY(D!A2:A13,D!F2:F13,COUNTA)	#VALUE!
+GROUPBY(D!A1:A13,D!D1:D13,SUM,3,,,D!D1:D13>20)	"Reg"	"Sales"	;	"East"	25	;	"South"	65	;	"West"	30	;	"Total"	120
+GROUPBY({"a";"b";"a"},{"x";TRUE;2},COUNTA)	"a"	1	;	"b"	1	;	"Total"	2
+PIVOTBY(,,{1;2},VSTACK(SUM,MAX),2)	""	"Value 1"	;	"SUM"	3	;	"MAX"	2
+PIVOTBY(D!A2:A13,D!B2:C13,D!D2:D13,SUM,,,,0,-3)	""	"Bolt"	"Bolt"	"Cam"	"Cam"	"Nut"	"Nut"	;		2023	2024	2023	2024	2024	2023	;	"East"				12	9	25	;	"North"		7	17		3	10	;	"South"	25	5			40		;	"West"	17		30				;	"Total"	42	12	47	12	52	35
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(SUM,COUNT))	"East"	"SUM"	46	;	"East"	"COUNT"	3	;	"North"	"SUM"	37	;	"North"	"COUNT"	4	;	"South"	"SUM"	70	;	"South"	"COUNT"	3	;	"West"	"SUM"	47	;	"West"	"COUNT"	2	;	"Total"	"SUM"	200	;	"Total"	"COUNT"	12
+GROUPBY(D!A2:C13,D!D2:D13,SUM,,0,-3)	"East"	"Cam"	2024	12	;	"East"	"Nut"	2024	9	;	"East"	"Nut"	2023	25	;	"North"	"Bolt"	2024	7	;	"North"	"Cam"	2023	17	;	"North"	"Nut"	2024	3	;	"North"	"Nut"	2023	10	;	"South"	"Bolt"	2024	5	;	"South"	"Bolt"	2023	25	;	"South"	"Nut"	2024	40	;	"West"	"Bolt"	2023	17	;	"West"	"Cam"	2023	30
+GROUPBY(D!A2:A13,D!D2:D13,SUM,-1)	#VALUE!
+GROUPBY({"a";"b";"a"},,SUM)	"a"	;	"b"	;	"Total"
+GROUPBY(D!A2:A5,VSTACK("v",1,"",3),SUM)	#VALUE!
+PIVOTBY(,{1;2},{3;4},HSTACK(SUM,MAX),2)	"Column Field 1"						;	1	1	2	2	"Total"	"Total"	;	"SUM"	"MAX"	"SUM"	"MAX"	"SUM"	"MAX"	;	"Value 1"	"Value 1"	"Value 1"	"Value 1"	"Value 1"	"Value 1"	;	3	3	4	4	7	4
+PIVOTBY(D!A1:A13,D!C1:C13,D!D1:E13,HSTACK(SUM,MAX),3)	""	"Year"						;		2023	2023	2024	2024	"Total"	"Total"	;		"SUM"	"MAX"	"SUM"	"MAX"	"SUM"	"MAX"	;	"Reg"	"Sales"	"Units"	"Sales"	"Units"	"Sales"	"Units"	;	"East"	25	4	21	12	46	12	;	"North"	27	11	10	6	37	11	;	"South"	25	2	45	10	70	10	;	"West"	47	9			47	9	;	"Total"	124	11	76	12	200	12
+PIVOTBY(D!A2:A13,D!A2:C13,D!D2:D13,SUM,,,,3)	""	"East"	"East"	"East"	"East"	"East"	"East"	"North"	"North"	"North"	"North"	"North"	"North"	"North"	"North"	"South"	"South"	"South"	"South"	"South"	"South"	"West"	"West"	"West"	"West"	"West"	"Grand Total"	;		"Cam"	"Cam"	"Nut"	"Nut"	"Nut"		"Bolt"	"Bolt"	"Cam"	"Cam"	"Nut"	"Nut"	"Nut"		"Bolt"	"Bolt"	"Bolt"	"Nut"	"Nut"		"Bolt"	"Bolt"	"Cam"	"Cam"			;		2024		2023	2024			2024		2023		2023	2024			2023	2024		2024			2023		2023				;	"East"	12	12	25	9	34	46																				46	;	"North"							7	7	17	17	10	3	13	37												37	;	"South"															25	5	30	40	40	70						70	;	"West"																					17	17	30	30	47	47	;	"Total"	12	12	25	9	34	46	7	7	17	17	10	3	13	37	25	5	30	40	40	70	17	17	30	30	47	200
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,TYPE(x)))	"a"	64	;	"b"	64	;	"Total"	64
+PIVOTBY(D!A2:A13,,D!D2:D13,PERCENTOF,,,,,,,1)	"East"	1	;	"North"	1	;	"South"	1	;	"West"	1	;	"Total"	1
+GROUPBY({"f","v";"a","u";"e","v";"c","u";"b","y";"e","u";"e","x";"a","z"},{2;1;1;2;2;2;1;1},SUM,,0,-3)	"e"	"u"	2	;	"e"	"v"	1	;	"e"	"x"	1	;	"a"	"u"	1	;	"a"	"z"	1	;	"b"	"y"	2	;	"c"	"u"	2	;	"f"	"v"	2
+GROUPBY({"c","v";"b","u";"a","z";"c","w";"e","y";"b","v"},{2;1;1;1;2;2},SUM,,0,-3,,1)	"c"	"v"	2	;	"e"	"y"	2	;	"b"	"v"	2	;	"a"	"z"	1	;	"b"	"u"	1	;	"c"	"w"	1
+GROUPBY(D!A2:A13,D!D2:D13,LAMBDA(x,SUM(x)))	"East"	46	;	"North"	37	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,{1,-3})	#VALUE!
+PIVOTBY(D!A2:A13,D!B2:B13,D!D2:D13,PERCENTOF,,,-2,,2,,2)	""	"Bolt"	"Cam"	"Nut"	"Total"	;	"South"	0.15		0.2	0.35	;	"West"	0.085	0.15		0.235	;	"East"		0.06	0.17	0.23	;	"North"	0.035	0.085	0.065	0.185	;	"Total"	0.27	0.295	0.435	1
+PIVOTBY(D!B2:B13,HSTACK(D!A2:A13,D!C2:C13),D!D2:D13,PERCENTOF,,,,,-3,,4)	""	"East"	"East"	"East"	"North"	"North"	"North"	"South"	"South"	"South"	"West"	"West"	"Grand Total"	;		2023	2024		2023	2024		2023	2024		2023			;	"Bolt"					0.7	0.189189189189	1	0.111111111111	0.428571428571	0.36170212766	0.36170212766	0.27	;	"Cam"		0.571428571429	0.260869565217	0.62962962963		0.459459459459				0.63829787234	0.63829787234	0.295	;	"Nut"	1	0.428571428571	0.739130434783	0.37037037037	0.3	0.351351351351		0.888888888889	0.571428571429			0.435	;	"Total"	1	1	1	1	1	1	1	1	1	1	1	1
+PIVOTBY(D!B2:B13,HSTACK(D!A2:A13,D!C2:C13),D!D2:D13,SUM,,,,,-3)	""	"South"	"South"	"South"	"West"	"West"	"East"	"East"	"East"	"North"	"North"	"North"	"Grand Total"	;		2024	2023		2023		2023	2024		2023	2024			;	"Bolt"	5	25	30	17	17					7	7	54	;	"Cam"				30	30		12	12	17		17	59	;	"Nut"	40		40			25	9	34	10	3	13	87	;	"Total"	45	25	70	47	47	25	21	46	27	10	37	200
+GROUPBY(HSTACK(D!H2:H13,D!B2:B13),D!D2:D13,SUM,,0,{2,-1},,1)	"GH"	"Bolt"	5	;	"Ef"	"Bolt"	17	;	"cd"	"Bolt"	7	;	"AB"	"Bolt"	25	;	"GH"	"Cam"	30	;	"Ef"	"Cam"	12	;	"AB"	"Cam"	17	;	"cd"	"Nut"	49	;	"AB"	"Nut"	38
+GROUPBY({"a";"b";"a"},{TRUE;1;2},COUNTA)	"a"	2	;	"b"	1	;	"Total"	3
+PIVOTBY(D!A1:B13,D!C1:C13,D!D1:D13,SUM,3)	""		"Year"			;			2023	2024	"Total"	;	"Reg"	"Prod"	"Sales"	"Sales"	"Sales"	;	"East"	"Cam"		12	12	;	"East"	"Nut"	25	9	34	;	"North"	"Bolt"		7	7	;	"North"	"Cam"	17		17	;	"North"	"Nut"	10	3	13	;	"South"	"Bolt"	25	5	30	;	"South"	"Nut"		40	40	;	"West"	"Bolt"	17		17	;	"West"	"Cam"	30		30	;	"Total"		124	76	200
+GROUPBY(D!A1:A13,D!D1:D13,SUM,,,,D!D1:D13>20)	"East"	25	;	"South"	65	;	"West"	30	;	"Total"	120
+GROUPBY(D!A2:B13,D!D2:D13,VSTACK(SUM,MAX),,-2)	"Grand Total"		"SUM"	200	;	"Grand Total"		"MAX"	40	;	"East"		"SUM"	46	;	"East"		"MAX"	25	;	"East"	"Cam"	"SUM"	12	;	"East"	"Cam"	"MAX"	12	;	"East"	"Nut"	"SUM"	34	;	"East"	"Nut"	"MAX"	25	;	"North"		"SUM"	37	;	"North"		"MAX"	17	;	"North"	"Bolt"	"SUM"	7	;	"North"	"Bolt"	"MAX"	7	;	"North"	"Cam"	"SUM"	17	;	"North"	"Cam"	"MAX"	17	;	"North"	"Nut"	"SUM"	13	;	"North"	"Nut"	"MAX"	10	;	"South"		"SUM"	70	;	"South"		"MAX"	40	;	"South"	"Bolt"	"SUM"	30	;	"South"	"Bolt"	"MAX"	25	;	"South"	"Nut"	"SUM"	40	;	"South"	"Nut"	"MAX"	40	;	"West"		"SUM"	47	;	"West"		"MAX"	30	;	"West"	"Bolt"	"SUM"	17	;	"West"	"Bolt"	"MAX"	17	;	"West"	"Cam"	"SUM"	30	;	"West"	"Cam"	"MAX"	30
+GROUPBY({"b","z";"b","y";"a","y";"d","x";"c","u";"e","w";"e","x";"a","v"},{3;1;1;2;1;3;1;2},SUM,,0,3)	"c"	"u"	1	;	"d"	"x"	2	;	"a"	"y"	1	;	"a"	"v"	2	;	"b"	"y"	1	;	"b"	"z"	3	;	"e"	"x"	1	;	"e"	"w"	3
+SCAN(0,{1;2},LAMBDA(x,1))	#VALUE!
+PIVOTBY(,{"a";"b";"c"},{1,9;2,8;3,7},SUM)	"a"	"a"	"b"	"b"	"c"	"c"	"Total"	"Total"	;	1	9	2	8	3	7		
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,2,,1)	"North"	"Bolt"	7	;	"South"	"Bolt"	30	;	"West"	"Bolt"	17	;	"East"	"Cam"	12	;	"North"	"Cam"	17	;	"West"	"Cam"	30	;	"East"	"Nut"	34	;	"North"	"Nut"	13	;	"South"	"Nut"	40
+GROUPBY(D!A2:A13,D!D2:D13,LAMBDA(x,LAMBDA(y,y)))	"East"	#VALUE!	;	"North"	#VALUE!	;	"South"	#VALUE!	;	"West"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,{2,1},,1)	"North"	"Bolt"	7	;	"South"	"Bolt"	30	;	"West"	"Bolt"	17	;	"East"	"Cam"	12	;	"North"	"Cam"	17	;	"West"	"Cam"	30	;	"East"	"Nut"	34	;	"North"	"Nut"	13	;	"South"	"Nut"	40
+GROUPBY({"d";"a";"b";"c"},{5;5;5;5},SUM,,0,-2,,1)	"a"	5	;	"b"	5	;	"c"	5	;	"d"	5
+GROUPBY(D!A1:A13,D!I1:I13,COUNTA)	"East"	3	;	"North"	4	;	"Reg"	1	;	"South"	3	;	"West"	2	;	"Total"	13
+GROUPBY(D!A1:A13,D!D1:E13,SUM,,0,{-3,2})	#VALUE!
+GROUPBY(D!A2:A13,D!D2:D13,SUM,,,,,2)	#VALUE!
+GROUPBY(D!A1:A5,VSTACK("v",1,2,D!F3,"x"),SUM,,,,VSTACK(1,1,1,0,0))	#VALUE!
+GROUPBY({"e";"d";"f";"b";"a";"h";"i";"c";"g"},{3;2;3;2;2;1;1;1;1},SUM,,0,2)	"c"	1	;	"g"	1	;	"h"	1	;	"i"	1	;	"a"	2	;	"b"	2	;	"d"	2	;	"e"	3	;	"f"	3
+GROUPBY(D!A1:A3,D!F1:F3,SUM)	#VALUE!
+GROUPBY({"c","y";"c","v";"a","x";"d","w";"d","y";"b","x";"f","w";"b","v";"a","v";"f","u";"a","w"},{2;3;3;3;3;2;2;1;3;3;1},SUM,,0,-3,,1)	"a"	"v"	3	;	"c"	"v"	3	;	"d"	"w"	3	;	"f"	"u"	3	;	"d"	"y"	3	;	"a"	"x"	3	;	"b"	"x"	2	;	"c"	"y"	2	;	"f"	"w"	2	;	"b"	"v"	1	;	"a"	"w"	1
+GROUPBY(D!A2:A13,D!D2:D13,SUM,2,,,D!D2:D13>20)	"Row Field 1"	"Value 1"	;	"East"	25	;	"South"	65	;	"West"	30	;	"Total"	120
+GROUPBY({"a";"c";"g";"h";"j";"d";"e";"i";"b";"f"},{1;2;2;1;1;1;2;2;2;2},SUM,,0,-2)	"b"	2	;	"c"	2	;	"e"	2	;	"f"	2	;	"g"	2	;	"i"	2	;	"a"	1	;	"d"	1	;	"h"	1	;	"j"	1
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,INDEX(x,1,1)))	"a"	1	;	"b"	2	;	"Total"	1
+GROUPBY(D!A2:A13,D!D2:D13,LAMBDA(x,y,ROWS(y)),,,,D!D2:D13>20)	"East"	4	;	"South"	4	;	"West"	4	;	"Total"	4
+GROUPBY({"i";"b";"h";"c";"g";"d";"e";"f";"j";"a"},{3;3;2;2;1;2;3;2;3;2},SUM,,0,-2)	"b"	3	;	"e"	3	;	"i"	3	;	"j"	3	;	"a"	2	;	"c"	2	;	"d"	2	;	"f"	2	;	"h"	2	;	"g"	1
+BYROW({1;2},LAMBDA(1))	#VALUE!
+GROUPBY({"d","x";"a","y";"b","x";"c","y"},{5;5;5;5},SUM,,0,-3)	"a"	"y"	5	;	"b"	"x"	5	;	"c"	"y"	5	;	"d"	"x"	5
+GROUPBY({"c","y";"e","y";"b","x";"f","z";"c","v";"f","v";"f","u";"d","u";"b","v";"a","y";"f","w";"a","u";"e","z"},{3;2;1;3;3;1;3;3;3;1;3;1;1},SUM,,0,-3,,1)	"b"	"v"	3	;	"c"	"v"	3	;	"d"	"u"	3	;	"f"	"u"	3	;	"c"	"y"	3	;	"f"	"w"	3	;	"f"	"z"	3	;	"e"	"y"	2	;	"a"	"u"	1	;	"a"	"y"	1	;	"b"	"x"	1	;	"e"	"z"	1	;	"f"	"v"	1
+PIVOTBY(D!A1:A13,,D!D1:D13,SUM,2)	"Row Field 1"	"Value 1"	;	"East"	46	;	"North"	37	;	"Reg"	0	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY({"a";"b";"c"},{1;2;3},COUNTIF)	"a"	#VALUE!	;	"b"	#VALUE!	;	"c"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(D!A2:B13,D!D2:E13,SUM,2)	"Row Field 1"	"Row Field 2"	"Value 1"	"Value 2"	;	"East"	"Cam"	12	7	;	"East"	"Nut"	34	16	;	"North"	"Bolt"	7	3	;	"North"	"Cam"	17	11	;	"North"	"Nut"	13	7	;	"South"	"Bolt"	30	12	;	"South"	"Nut"	40	5	;	"West"	"Bolt"	17	8	;	"West"	"Cam"	30	9	;	"Total"		200	78
+PIVOTBY(D!A2:A13,D!B2:B13,D!D2:D13,PERCENTOF,,,,,,,1)	""	"Bolt"	"Cam"	"Nut"	"Total"	;	"East"		0.260869565217	0.739130434783	1	;	"North"	0.189189189189	0.459459459459	0.351351351351	1	;	"South"	0.428571428571		0.571428571429	1	;	"West"	0.36170212766	0.63829787234		1	;	"Total"	0.27	0.295	0.435	1
+GROUPBY(D!A2:A13,D!D2:E13,VSTACK(SUM,MAX),,,2)	"North"	"SUM"	37	;	"North"	"MAX"	11	;	"East"	"SUM"	46	;	"East"	"MAX"	12	;	"West"	"SUM"	47	;	"West"	"MAX"	9	;	"South"	"SUM"	70	;	"South"	"MAX"	10	;	"Total"	"SUM"	200	;	"Total"	"MAX"	12
+GROUPBY(D!A2:A13,D!D2:D13,SUM,,,,D!J2:J13)	#VALUE!
+GROUPBY(D!A1:C13,D!D1:D13,SUM,,,4)	"North"	"Bolt"	2024	7	;	"North"	"Bolt"		7	;	"North"	"Nut"	2024	3	;	"North"	"Nut"	2023	10	;	"North"	"Nut"		13	;	"North"	"Cam"	2023	17	;	"North"	"Cam"		17	;	"North"			37	;	"East"	"Cam"	2024	12	;	"East"	"Cam"		12	;	"East"	"Nut"	2024	9	;	"East"	"Nut"	2023	25	;	"East"	"Nut"		34	;	"East"			46	;	"West"	"Bolt"	2023	17	;	"West"	"Bolt"		17	;	"West"	"Cam"	2023	30	;	"West"	"Cam"		30	;	"West"			47	;	"South"	"Bolt"	2024	5	;	"South"	"Bolt"	2023	25	;	"South"	"Bolt"		30	;	"South"	"Nut"	2024	40	;	"South"	"Nut"		40	;	"South"			70	;	"Grand Total"			200
+PIVOTBY(D!A2:A13,D!B2:C13,D!D2:D13,PERCENTOF,,,,2,,,3)	""	"Bolt"	"Bolt"	"Bolt"	"Cam"	"Cam"	"Cam"	"Nut"	"Nut"	"Nut"	"Grand Total"	;		2023	2024		2023	2024		2023	2024			;	"East"					1	0.260869565217	0.735294117647	0.264705882353	0.739130434783	1	;	"North"		1	0.189189189189	1		0.459459459459	0.769230769231	0.230769230769	0.351351351351	1	;	"South"	0.833333333333	0.166666666667	0.428571428571					1	0.571428571429	1	;	"West"	1		0.36170212766	1		0.63829787234				1	;	"Total"	0.777777777778	0.222222222222	0.27	0.796610169492	0.203389830508	0.295	0.402298850575	0.597701149425	0.435	1
+GROUPBY({"a","x",2,"q";"a","x",1,"r";"a","y",1,"q";"b","x",1,"q";"b","x",1,"p";"b","z",2,"q";"b","z",1,"q"},{1;1;1;1;1;1;1},SUM,0,0,5,,1)	"a"	"x"	1	"r"	1	;	"a"	"x"	2	"q"	1	;	"a"	"y"	1	"q"	1	;	"b"	"x"	1	"p"	1	;	"b"	"z"	1	"q"	1	;	"b"	"z"	2	"q"	1	;	"b"	"x"	1	"q"	1
+GROUPBY(D!A2:A13,D!D2:E13,HSTACK(SUM,COUNT,MAX))	#VALUE!
+PIVOTBY(D!A2:A13,D!B2:B13,D!D2:D13,PERCENTOF,,,-2,,2)	""	"Bolt"	"Cam"	"Nut"	"Total"	;	"South"	0.555555555556		0.459770114943	0.35	;	"West"	0.314814814815	0.508474576271		0.235	;	"East"		0.203389830508	0.390804597701	0.23	;	"North"	0.12962962963	0.28813559322	0.149425287356	0.185	;	"Total"	1	1	1	1
+GROUPBY({"c","y";"e","y";"b","x";"f","z";"c","v";"f","v";"f","u";"d","u";"b","v";"a","y";"f","w";"a","u";"e","z"},{3;2;1;3;3;1;3;3;3;1;3;1;1},SUM,,0,-3)	"f"	"u"	3	;	"f"	"w"	3	;	"f"	"z"	3	;	"f"	"v"	1	;	"c"	"v"	3	;	"c"	"y"	3	;	"b"	"v"	3	;	"b"	"x"	1	;	"d"	"u"	3	;	"e"	"y"	2	;	"e"	"z"	1	;	"a"	"u"	1	;	"a"	"y"	1
+GROUPBY(D!A2:A13,D!D2:D13,SUM,4)	#VALUE!
+MAP({1;2;3},LARGE)	#VALUE!
+GROUPBY(D!A2:B13,D!D2:E13,HSTACK(SUM,MAX),,2,-4)	""		"SUM"	"MAX"	;	"East"	"Nut"	34	12	;	"East"	"Cam"	12	7	;	"East"		46	12	;	"North"	"Cam"	17	11	;	"North"	"Nut"	13	6	;	"North"	"Bolt"	7	3	;	"North"		37	11	;	"South"	"Bolt"	30	10	;	"South"	"Nut"	40	5	;	"South"		70	10	;	"West"	"Cam"	30	9	;	"West"	"Bolt"	17	8	;	"West"		47	9	;	"Grand Total"		200	12
+GROUPBY(D!A2:A13,D!D2:D13,LAMBDA(x,HSTACK(SUM(x),MAX(x))))	"East"	#VALUE!	;	"North"	#VALUE!	;	"South"	#VALUE!	;	"West"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,-1,-3)	"Total"		200	;	"South"	"Nut"	40	;	"South"	"Bolt"	30	;	"West"	"Cam"	30	;	"West"	"Bolt"	17	;	"East"	"Nut"	34	;	"East"	"Cam"	12	;	"North"	"Cam"	17	;	"North"	"Nut"	13	;	"North"	"Bolt"	7
+GROUPBY(,{1;2},VSTACK(SUM,MAX))	"SUM"	3	;	"MAX"	2
+GROUPBY(D!B1:B13,D!D1:D13,COUNT,,,-2)	"Nut"	5	;	"Bolt"	4	;	"Cam"	3	;	"Total"	12
+GROUPBY(D!A1:A13,D!D1:D13,SUM,,,,D!D2:D13>20)	"East"	25	;	"South"	65	;	"West"	30	;	"Total"	120
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,SUM(x)+0))	"a"	1	;	"b"	2	;	"Total"	3
+GROUPBY(D!A2:A13,D!D2:D13>10,LAMBDA(x,AND(x)),,,2)	"East"	false	;	"North"	false	;	"South"	false	;	"West"	true	;	"Total"	false
+GROUPBY({"e";"d";"f";"b";"a";"h";"i";"c";"g"},{3;2;3;2;2;1;1;1;1},SUM,,0,-2,,1)	"e"	3	;	"f"	3	;	"a"	2	;	"b"	2	;	"d"	2	;	"c"	1	;	"g"	1	;	"h"	1	;	"i"	1
+GROUPBY({"c","w";"f","w";"e","y";"b","y";"c","v";"a","v";"f","u";"e","w";"c","u";"f","y";"f","v";"b","v";"f","z";"a","u"},{3;2;2;2;3;2;1;1;1;1;2;1;2;1},SUM,,0,-3,,1)	"c"	"v"	3	;	"c"	"w"	3	;	"a"	"v"	2	;	"b"	"y"	2	;	"e"	"y"	2	;	"f"	"v"	2	;	"f"	"w"	2	;	"f"	"z"	2	;	"a"	"u"	1	;	"b"	"v"	1	;	"c"	"u"	1	;	"e"	"w"	1	;	"f"	"u"	1	;	"f"	"y"	1
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,HSTACK(COUNT,SUM),,,,,4)	#VALUE!
+GROUPBY({"a";"";"b";"a"},{1;2;3;4},SUM)	""	2	;	"a"	5	;	"b"	3	;	"Total"	10
+PIVOTBY(D!B2:B13,HSTACK(D!A2:A13,D!C2:C13),D!D2:D13,SUM,,,,0,3)	""	"East"	"East"	"North"	"North"	"South"	"South"	"West"	;		2024	2023	2024	2023	2023	2024	2023	;	"Bolt"			7		25	5	17	;	"Cam"	12			17			30	;	"Nut"	9	25	3	10		40		;	"Total"	21	25	10	27	25	45	47
+GROUPBY(D!A2:A13,D!F2:F13,SUM)	#VALUE!
+GROUPBY(D!A12:A13,D!F12:F13,COUNTA)	"East"	1	;	"North"	1	;	"Total"	2
+MAP({1;2},SUM)	1	;	2
+GROUPBY(D!F2:F13,D!D2:D13,SUM,,,-2)	0	87	;	"a"	65	;	"b"	36	;	"c"	12	;	"Total"	200
+GROUPBY({"f";"g";"e";"b";"d";"h";"c";"a"},{2;3;1;2;1;2;1;1},SUM,,0,-2)	"g"	3	;	"b"	2	;	"f"	2	;	"h"	2	;	"a"	1	;	"c"	1	;	"d"	1	;	"e"	1
+GROUPBY(D!A2:A13,D!I2:I13,LAMBDA(x,TEXTJOIN("-",TRUE,x)))	"East"	"x-u-p"	;	"North"	"x-z-v-q"	;	"South"	"y-w-r"	;	"West"	"t-s"	;	"Total"	"x-y-z-x-w-v-u-t-s-r-q-p"
+MAP({1;2},{3;4},SUM)	4	;	6
+GROUPBY({"a";"b";"c"},{1;2;3},NPV)	"a"	#VALUE!	;	"b"	#VALUE!	;	"c"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(,{1;2;3},SUM,,,,,0)	6
+GROUPBY(D!A2:A5,VSTACK("a",TRUE,"b","c"),COUNTA)	#VALUE!
+GROUPBY({"c","z";"a","z";"b","z";"a","y";"b","y";"a","x";"c","y"},{1;1;1;1;1;1;1},SUM,0,0,3,,1)	"a"	"x"	1	;	"b"	"y"	1	;	"c"	"y"	1	;	"a"	"y"	1	;	"b"	"z"	1	;	"c"	"z"	1	;	"a"	"z"	1
+PIVOTBY(,D!A2:A13,D!D2:D13,PERCENTOF,,,,,,,1)	"East"	"North"	"South"	"West"	"Total"	;	0.23	0.185	0.35	0.235	1
+PIVOTBY(D!A1:A13,D!K1:K13,D!D1:D13,SUM,3)	""					;		0	1	2	"Total"	;	"Reg"	"Sales"	"Sales"	"Sales"	"Sales"	;	"East"		9	37	46	;	"North"	17	10	10	37	;	"South"	65		5	70	;	"West"	17	30		47	;	"Total"	99	49	52	200
+PIVOTBY(D!A2:B13,D!C2:C13,D!D2:D13,SUM,,0,-3,0)	""		2023	2024	;	"East"	"Cam"		12	;	"East"	"Nut"	25	9	;	"North"	"Bolt"		7	;	"North"	"Cam"	17		;	"North"	"Nut"	10	3	;	"South"	"Bolt"	25	5	;	"South"	"Nut"		40	;	"West"	"Bolt"	17		;	"West"	"Cam"	30	
+GROUPBY({"t";"s";"y";"g";"x";"k";"e";"m";"j";"l";"i";"n";"a";"w";"q";"f";"z";"r";"p";"v";"h";"u";"d";"o";"b";"c"},{1;2;1;2;2;1;1;2;1;2;1;1;1;1;2;2;2;1;1;1;2;2;2;1;1;1},SUM,,0,-2)	"d"	2	;	"f"	2	;	"g"	2	;	"h"	2	;	"l"	2	;	"m"	2	;	"q"	2	;	"s"	2	;	"u"	2	;	"x"	2	;	"z"	2	;	"a"	1	;	"b"	1	;	"c"	1	;	"e"	1	;	"i"	1	;	"j"	1	;	"k"	1	;	"n"	1	;	"o"	1	;	"p"	1	;	"r"	1	;	"t"	1	;	"v"	1	;	"w"	1	;	"y"	1
+GROUPBY(D!A1:A20,D!D1:D20,SUM,,,-1)	"West"	47	;	"South"	70	;	"North"	37	;	"East"	46	;	0	0	;	"Total"	200
+GROUPBY(D!A2:A5,VSTACK("v",1,TRUE,3),SUM)	"East"	3	;	"North"	0	;	"South"	1	;	"Total"	4
+PIVOTBY(,D!A2:A13,D!D2:D13,PERCENTOF,,,,,,,3)	"East"	"North"	"South"	"West"	"Total"	;	0.23	0.185	0.35	0.235	1
+GROUPBY(D!A2:B13,D!D2:D13,PERCENTOF,,2)	"East"	"Cam"	0.06	;	"East"	"Nut"	0.17	;	"East"		0.23	;	"North"	"Bolt"	0.035	;	"North"	"Cam"	0.085	;	"North"	"Nut"	0.065	;	"North"		0.185	;	"South"	"Bolt"	0.15	;	"South"	"Nut"	0.2	;	"South"		0.35	;	"West"	"Bolt"	0.085	;	"West"	"Cam"	0.15	;	"West"		0.235	;	"Grand Total"		1
+PIVOTBY(D!B2:B13,D!A2:A13,D!D2:D13,SUM,,0,,0,-2)	""	"South"	"West"	"East"	"North"	;	"Bolt"	30	17		7	;	"Cam"		30	12	17	;	"Nut"	40		34	13
+PIVOTBY({1;2;3},{"a";"b";"c"},{1,9;2,8;3,7},VSTACK(SUM,"s"))	""	"a"	"a"	"b"	"b"	"c"	"c"	"Total"	"Total"	;		"s"	"s"	"s"	"s"	"s"	"s"	"s"	"s"	;	1	1	9							;	2			2	8					;	3					3	7			;	"Total"	1	9	2	8	3	7		
+GROUPBY(D!A2:A13,D!D2:D13,SUM,,,,D!E2:E13)	"East"	46	;	"North"	37	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY(D!A1:A5,D!D1:D5,SUM,,,,VSTACK(1,1,1,0,0))	"North"	10	;	"South"	25	;	"Total"	35
+GROUPBY(D!H2:H13,D!D2:D13,SUM,,,-1)	"gh"	35	;	"ef"	29	;	"cd"	56	;	"ab"	80	;	"Total"	200
+SCAN(0,{1;2},PI)	#VALUE!
+GROUPBY({"f","z";"f","y";"d","v";"d","u";"a","y";"e","v";"d","x";"a","z";"a","v";"f","u";"d","y";"f","w";"b","u";"c","z";"b","y";"b","w";"d","z";"d","w";"e","x";"c","v";"f","v"},{2;3;2;3;3;1;3;3;2;1;1;1;1;2;1;1;1;1;2;2;1},SUM,,0,-3,,1)	"d"	"u"	3	;	"a"	"y"	3	;	"a"	"z"	3	;	"d"	"x"	3	;	"f"	"y"	3	;	"a"	"v"	2	;	"c"	"v"	2	;	"c"	"z"	2	;	"d"	"v"	2	;	"e"	"x"	2	;	"f"	"z"	2	;	"b"	"u"	1	;	"e"	"v"	1	;	"f"	"u"	1	;	"b"	"w"	1	;	"f"	"v"	1	;	"b"	"y"	1	;	"d"	"w"	1	;	"f"	"w"	1	;	"d"	"y"	1	;	"d"	"z"	1
+PIVOTBY(,,,SUM)	#VALUE!
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(SUM,"Summe"))	""	"Summe"	;	"East"	46	;	"North"	37	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY(D!A1:A13,D!D1:D13,HSTACK(SUM,COUNT))	""	"SUM"	"COUNT"	;	"Reg"	"Sales"	"Sales"	;	"East"	46	3	;	"North"	37	4	;	"South"	70	3	;	"West"	47	2	;	"Total"	200	12
+GROUPBY(D!A1:A13,D!D1:D13,COUNT,,0,{2,-1})	#VALUE!
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(COUNT,SUM),,0,-2)	"North"	"COUNT"	4	;	"North"	"SUM"	37	;	"East"	"COUNT"	3	;	"East"	"SUM"	46	;	"South"	"COUNT"	3	;	"South"	"SUM"	70	;	"West"	"COUNT"	2	;	"West"	"SUM"	47
+GROUPBY(D!A2:A13,D!D2:D13,LAMBDA(x,y,SUM(x)/SUM(y)))	"East"	0.23	;	"North"	0.185	;	"South"	0.35	;	"West"	0.235	;	"Total"	1
+GROUPBY(D!D2:D13>10,D!D2:D13,SUM)	false	34	;	true	166	;	"Total"	200
+GROUPBY(D!A2:C13,D!D2:D13,SUM,,0,{3,2},,1)	"South"	"Bolt"	2023	25	;	"West"	"Bolt"	2023	17	;	"North"	"Cam"	2023	17	;	"West"	"Cam"	2023	30	;	"East"	"Nut"	2023	25	;	"North"	"Nut"	2023	10	;	"North"	"Bolt"	2024	7	;	"South"	"Bolt"	2024	5	;	"East"	"Cam"	2024	12	;	"East"	"Nut"	2024	9	;	"North"	"Nut"	2024	3	;	"South"	"Nut"	2024	40
+GROUPBY({"l";"a";"j";"b";"i";"f";"g";"e";"d";"h";"k";"c"},{2;2;1;2;2;2;2;2;2;2;2;1},SUM,,0,2,,1)	"c"	1	;	"j"	1	;	"a"	2	;	"b"	2	;	"d"	2	;	"e"	2	;	"f"	2	;	"g"	2	;	"h"	2	;	"i"	2	;	"k"	2	;	"l"	2
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,HSTACK(SUM,COUNT))	""	2023	2023	2024	2024	"Total"	"Total"	;		"SUM"	"COUNT"	"SUM"	"COUNT"	"SUM"	"COUNT"	;	"East"	25	1	21	2	46	3	;	"North"	27	2	10	2	37	4	;	"South"	25	1	45	2	70	3	;	"West"	47	2			47	2	;	"Total"	124	6	76	6	200	12
+GROUPBY({"a";"b";"c"},{1;2;3},TYPE)	"a"	64	;	"b"	64	;	"c"	64	;	"Total"	64
+GROUPBY({"c","y";"d","y";"e","w";"f","x";"c","v";"f","z";"d","v";"c","x";"d","u";"d","x";"f","u";"b","w";"f","y";"e","v"},{1;1;1;1;2;1;2;2;2;3;1;2;1;3},SUM,,0,3)	"b"	"w"	2	;	"e"	"w"	1	;	"e"	"v"	3	;	"f"	"u"	1	;	"f"	"x"	1	;	"f"	"y"	1	;	"f"	"z"	1	;	"c"	"y"	1	;	"c"	"v"	2	;	"c"	"x"	2	;	"d"	"y"	1	;	"d"	"u"	2	;	"d"	"v"	2	;	"d"	"x"	3
+GROUPBY({"w";"c";"ab";"db";"s";"l";"g";"h";"n";"e";"y";"f";"p";"r";"m";"gb";"o";"a";"bb";"b";"z";"u";"v";"i";"t";"fb";"k";"q";"d";"cb";"x";"j";"eb"},{3;2;3;3;2;2;3;1;3;1;3;3;3;1;2;3;2;3;2;2;3;1;2;1;2;1;3;2;2;1;1;3;2},SUM,,0,-2)	"a"	3	;	"ab"	3	;	"db"	3	;	"f"	3	;	"g"	3	;	"gb"	3	;	"j"	3	;	"k"	3	;	"n"	3	;	"p"	3	;	"w"	3	;	"y"	3	;	"z"	3	;	"b"	2	;	"bb"	2	;	"c"	2	;	"d"	2	;	"eb"	2	;	"l"	2	;	"m"	2	;	"o"	2	;	"q"	2	;	"s"	2	;	"t"	2	;	"v"	2	;	"cb"	1	;	"e"	1	;	"fb"	1	;	"h"	1	;	"i"	1	;	"r"	1	;	"u"	1	;	"x"	1
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:E13,SUM,,,-3)	""	2023	2023	2024	2024	"Total"	"Total"	;	"East"	25	4	21	19			;	"North"	27	12	10	9			;	"South"	25	2	45	15			;	"West"	47	17					;	"Total"	124	35	76	43		
+PIVOTBY(D!B2:B13,D!A2:A13,D!D2:D13,SUM,,0,,0,2)	""	"North"	"East"	"West"	"South"	;	"Bolt"	7		17	30	;	"Cam"	17	12	30		;	"Nut"	13	34		40
+PIVOTBY(D!B2:B13,D!A2:A13,D!D2:D13,SUM,,0,,,-2)	""	"South"	"West"	"East"	"North"	"Total"	;	"Bolt"	30	17		7	54	;	"Cam"		30	12	17	59	;	"Nut"	40		34	13	87
+PIVOTBY(,,{1;2},SUM)	3
+PIVOTBY(D!A2:A13,D!B2:C13,D!D2:D13,SUM,,,,-1,-3)	""	"Total"	"Bolt"	"Bolt"	"Cam"	"Cam"	"Nut"	"Nut"	;			2023	2024	2023	2024	2024	2023	;	"East"	46				12	9	25	;	"North"	37		7	17		3	10	;	"South"	70	25	5			40		;	"West"	47	17		30				;	"Total"	200	42	12	47	12	52	35
+GROUPBY({"i";"b";"h";"c";"g";"d";"e";"f";"j";"a"},{3;3;2;2;1;2;3;2;3;2},SUM,,0,-2,,1)	"b"	3	;	"e"	3	;	"i"	3	;	"j"	3	;	"a"	2	;	"c"	2	;	"d"	2	;	"f"	2	;	"h"	2	;	"g"	1
+GROUPBY({"c","w";"d","u";"f","w";"a","w";"c","z";"f","u";"b","w"},{2;2;1;2;2;1;2},SUM,,0,-3)	"c"	"w"	2	;	"c"	"z"	2	;	"a"	"w"	2	;	"b"	"w"	2	;	"d"	"u"	2	;	"f"	"u"	1	;	"f"	"w"	1
+GROUPBY({"c","v";"d","v";"d","x";"e","u";"f","w";"a","w";"e","x";"b","y";"a","x";"e","w";"f","y"},{2;2;1;1;1;1;1;1;2;1;1},SUM,,0,3)	"b"	"y"	1	;	"c"	"v"	2	;	"f"	"w"	1	;	"f"	"y"	1	;	"a"	"w"	1	;	"a"	"x"	2	;	"d"	"x"	1	;	"d"	"v"	2	;	"e"	"u"	1	;	"e"	"w"	1	;	"e"	"x"	1
+GROUPBY({"i";"o";"b";"n";"m";"l";"c";"p";"a";"g";"k";"e";"f";"j";"h";"d"},{1;1;2;1;1;2;2;2;1;1;1;2;1;1;1;1},SUM,,0,2,,1)	"a"	1	;	"d"	1	;	"f"	1	;	"g"	1	;	"h"	1	;	"i"	1	;	"j"	1	;	"k"	1	;	"m"	1	;	"n"	1	;	"o"	1	;	"b"	2	;	"c"	2	;	"e"	2	;	"l"	2	;	"p"	2
+GROUPBY(D!A2:A5,VSTACK("v",1,D!F3,3),SUM)	"East"	3	;	"North"	0	;	"South"	1	;	"Total"	4
+GROUPBY(D!A1:A13,D!D1:D13,COUNT,,0,-2)	"North"	4	;	"East"	3	;	"South"	3	;	"West"	2
+GROUPBY({"a",1;"b",2},{1;2},VSTACK(SUM,COUNT),,-2,-3)	"Grand Total"		"SUM"	3	;	"Grand Total"		"COUNT"	2	;	"b"		"SUM"	2	;	"b"		"COUNT"	1	;	"b"	2	"SUM"	2	;	"b"	2	"COUNT"	1	;	"a"		"SUM"	1	;	"a"		"COUNT"	1	;	"a"	1	"SUM"	1	;	"a"	1	"COUNT"	1
+GROUPBY(D!A2:A13,D!D2:E13,HSTACK(SUM,COUNT))	""	"SUM"	"COUNT"	;	"East"	46	3	;	"North"	37	4	;	"South"	70	3	;	"West"	47	2	;	"Total"	200	12
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,VSTACK(COUNT,SUM),,,-2)	""		2023	2024	"Total"	;	"North"	"COUNT"	2	2	4	;	"North"	"SUM"	27	10	37	;	"East"	"COUNT"	1	2	3	;	"East"	"SUM"	25	21	46	;	"South"	"COUNT"	1	2	3	;	"South"	"SUM"	25	45	70	;	"West"	"COUNT"	2		2	;	"West"	"SUM"	47		47	;	"Total"	"COUNT"	6	6	12	;	"Total"	"SUM"	124	76	200
+GROUPBY(D!A1:A13,D!I1:I13,COUNTA,3)	"Reg"	"Txt"	;	"East"	3	;	"North"	4	;	"South"	3	;	"West"	2	;	"Total"	12
+PIVOTBY({1;2;3},{"a";"b";"c"},,COUNTA)	""	"a"	"b"	"c"	"Total"	;	1					;	2					;	3					;	"Total"				
+MAP({1;2},LAMBDA(x,[y],IF(ISOMITTED(y),5,6)))	5	;	5
+PIVOTBY(,{1;2},{3;4},VSTACK(SUM,MAX))	""	1	2	"Total"	;	"SUM"	3	4	7	;	"MAX"	3	4	4
+GROUPBY(D!A1:B13,D!D1:E13,SUM,2)	"Row Field 1"	"Row Field 2"	"Value 1"	"Value 2"	;	"East"	"Cam"	12	7	;	"East"	"Nut"	34	16	;	"North"	"Bolt"	7	3	;	"North"	"Cam"	17	11	;	"North"	"Nut"	13	7	;	"Reg"	"Prod"	0	0	;	"South"	"Bolt"	30	12	;	"South"	"Nut"	40	5	;	"West"	"Bolt"	17	8	;	"West"	"Cam"	30	9	;	"Total"		200	78
+PIVOTBY(D!A2:A13,D!B2:C13,D!D2:D13,PERCENTOF,,,,,,,3)	""	"Bolt"	"Bolt"	"Cam"	"Cam"	"Nut"	"Nut"	"Total"	;		2023	2024	2023	2024	2023	2024		;	"East"				1	0.735294117647	0.264705882353	1	;	"North"		1	1		0.769230769231	0.230769230769	1	;	"South"	0.833333333333	0.166666666667				1	1	;	"West"	1		1				1	;	"Total"	0.777777777778	0.222222222222	0.796610169492	0.203389830508	0.402298850575	0.597701149425	1
+PIVOTBY(D!A2:C13,D!B2:C13,D!D2:D13,SUM,,3,,2)	""			"Bolt"	"Bolt"	"Bolt"	"Cam"	"Cam"	"Cam"	"Nut"	"Nut"	"Nut"	"Grand Total"	;				2023	2024		2023	2024		2023	2024			;	"East"	"Cam"	2024					12	12				12	;	"East"	"Cam"						12	12				12	;	"East"	"Nut"	2023							25		25	25	;	"East"	"Nut"	2024								9	9	9	;	"East"	"Nut"								25	9	34	34	;	"East"							12	12	25	9	34	46	;	"North"	"Bolt"	2024		7	7							7	;	"North"	"Bolt"			7	7							7	;	"North"	"Cam"	2023				17		17				17	;	"North"	"Cam"					17		17				17	;	"North"	"Nut"	2023							10		10	10	;	"North"	"Nut"	2024								3	3	3	;	"North"	"Nut"								10	3	13	13	;	"North"				7	7	17		17	10	3	13	37	;	"South"	"Bolt"	2023	25		25							25	;	"South"	"Bolt"	2024		5	5							5	;	"South"	"Bolt"		25	5	30							30	;	"South"	"Nut"	2024								40	40	40	;	"South"	"Nut"									40	40	40	;	"South"			25	5	30					40	40	70	;	"West"	"Bolt"	2023	17		17							17	;	"West"	"Bolt"		17		17							17	;	"West"	"Cam"	2023				30		30				30	;	"West"	"Cam"					30		30				30	;	"West"			17		17	30		30				47	;	"Grand Total"			42	12	54	47	12	59	35	52	87	200
+PIVOTBY(D!A2:B13,,D!D2:D13,PERCENTOF,,,-3,,,,4)	"South"	"Nut"	0.571428571429	;	"South"	"Bolt"	0.428571428571	;	"South"		0.35	;	"West"	"Cam"	0.63829787234	;	"West"	"Bolt"	0.36170212766	;	"West"		0.235	;	"East"	"Nut"	0.739130434783	;	"East"	"Cam"	0.260869565217	;	"East"		0.23	;	"North"	"Cam"	0.459459459459	;	"North"	"Nut"	0.351351351351	;	"North"	"Bolt"	0.189189189189	;	"North"		0.185	;	"Grand Total"		1
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,LET(y,x,SUM(y))))	"a"	1	;	"b"	2	;	"Total"	3
+GROUPBY({"a";"b";"a"},{1;"x";2},COUNTA)	"a"	2	;	"b"	1	;	"Total"	3
+GROUPBY(D!A1:A13,D!D1:D13,COUNT,,0,2)	"West"	2	;	"East"	3	;	"South"	3	;	"North"	4
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,SUM,,0,2,0,-2)	""	2023	2024	;	"East"	25	21	;	"North"	27	10	;	"South"	25	45	;	"West"	47	
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,VSTACK(HSTACK(SUM,MAX),HSTACK("s","m")))	""	2023	2023	2024	2024	"Total"	"Total"	;		"s"	"m"	"s"	"m"	"s"	"m"	;	"East"	25	25	21	12	46	25	;	"North"	27	17	10	7	37	17	;	"South"	25	25	45	40	70	40	;	"West"	47	30			47	30	;	"Total"	124	30	76	40	200	40
+GROUPBY(D!A1:A13,D!D1:D13,SUM,3,,,D!D2:D13>20)	"Reg"	"Sales"	;	"East"	25	;	"South"	65	;	"West"	30	;	"Total"	120
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,SUM,,0,-2,0)	""	2023	2024	;	"East"	25	21	;	"North"	27	10	;	"South"	25	45	;	"West"	47	
+GROUPBY({"i";"b";"h";"c";"g";"d";"e";"f";"j";"a"},{3;3;2;2;1;2;3;2;3;2},SUM,,0,2,,1)	"g"	1	;	"a"	2	;	"c"	2	;	"d"	2	;	"f"	2	;	"h"	2	;	"b"	3	;	"e"	3	;	"i"	3	;	"j"	3
+GROUPBY({"d";"f";"b";"g";"c";"e";"a"},{3;1;2;2;3;2;2},SUM,,0,2,,1)	"f"	1	;	"a"	2	;	"b"	2	;	"e"	2	;	"g"	2	;	"c"	3	;	"d"	3
+GROUPBY({"k";"a";"b";"c"},{"v";"a";"b";5},COUNTA)	#VALUE!
+GROUPBY(D!A3:A13,D!F3:F13,COUNTA)	"East"	3	;	"North"	3	;	"South"	3	;	"West"	2	;	"Total"	11
+GROUPBY(D!A2:A5,VSTACK("a","b",5,"c"),COUNTA)	#VALUE!
+GROUPBY(D!C1:C13,D!D1:D13,SUM)	2023	124	;	2024	76	;	"Total"	200
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,[y],IF(ISOMITTED(y),5,6)))	"a"	5	;	"b"	5	;	"Total"	5
+PIVOTBY(D!A1:A13,D!C1:C13,D!D1:E13,SUM,3)	""	"Year"						;		2023	2023	2024	2024	"Total"	"Total"	;	"Reg"	"Sales"	"Units"	"Sales"	"Units"	"Sales"	"Units"	;	"East"	25	4	21	19			;	"North"	27	12	10	9			;	"South"	25	2	45	15			;	"West"	47	17					;	"Total"	124	35	76	43		
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,XLOOKUP(1,{1},{7})))	"a"	7	;	"b"	7	;	"Total"	7
+GROUPBY(D!A2:A5,VSTACK("v",TRUE,1,3),SUM)	"East"	3	;	"North"	1	;	"South"	0	;	"Total"	4
+GROUPBY(D!A2:A5,HSTACK(VSTACK(1,2,3,4),VSTACK("w",2,3,4)),COUNTA)	"East"	1	1	;	"North"	2	2	;	"South"	1	1	;	"Total"	4	4
+PIVOTBY({1;2;3},{"a";"b";"c"},,SUM)	""	"a"	"b"	"c"	"Total"	;	1					;	2					;	3					;	"Total"				
+GROUPBY(D!A2:A13,D!D2:D13,PERCENTOF,,,-2)	"South"	0.35	;	"West"	0.235	;	"East"	0.23	;	"North"	0.185	;	"Total"	1
+GROUPBY(D!A1:A13,D!D1:D13,SUM,1)	"East"	46	;	"North"	37	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY({"k";"a";"b"},{"v";"a";5},COUNTA)	#VALUE!
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,{1,3})	#VALUE!
+GROUPBY(,{1;2;3},SUM,,,,,1)	6
+GROUPBY(D!A1:A13,HSTACK(D!F1:F13,D!D1:D13),COUNTA)	#VALUE!
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,2,3)	"North"	"Bolt"	7	;	"North"	"Nut"	13	;	"North"	"Cam"	17	;	"North"		37	;	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"East"		46	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"West"		47	;	"South"	"Bolt"	30	;	"South"	"Nut"	40	;	"South"		70	;	"Grand Total"		200
+GROUPBY({"f","v";"a","u";"e","v";"c","u";"b","y";"e","u";"e","x";"a","z"},{2;1;1;2;2;2;1;1},SUM,,0,3)	"a"	"u"	1	;	"a"	"z"	1	;	"b"	"y"	2	;	"c"	"u"	2	;	"f"	"v"	2	;	"e"	"v"	1	;	"e"	"x"	1	;	"e"	"u"	2
+PIVOTBY(D!A1:A13,D!C1:C13,D!D1:D13,SUM,,,,,,D!D2:D13>20)	""	2023	2024	"Total"	;	"East"	25		25	;	"South"	25	40	65	;	"West"	30		30	;	"Total"	80	40	120
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,-2,3)	"Grand Total"		200	;	"North"		37	;	"North"	"Bolt"	7	;	"North"	"Nut"	13	;	"North"	"Cam"	17	;	"East"		46	;	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"West"		47	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"South"		70	;	"South"	"Bolt"	30	;	"South"	"Nut"	40
+GROUPBY(D!A1:C13,D!D1:D13,SUM,,-2)	"Grand Total"			200	;	"East"			46	;	"East"	"Cam"	2024	12	;	"East"	"Nut"	2023	25	;	"East"	"Nut"	2024	9	;	"North"			37	;	"North"	"Bolt"	2024	7	;	"North"	"Cam"	2023	17	;	"North"	"Nut"	2023	10	;	"North"	"Nut"	2024	3	;	"South"			70	;	"South"	"Bolt"	2023	25	;	"South"	"Bolt"	2024	5	;	"South"	"Nut"	2024	40	;	"West"			47	;	"West"	"Bolt"	2023	17	;	"West"	"Cam"	2023	30
+GROUPBY(D!A2:A13,D!F2:F13,LAMBDA(x,COUNTA(x)),0)	"East"	3	;	"North"	4	;	"South"	3	;	"West"	2	;	"Total"	12
+GROUPBY({"b";"a";"f";"g";"e";"d";"h";"c"},{2;1;1;1;2;1;1;2},SUM,,0,2,,1)	"a"	1	;	"d"	1	;	"f"	1	;	"g"	1	;	"h"	1	;	"b"	2	;	"c"	2	;	"e"	2
+GROUPBY({"d","x";"a","y";"b","x";"c","y"},{5;5;5;5},SUM,,0,3)	"a"	"y"	5	;	"b"	"x"	5	;	"c"	"y"	5	;	"d"	"x"	5
+GROUPBY(,{1;2;3},SUM,,2)	#VALUE!
+GROUPBY({"l";"a";"o";"g";"d";"e";"t";"h";"k";"q";"s";"c";"m";"f";"p";"j";"n";"r";"i";"b"},{1;2;2;2;1;2;1;2;2;2;1;2;2;2;2;1;2;1;1;2},SUM,,0,-2,,1)	"a"	2	;	"b"	2	;	"c"	2	;	"e"	2	;	"f"	2	;	"g"	2	;	"h"	2	;	"k"	2	;	"m"	2	;	"n"	2	;	"o"	2	;	"p"	2	;	"q"	2	;	"d"	1	;	"i"	1	;	"j"	1	;	"l"	1	;	"r"	1	;	"s"	1	;	"t"	1
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,-2)	"East"	"Nut"	34	;	"East"	"Cam"	12	;	"North"	"Nut"	13	;	"North"	"Cam"	17	;	"North"	"Bolt"	7	;	"South"	"Nut"	40	;	"South"	"Bolt"	30	;	"West"	"Cam"	30	;	"West"	"Bolt"	17
+BYCOL({1,2},PI)	#VALUE!
+GROUPBY(D!A1:A13,D!D1:D13,VSTACK(HSTACK(SUM,MAX),HSTACK("s","m")),3)	""	"s"	"m"	;	"Reg"	"Sales"	"Sales"	;	"East"	46	25	;	"North"	37	17	;	"South"	70	40	;	"West"	47	30	;	"Total"	200	40
+GROUPBY({"c","v";"b","u";"a","z";"c","w";"e","y";"b","v"},{2;1;1;1;2;2},SUM,,0,3)	"a"	"z"	1	;	"e"	"y"	2	;	"b"	"u"	1	;	"b"	"v"	2	;	"c"	"w"	1	;	"c"	"v"	2
+GROUPBY({"f";"g";"e";"b";"d";"h";"c";"a"},{2;3;1;2;1;2;1;1},SUM,,0,-2,,1)	"g"	3	;	"b"	2	;	"f"	2	;	"h"	2	;	"a"	1	;	"c"	1	;	"d"	1	;	"e"	1
+GROUPBY(D!A2:A13,D!G2:G13,COUNT)	"East"	2	;	"North"	4	;	"South"	2	;	"West"	2	;	"Total"	10
+GROUPBY(D!A2:A13,D!D2:D13,HSTACK(COUNT,SUM),,,2)	""	"COUNT"	"SUM"	;	"West"	2	47	;	"East"	3	46	;	"South"	3	70	;	"North"	4	37	;	"Total"	12	200
+GROUPBY(D!A1:B13,D!D1:E13,SUM,3)	"Reg"	"Prod"	"Sales"	"Units"	;	"East"	"Cam"	12	7	;	"East"	"Nut"	34	16	;	"North"	"Bolt"	7	3	;	"North"	"Cam"	17	11	;	"North"	"Nut"	13	7	;	"South"	"Bolt"	30	12	;	"South"	"Nut"	40	5	;	"West"	"Bolt"	17	8	;	"West"	"Cam"	30	9	;	"Total"		200	78
+GROUPBY({"t";"s";"y";"g";"x";"k";"e";"m";"j";"l";"i";"n";"a";"w";"q";"f";"z";"r";"p";"v";"h";"u";"d";"o";"b";"c"},{1;2;1;2;2;1;1;2;1;2;1;1;1;1;2;2;2;1;1;1;2;2;2;1;1;1},SUM,,0,-2,,1)	"d"	2	;	"f"	2	;	"g"	2	;	"h"	2	;	"l"	2	;	"m"	2	;	"q"	2	;	"s"	2	;	"u"	2	;	"x"	2	;	"z"	2	;	"a"	1	;	"b"	1	;	"c"	1	;	"e"	1	;	"i"	1	;	"j"	1	;	"k"	1	;	"n"	1	;	"o"	1	;	"p"	1	;	"r"	1	;	"t"	1	;	"v"	1	;	"w"	1	;	"y"	1
+GROUPBY({"a","z";"a","y";"b","x";"b","w";"c","v"},{1;1;1;1;1},SUM,0,0,3,,1)	"a"	"y"	1	;	"b"	"w"	1	;	"c"	"v"	1	;	"a"	"z"	1	;	"b"	"x"	1
+GROUPBY({"b","z";"b","y";"a","y";"d","x";"c","u";"e","w";"e","x";"a","v"},{3;1;1;2;1;3;1;2},SUM,,0,3,,1)	"b"	"y"	1	;	"c"	"u"	1	;	"a"	"y"	1	;	"e"	"x"	1	;	"a"	"v"	2	;	"d"	"x"	2	;	"e"	"w"	3	;	"b"	"z"	3
+GROUPBY({"a";"b";"c"},{1;2;3},SORT)	"a"	#VALUE!	;	"b"	#VALUE!	;	"c"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(D!A2:A13,D!D2:D13,HSTACK(SUM,COUNT),,,3)	""	"SUM"	"COUNT"	;	"West"	47	2	;	"East"	46	3	;	"South"	70	3	;	"North"	37	4	;	"Total"	200	12
+PIVOTBY(,D!C2:C13,D!D2:E13,SUM)	2023	2023	2024	2024	"Total"	"Total"	;	124	35	76	43		
+GROUPBY({"a";"b";"c"},{1;2;3},LARGE)	"a"	#VALUE!	;	"b"	#VALUE!	;	"c"	#VALUE!	;	"Total"	#VALUE!
+GROUPBY(D!A1:A13,D!D1:D13,SUM,,2)	#VALUE!
+GROUPBY({"c","w";"f","w";"e","y";"b","y";"c","v";"a","v";"f","u";"e","w";"c","u";"f","y";"f","v";"b","v";"f","z";"a","u"},{3;2;2;2;3;2;1;1;1;1;2;1;2;1},SUM,,0,-3)	"f"	"v"	2	;	"f"	"w"	2	;	"f"	"z"	2	;	"f"	"u"	1	;	"f"	"y"	1	;	"c"	"v"	3	;	"c"	"w"	3	;	"c"	"u"	1	;	"a"	"v"	2	;	"a"	"u"	1	;	"b"	"y"	2	;	"b"	"v"	1	;	"e"	"y"	2	;	"e"	"w"	1
+GROUPBY({"f";"g";"e";"b";"d";"h";"c";"a"},{2;3;1;2;1;2;1;1},SUM,,0,2)	"a"	1	;	"c"	1	;	"d"	1	;	"e"	1	;	"b"	2	;	"f"	2	;	"h"	2	;	"g"	3
+PIVOTBY(D!A1:A13,HSTACK(D!K1:K13,D!B1:B13),D!D1:D13,SUM,3)	""	"Prod"										;		0	0	0	1	1	1	2	2	2	"Total"	;		"Bolt"	"Cam"	"Nut"	"Bolt"	"Cam"	"Nut"	"Bolt"	"Cam"	"Nut"		;	"Reg"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	"Sales"	;	"East"						9		12	25	46	;	"North"		17		7		3			10	37	;	"South"	25		40				5			70	;	"West"	17				30					47	;	"Total"	42	17	40	7	30	12	5	12	35	200
+PIVOTBY(D!A2:A13,D!C2:C13,D!D2:D13,VSTACK(SUM,COUNT))	""		2023	2024	"Total"	;	"East"	"SUM"	25	21	46	;	"East"	"COUNT"	1	2	3	;	"North"	"SUM"	27	10	37	;	"North"	"COUNT"	2	2	4	;	"South"	"SUM"	25	45	70	;	"South"	"COUNT"	1	2	3	;	"West"	"SUM"	47		47	;	"West"	"COUNT"	2		2	;	"Total"	"SUM"	124	76	200	;	"Total"	"COUNT"	6	6	12
+GROUPBY({"a";"b"},{1,2;2,3},VSTACK(HSTACK(SUM,"n"),HSTACK(MAX,"m")))	"a"	"n"	1	;	"a"	"m"	2	;	"b"	"n"	2	;	"b"	"m"	3	;	"Total"	"n"	3	;	"Total"	"m"	3
+GROUPBY({"c","y";"c","v";"a","x";"d","w";"d","y";"b","x";"f","w";"b","v";"a","v";"f","u";"a","w"},{2;3;3;3;3;2;2;1;3;3;1},SUM,,0,3,,1)	"b"	"v"	1	;	"a"	"w"	1	;	"b"	"x"	2	;	"c"	"y"	2	;	"f"	"w"	2	;	"a"	"v"	3	;	"c"	"v"	3	;	"d"	"w"	3	;	"f"	"u"	3	;	"d"	"y"	3	;	"a"	"x"	3
+MAP({1;2},{3;4},ATAN2)	1.2490457724	;	1.10714871779
+GROUPBY(D!A2:A13,D!D2:D13,VSTACK(SUM,MAX),,,3)	#VALUE!
+PIVOTBY(D!B2:B13,D!A2:C13,D!D2:D13,SUM,,,,3,4)	""	"North"	"North"	"North"	"North"	"North"	"North"	"North"	"North"	"East"	"East"	"East"	"East"	"East"	"East"	"West"	"West"	"West"	"West"	"West"	"South"	"South"	"South"	"South"	"South"	"South"	"Grand Total"	;		"Bolt"	"Bolt"	"Nut"	"Nut"	"Nut"	"Cam"	"Cam"		"Cam"	"Cam"	"Nut"	"Nut"	"Nut"		"Bolt"	"Bolt"	"Cam"	"Cam"		"Bolt"	"Bolt"	"Bolt"	"Nut"	"Nut"			;		2024		2024	2023		2023			2024		2024	2023			2023		2023			2024	2023		2024				;	"Bolt"	7	7						7							17	17			17	5	25	30			30	54	;	"Cam"						17	17	17	12	12				12			30	30	30							59	;	"Nut"			3	10	13			13			9	25	34	34									40	40	40	87	;	"Total"	7	7	3	10	13	17	17	37	12	12	9	25	34	46	17	17	30	30	47	5	25	30	40	40	70	200
+GROUPBY(D!A2:A13,D!D2:D13,SUM,,TRUE)	"East"	46	;	"North"	37	;	"South"	70	;	"West"	47	;	"Total"	200
+GROUPBY(D!A1:B20,D!D1:D20,SUM,,2)	"East"	"Cam"	12	;	"East"	"Nut"	34	;	"East"		46	;	"North"	"Bolt"	7	;	"North"	"Cam"	17	;	"North"	"Nut"	13	;	"North"		37	;	"South"	"Bolt"	30	;	"South"	"Nut"	40	;	"South"		70	;	"West"	"Bolt"	17	;	"West"	"Cam"	30	;	"West"		47	;	0	0	0	;	0		0	;	"Grand Total"		200
+GROUPBY(D!A1:C13,D!D1:D13,SUM,,0,-4)	"South"	"Nut"	2024	40	;	"South"	"Bolt"	2023	25	;	"South"	"Bolt"	2024	5	;	"West"	"Cam"	2023	30	;	"West"	"Bolt"	2023	17	;	"East"	"Nut"	2023	25	;	"East"	"Nut"	2024	9	;	"East"	"Cam"	2024	12	;	"North"	"Cam"	2023	17	;	"North"	"Nut"	2023	10	;	"North"	"Nut"	2024	3	;	"North"	"Bolt"	2024	7
+GROUPBY(D!A2:A5,VSTACK("a","b",TRUE,"c"),COUNTA)	#VALUE!
+GROUPBY(,,SUM)	#VALUE!
+GROUPBY({"d","v";"a","v";"f","y";"e","v";"e","y";"d","u";"e","u";"b","u";"c","w";"f","z";"f","x";"a","x";"a","u";"e","w"},{2;2;2;1;1;2;1;2;2;1;1;1;1;1},SUM,,0,3,,1)	"a"	"u"	1	;	"e"	"u"	1	;	"f"	"x"	1	;	"e"	"v"	1	;	"a"	"x"	1	;	"e"	"w"	1	;	"f"	"z"	1	;	"e"	"y"	1	;	"b"	"u"	2	;	"c"	"w"	2	;	"d"	"u"	2	;	"a"	"v"	2	;	"d"	"v"	2	;	"f"	"y"	2
+GROUPBY({"a";"b"},{1;2},LAMBDA(x,ROW(A1)))	"a"	1	;	"b"	1	;	"Total"	1
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,2,,,1)	#VALUE!
+GROUPBY(D!A2:A5,VSTACK("a",D!F3,"c",5),SUM,3)	"North"	"a"	;	"East"	5	;	"North"	0	;	"South"	0	;	"Total"	5
+PIVOTBY(,{"h";1;2},{"v";3;4},VSTACK(SUM,MAX),3)	""	"h"			;		1	2	"Total"	;		"v"	"v"	"v"	;	"SUM"	3	4	7	;	"MAX"	3	4	4
+GROUPBY({"f";"e";"g";"d";"a";"c";"b"},{1;1;1;2;2;1;1},SUM,,0,2,,1)	"b"	1	;	"c"	1	;	"e"	1	;	"f"	1	;	"g"	1	;	"a"	2	;	"d"	2
+PIVOTBY(D!A2:C13,D!B2:B13,D!D2:D13,SUM,,,4,0)	""			"Bolt"	"Cam"	"Nut"	;	"East"	"Cam"	2024		12		;	"East"	"Cam"			12		;	"East"	"Nut"	2023			25	;	"East"	"Nut"	2024			9	;	"East"	"Nut"				34	;	"East"				12	34	;	"North"	"Bolt"	2024	7			;	"North"	"Bolt"		7			;	"North"	"Cam"	2023		17		;	"North"	"Cam"			17		;	"North"	"Nut"	2023			10	;	"North"	"Nut"	2024			3	;	"North"	"Nut"				13	;	"North"			7	17	13	;	"South"	"Bolt"	2023	25			;	"South"	"Bolt"	2024	5			;	"South"	"Bolt"		30			;	"South"	"Nut"	2024			40	;	"South"	"Nut"				40	;	"South"			30		40	;	"West"	"Bolt"	2023	17			;	"West"	"Bolt"		17			;	"West"	"Cam"	2023		30		;	"West"	"Cam"			30		;	"West"			17	30		;	"Grand Total"			54	59	87
+GROUPBY({"d","v";"a","v";"f","y";"e","v";"e","y";"d","u";"e","u";"b","u";"c","w";"f","z";"f","x";"a","x";"a","u";"e","w"},{2;2;2;1;1;2;1;2;2;1;1;1;1;1},SUM,,0,-3)	"a"	"v"	2	;	"a"	"u"	1	;	"a"	"x"	1	;	"d"	"u"	2	;	"d"	"v"	2	;	"e"	"u"	1	;	"e"	"v"	1	;	"e"	"w"	1	;	"e"	"y"	1	;	"f"	"y"	2	;	"f"	"x"	1	;	"f"	"z"	1	;	"b"	"u"	2	;	"c"	"w"	2
+GROUPBY({"w";"c";"ab";"db";"s";"l";"g";"h";"n";"e";"y";"f";"p";"r";"m";"gb";"o";"a";"bb";"b";"z";"u";"v";"i";"t";"fb";"k";"q";"d";"cb";"x";"j";"eb"},{3;2;3;3;2;2;3;1;3;1;3;3;3;1;2;3;2;3;2;2;3;1;2;1;2;1;3;2;2;1;1;3;2},SUM,,0,-2,,1)	"a"	3	;	"ab"	3	;	"db"	3	;	"f"	3	;	"g"	3	;	"gb"	3	;	"j"	3	;	"k"	3	;	"n"	3	;	"p"	3	;	"w"	3	;	"y"	3	;	"z"	3	;	"b"	2	;	"bb"	2	;	"c"	2	;	"d"	2	;	"eb"	2	;	"l"	2	;	"m"	2	;	"o"	2	;	"q"	2	;	"s"	2	;	"t"	2	;	"v"	2	;	"cb"	1	;	"e"	1	;	"fb"	1	;	"h"	1	;	"i"	1	;	"r"	1	;	"u"	1	;	"x"	1
+MAKEARRAY(2,2,LAMBDA(x,1))	#VALUE!
+GROUPBY(HSTACK(D!F2:F13,D!A2:A13),D!D2:D13,SUM,,,-3)	0	"South"	70	;	0	"West"	17	;	0		87	;	"a"	"West"	30	;	"a"	"East"	25	;	"a"	"North"	10	;	"a"		65	;	"b"	"North"	24	;	"b"	"East"	12	;	"b"		36	;	"c"	"East"	9	;	"c"	"North"	3	;	"c"		12	;	"Grand Total"		200
+GROUPBY({"c","v";"d","v";"d","x";"e","u";"f","w";"a","w";"e","x";"b","y";"a","x";"e","w";"f","y"},{2;2;1;1;1;1;1;1;2;1;1},SUM,,0,-3,,1)	"c"	"v"	2	;	"d"	"v"	2	;	"a"	"x"	2	;	"a"	"w"	1	;	"b"	"y"	1	;	"e"	"u"	1	;	"f"	"w"	1	;	"d"	"x"	1	;	"e"	"w"	1	;	"f"	"y"	1	;	"e"	"x"	1
+GROUPBY(,{1;2;3},SUM,0)	6
+GROUPBY(D!A1:B13,D!D1:D13,SUM,,0,4)	#VALUE!
+GROUPBY({"d","y";"a","y";"b","x";"c","x";"e","x";"e","z"},{5;5;5;5;7;7},SUM,,0,-3,,1)	"e"	"x"	7	;	"e"	"z"	7	;	"a"	"y"	5	;	"b"	"x"	5	;	"c"	"x"	5	;	"d"	"y"	5
+PIVOTBY({1;2;3},{"a";"b";"c"},{1,9;2,8;3,7},VSTACK(SUM,SUM),,,,,-2)	""		"c"	"b"	"a"	"Total"	;	1	"SUM"			1	1	;	1	"SUM"			9	9	;	2	"SUM"		2		2	;	2	"SUM"		8		8	;	3	"SUM"	3			3	;	3	"SUM"	7			7	;	"Total"	"SUM"	3	2	1	6	;	"Total"	"SUM"	7	8	9	24
+PIVOTBY(D!A2:A13,D!B2:B13,D!D2:D13,PERCENTOF,,,,,,,3)	""	"Bolt"	"Cam"	"Nut"	"Total"	;	"East"		0.260869565217	0.739130434783	1	;	"North"	0.189189189189	0.459459459459	0.351351351351	1	;	"South"	0.428571428571		0.571428571429	1	;	"West"	0.36170212766	0.63829787234		1	;	"Total"	0.27	0.295	0.435	1
+GROUPBY(D!A2:A13,D!D2:D13,HSTACK(SUM,SUM))	""	"SUM"	"SUM"	;	"East"	46	46	;	"North"	37	37	;	"South"	70	70	;	"West"	47	47	;	"Total"	200	200
+GROUPBY(,{1;2},VSTACK(SUM,MAX),2)	""	"Value 1"	;	"SUM"	3	;	"MAX"	2
+GROUPBY({"c","y";"e","y";"b","x";"f","z";"c","v";"f","v";"f","u";"d","u";"b","v";"a","y";"f","w";"a","u";"e","z"},{3;2;1;3;3;1;3;3;3;1;3;1;1},SUM,,0,3,,1)	"a"	"u"	1	;	"a"	"y"	1	;	"b"	"x"	1	;	"e"	"z"	1	;	"f"	"v"	1	;	"e"	"y"	2	;	"b"	"v"	3	;	"c"	"v"	3	;	"d"	"u"	3	;	"f"	"u"	3	;	"c"	"y"	3	;	"f"	"w"	3	;	"f"	"z"	3
+GROUPBY(VSTACK("k","a","b","c"),D!F1:F4,COUNTA)	#VALUE!
+GROUPBY({"a","y";"b","x";"c","y";"d","x"},{5;5;5;5},SUM,,0,3,,1)	"a"	"y"	5	;	"b"	"x"	5	;	"c"	"y"	5	;	"d"	"x"	5
+PIVOTBY(D!A2:A13,D!B2:B13,D!D2:D13,PERCENTOF,,,2)	""	"Bolt"	"Cam"	"Nut"	"Total"	;	"North"	0.12962962963	0.28813559322	0.149425287356	0.185	;	"East"		0.203389830508	0.390804597701	0.23	;	"West"	0.314814814815	0.508474576271		0.235	;	"South"	0.555555555556		0.459770114943	0.35	;	"Total"	1	1	1	1

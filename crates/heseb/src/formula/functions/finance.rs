@@ -1,10 +1,10 @@
 //! Loans, savings, cash flows and depreciation.
 
-use super::{ALL, FuncDef, MANY, func};
+use super::{ALL, FuncDef, MANY, func, given};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::{Cx, finite};
-use crate::formula::value::Value;
+use crate::formula::value::{Value, whole};
 
 fn ok(n: f64) -> R<Value> {
     Ok(Value::Num(finite(n)?))
@@ -51,6 +51,10 @@ fn pmt(rate: f64, nper: f64, pv: f64, fv: f64, due: f64) -> Result<f64, ErrKind>
         return Ok(-(pv + fv) / nper);
     }
     let g = growth(rate, nper);
+    if g.is_infinite() {
+        // Nothing but the interest is left.
+        return Ok(-pv * rate / (1.0 + rate * due));
+    }
     Ok(-(rate * (fv + pv * g)) / ((1.0 + rate * due) * (g - 1.0)))
 }
 
@@ -63,7 +67,7 @@ fn fv(rate: f64, nper: f64, pmt: f64, pv: f64, due: f64) -> f64 {
 }
 
 fn ipmt(rate: f64, per: f64, nper: f64, pv: f64, fv_: f64, due: f64) -> Result<f64, ErrKind> {
-    if per < 1.0 || per > nper {
+    if per < 1.0 || per > nper || rate == -1.0 {
         return Err(ErrKind::Num);
     }
     let p = pmt(rate, nper, pv, fv_, due)?;
@@ -153,6 +157,13 @@ fn flows(cx: &Cx, v: &Value) -> R<Vec<f64>> {
 }
 
 fn dated(cx: &Cx, values: &Value, dates: &Value) -> R<(Vec<f64>, Vec<f64>)> {
+    for v in [values, dates] {
+        if matches!(v, Value::Ref(r) if r.range.area() == 1)
+            && matches!(cx.scalar(v)?, Value::Text(_))
+        {
+            return Err(ErrKind::Value.into());
+        }
+    }
     let v = flows(cx, values)?;
     let d = flows(cx, dates)?;
     if v.len() != d.len() || v.is_empty() {
@@ -171,6 +182,24 @@ fn xnpv(rate: f64, v: &[f64], d: &[f64]) -> f64 {
         .sum()
 }
 
+/// Where Excel stops on its way to a rate of `XIRR`. It halves steps, from
+/// its first guess on, until they are small enough, and gives the place where
+/// it then is, which is right to eight digits or so.
+fn halved(rate: f64, guess: f64) -> R<f64> {
+    // From there it does not come below zero.
+    if guess >= 1.0 && rate < 0.0 {
+        return Err(ErrKind::Num.into());
+    }
+    if guess > 1e6 {
+        return Err(super::open_question("for this first guess"));
+    }
+    let mut step = if guess == 0.0 { 1e-5 } else { guess };
+    while 2.0 * step >= 1e-8 * (1.0 + 2.0 * rate.abs()) {
+        step /= 2.0;
+    }
+    Ok(guess + (((rate - guess) / (2.0 * step)).floor() * 2.0 + 1.0) * step)
+}
+
 fn cumulative(cx: &mut Cx, a: &[Value], interest: bool) -> R<Value> {
     let (rate, nper, pv) = (cx.num(&a[0])?, cx.num(&a[1])?, cx.num(&a[2])?);
     let (start, end) = (cx.num(&a[3])?.ceil(), cx.num(&a[4])?.floor());
@@ -186,12 +215,19 @@ fn cumulative(cx: &mut Cx, a: &[Value], interest: bool) -> R<Value> {
         return Err(ErrKind::Num.into());
     }
     cx.eng.tick((end - start) as u64 + 1)?;
-    let p = pmt(rate, nper, pv, 0.0, due)?;
+    // What is paid off grows from payment to payment by the interest, which
+    // also holds where the numbers leave nearly nothing to pay off.
+    let early = 1.0 + rate * due;
+    let p = -pv * rate / (1.0 - (1.0 + rate).powf(-nper)) / early;
     let mut total = 0.0;
     let mut per = start;
     while per <= end {
-        let i = ipmt(rate, per, nper, pv, 0.0, due)?;
-        total += if interest { i } else { p - i };
+        let off = if due == 1.0 && per == 1.0 {
+            p
+        } else {
+            p * (1.0 + rate).powf(per - 1.0 - nper)
+        };
+        total += if interest { p - off } else { off };
         per += 1.0;
     }
     ok(total)
@@ -223,6 +259,9 @@ pub const FUNCS: &[FuncDef] = &[
             return ok(-(f + p * nper));
         }
         let g = growth(rate, nper);
+        if g == 0.0 {
+            return Err(ErrKind::Div0.into());
+        }
         ok(-(f + p * (1.0 + rate * d) * (g - 1.0) / rate) / g)
     }),
     func("NPER", 3, 5, ALL, |cx, a| {
@@ -247,7 +286,19 @@ pub const FUNCS: &[FuncDef] = &[
         if nper <= 0.0 {
             return Err(ErrKind::Num.into());
         }
-        ok(solve(|r| -fv(r, nper, p, pv, d) + f, guess)?)
+        if guess <= -1.0 {
+            return Err(ErrKind::Value.into());
+        }
+        if !(0.0..=10.0).contains(&guess) || nper > 1e3 {
+            // Excel tries twenty times and gives up.
+            return Err(super::open_question("where it may not find the rate"));
+        }
+        let guess = guess.min(0.5);
+        let rate = solve(|r| -fv(r, nper, p, pv, d) + f, guess)?;
+        if rate < -0.7 || nper > 2.0 && rate > 0.5 {
+            return Err(super::open_question("where it may not find the rate"));
+        }
+        ok(rate)
     }),
     func("IPMT", 4, 6, ALL, |cx, a| {
         ok(ipmt(
@@ -279,8 +330,15 @@ pub const FUNCS: &[FuncDef] = &[
         ok(npv(rate, &cx.numbers(&a[1..])?))
     }),
     func("IRR", 1, 2, 0b10, |cx, a| {
+        given(&a[..1])?;
+        if matches!(a[0], Value::Text(_)) {
+            return Err(ErrKind::Num.into());
+        }
         let v = flows(cx, &a[0])?;
         let guess = opt(cx, a, 1, 0.1)?;
+        if guess <= -1.0 {
+            return Err(ErrKind::Value.into());
+        }
         if !v.iter().any(|x| *x > 0.0) || !v.iter().any(|x| *x < 0.0) {
             return Err(ErrKind::Num.into());
         }
@@ -288,12 +346,23 @@ pub const FUNCS: &[FuncDef] = &[
         ok(solve(|r| npv(r, &v) * (1.0 + r), guess)?)
     }),
     func("MIRR", 3, 3, 0b110, |cx, a| {
+        given(&a[..1])?;
+        if matches!(a[0], Value::Text(_)) {
+            return Err(ErrKind::Div0.into());
+        }
         let v = flows(cx, &a[0])?;
         let (fin, re) = (cx.num(&a[1])?, cx.num(&a[2])?);
         let n = v.len() as f64;
         let neg: Vec<f64> = v.iter().map(|x| x.min(0.0)).collect();
         let pos: Vec<f64> = v.iter().map(|x| x.max(0.0)).collect();
-        let pv_neg = npv(fin, &neg) * (1.0 + fin);
+        // Where there is nothing, nothing is divided.
+        let mut pv_neg = 0.0;
+        for (i, x) in neg.iter().enumerate().filter(|(_, x)| **x != 0.0) {
+            pv_neg += x / (1.0 + fin).powf(i as f64);
+        }
+        if re == -1.0 || pv_neg.is_infinite() {
+            return Err(ErrKind::Div0.into());
+        }
         let fv_pos = npv(re, &pos) * (1.0 + re).powf(n);
         if pv_neg == 0.0 || fv_pos == 0.0 || n < 2.0 {
             return Err(ErrKind::Div0.into());
@@ -303,19 +372,26 @@ pub const FUNCS: &[FuncDef] = &[
     func("XNPV", 3, 3, 0b001, |cx, a| {
         let rate = cx.num(&a[0])?;
         let (v, d) = dated(cx, &a[1], &a[2])?;
-        if rate <= -1.0 {
+        if rate <= 0.0 {
             return Err(ErrKind::Num.into());
         }
         ok(xnpv(rate, &v, &d))
     }),
     func("XIRR", 2, 3, 0b100, |cx, a| {
         let (v, d) = dated(cx, &a[0], &a[1])?;
-        let guess = opt(cx, a, 2, 0.1)?;
+        // Left out, also after a comma, it is 10 %.
+        let guess = match a.get(2) {
+            None | Some(Value::Empty) => 0.1,
+            Some(v) => cx.num(v)?,
+        };
+        if guess < 0.0 {
+            return Err(ErrKind::Num.into());
+        }
         if !v.iter().any(|x| *x > 0.0) || !v.iter().any(|x| *x < 0.0) {
             return Err(ErrKind::Num.into());
         }
         cx.eng.tick(v.len() as u64 * 400)?;
-        ok(solve(|r| xnpv(r, &v, &d), guess)?)
+        ok(halved(solve(|r| xnpv(r, &v, &d), guess)?, guess)?)
     }),
     func("SLN", 3, 3, ALL, |cx, a| {
         let (cost, salvage, life) = (cx.num(&a[0])?, cx.num(&a[1])?, cx.num(&a[2])?);
@@ -331,7 +407,7 @@ pub const FUNCS: &[FuncDef] = &[
             cx.num(&a[2])?,
             cx.num(&a[3])?,
         );
-        if life <= 0.0 || per <= 0.0 || per > life {
+        if salvage < 0.0 || life <= 0.0 || per <= 0.0 || per > life {
             return Err(ErrKind::Num.into());
         }
         ok((cost - salvage) * (life - per + 1.0) * 2.0 / (life * (life + 1.0)))
@@ -353,6 +429,12 @@ pub const FUNCS: &[FuncDef] = &[
         {
             return Err(ErrKind::Num.into());
         }
+        if period.fract() != 0.0 && period > 1.0 {
+            // Between two years by the power instead of one after the other.
+            let rate = (factor / life).min(1.0);
+            let at = |p: f64| cost * (1.0 - rate).powf(p);
+            return ok((at(period - 1.0) - at(period).max(salvage)).max(0.0));
+        }
         cx.eng.tick((period as u64).saturating_add(1))?;
         let mut book = cost;
         let mut dep = 0.0;
@@ -372,29 +454,43 @@ pub const FUNCS: &[FuncDef] = &[
         let (cost, salvage, life, period) = (
             cx.num(&a[0])?,
             cx.num(&a[1])?,
-            cx.num(&a[2])?.trunc(),
-            cx.num(&a[3])?.trunc(),
+            cx.num(&a[2])?,
+            cx.num(&a[3])?,
         );
-        let month = opt(cx, a, 4, 12.0)?.trunc();
-        if cost <= 0.0
+        let period = if period > 0.0 {
+            period.trunc().max(1.0)
+        } else {
+            period
+        };
+        if period > 32_767.0 {
+            return Err(super::open_question("for a period this far off"));
+        }
+        let month = whole(opt(cx, a, 4, 12.0)?);
+        if cost < 0.0
             || salvage < 0.0
             || life <= 0.0
             || period <= 0.0
             || !(1.0..=12.0).contains(&month)
             || period > life + 1.0
+            || period > life && period > 1.0 && month == 12.0
             || life > 1e6
         {
             return Err(ErrKind::Num.into());
+        }
+        if cost == 0.0 {
+            return ok(0.0);
         }
         let rate = super::math::round_half(1.0 - (salvage / cost).powf(1.0 / life), 3);
         cx.eng.tick((period as u64).saturating_add(1))?;
         let mut total = 0.0;
         let mut dep = cost * rate * month / 12.0;
-        let mut p = 1.0;
+        // Where the life is over within the first year, it is the last one,
+        // too.
+        let mut p = if life < 1.0 { 0.0 } else { 1.0 };
         while p < period {
             total += dep;
             p += 1.0;
-            dep = if p == life + 1.0 {
+            dep = if p > life {
                 (cost - total) * rate * (12.0 - month) / 12.0
             } else {
                 (cost - total) * rate
@@ -432,6 +528,12 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("FVSCHEDULE", 2, 2, 0b01, |cx, a| {
         let principal = cx.num(&a[0])?;
+        if matches!(a[1], Value::Ref(_)) {
+            cx.each(&a[1], &mut |v, _| match v {
+                Value::Text(_) => Err(ErrKind::Value.into()),
+                _ => Ok(()),
+            })?;
+        }
         let rates = cx.numbers(&a[1..])?;
         ok(rates.iter().fold(principal, |acc, r| acc * (1.0 + r)))
     }),
@@ -503,21 +605,46 @@ fn vdb(cx: &mut Cx, a: &[Value]) -> R<Value> {
     if life > 1e6 {
         return Err(too_large());
     }
-    if start.fract() != 0.0 {
-        // Excel then no longer counts by whole periods; how exactly is not
-        // written down anywhere.
-        return Err(Stop::Unknown(
-            "Heseb calculates VDB only from the start of a period".into(),
-        ));
+    cx.eng
+        .tick((end as u64).saturating_add(1).saturating_mul(2))?;
+    let rate = factor / life;
+    if start.fract() == 0.0 {
+        let (total, _) = written_off(cost, salvage, life, rate, never_switch, start, end);
+        return ok(total);
     }
-    cx.eng.tick((end as u64).saturating_add(1))?;
+    // From within a year on Excel starts anew with the book value there, and
+    // years that begin there.
+    let (gone, straight) = written_off(cost, salvage, life, rate, never_switch, 0.0, start);
+    let book = cost - gone;
+    if never_switch {
+        let until = written_off(cost, salvage, life, rate, true, 0.0, end).0;
+        return ok(until - gone);
+    }
+    if straight || (book * rate) >= book - salvage {
+        return Err(super::open_question("for a part of a year that late"));
+    }
+    let left = life - start;
+    ok(written_off(book, salvage, left, rate, false, 0.0, end - start).0)
+}
+
+/// What is written off from `start`, a whole number of years, to `end`, and
+/// whether in equal parts in the end.
+fn written_off(
+    cost: f64,
+    salvage: f64,
+    life: f64,
+    rate: f64,
+    never_switch: bool,
+    start: f64,
+    end: f64,
+) -> (f64, bool) {
     let mut book = cost;
     let mut total = 0.0;
     let mut p = 0.0;
     let mut equal: Option<f64> = None;
     while p < end {
         let left = (book - salvage).max(0.0);
-        let declining = (book * factor / life).min(left);
+        let declining = (book * rate).min(left);
         let dep = match equal {
             Some(e) => e,
             None if !never_switch && left / (life - p) > declining => {
@@ -533,7 +660,7 @@ fn vdb(cx: &mut Cx, a: &[Value]) -> R<Value> {
         book -= dep;
         p += 1.0;
     }
-    ok(total)
+    (total, equal.is_some())
 }
 
 fn bits(cx: &mut Cx, a: &[Value], f: fn(u64, u64) -> u64) -> R<Value> {

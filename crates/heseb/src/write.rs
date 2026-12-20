@@ -23,6 +23,7 @@ use crate::build::{
     PlanShape, PlanSheet, PlanTable, PlanTextBox, PlanTheme, SeriesName, label_places,
 };
 use crate::color::Color;
+use crate::edit::patch::{needs_exponent, number_text};
 use crate::formula::Value;
 use crate::model::{
     Axis, ChartKind, Freeze, Hidden, Labels, LegendPosition, Paint, Run, Stacking, TotalFn,
@@ -327,13 +328,7 @@ fn result_of(v: Option<&Value>) -> String {
 /// A value as the cached result of a formula.
 fn result_text(v: &Value) -> String {
     match v {
-        Value::Num(n) => {
-            if *n == 0.0 {
-                "0".into()
-            } else {
-                format!("{n}")
-            }
-        }
+        Value::Num(n) => number_text(*n),
         Value::Text(s) => s.to_string(),
         Value::Bool(true) => "TRUE".into(),
         Value::Bool(false) => "FALSE".into(),
@@ -1080,6 +1075,18 @@ impl Writer<'_> {
                         ws.write_blank(r, c16, self.formats.cell(s, (r, c), cell.style))?;
                     }
                 }
+                Content::Number(n) if needs_exponent(*n) => {
+                    // The writer would write out every nought, and Excel
+                    // cannot read hundreds of them. As with an error, the
+                    // formula is taken out afterwards.
+                    let f = xl::Formula::new(ALONE).set_result(number_text(*n));
+                    ws.write_formula_with_format(
+                        r,
+                        c16,
+                        f,
+                        self.formats.cell(s, (r, c), cell.style),
+                    )?;
+                }
                 Content::Number(n) => {
                     ws.write_number_with_format(
                         r,
@@ -1158,6 +1165,11 @@ impl Writer<'_> {
                     }
                 }
                 Content::Spilled(v) => match v {
+                    Value::Num(n) if needs_exponent(*n) => {
+                        let f = xl::Formula::new(ALONE).set_result(number_text(*n));
+                        let look = self.formats.cell(s, (r, c), cell.style);
+                        ws.write_formula_with_format(r, c16, f, look)?;
+                    }
                     Value::Num(n) => {
                         // Adding nothing takes the sign from a zero.
                         let n = &(*n + 0.0);

@@ -1,16 +1,16 @@
 //! Distributions, the error function and statistical tests.
 
-use super::math::aligned;
+use super::math::things;
 use super::special::{
     beta_shares, binomial_density, erf, erfc, gamma, gamma_shares, ln_gamma, poisson_density,
     search,
 };
 use super::stat::{mean, phi, phi_inv, variance};
-use super::{ALL, FuncDef, MANY, NONE, func};
+use super::{ALL, FuncDef, MANY, NONE, filled, func};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::{Cx, finite};
-use crate::formula::value::Value;
+use crate::formula::value::{Value, whole};
 
 fn ok(n: f64) -> R<Value> {
     Ok(Value::Num(finite(n)?))
@@ -37,6 +37,17 @@ fn freedom(n: f64) -> R<f64> {
     } else {
         num_err()
     }
+}
+
+/// Refuses so many degrees of freedom that Excel itself is wrong in digits
+/// that show.
+fn exact(d: f64) -> R<()> {
+    if d > 1e6 {
+        return Err(super::open_question(
+            "for so many degrees of freedom, where its own digits are not right",
+        ));
+    }
+    Ok(())
 }
 
 /// Where a share that grows with `x` from 0 reaches `p`.
@@ -174,21 +185,17 @@ fn beta_dist(cx: &Cx, a: &[Value], cumulative: bool, rest: usize) -> R<Value> {
 fn beta_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let [share, p, q] = nums(cx, a)?;
     let (lo, hi) = ends(cx, a, 3)?;
-    if share <= 0.0 || share > 1.0 || p <= 0.0 || q <= 0.0 || hi <= lo {
+    if share <= 0.0 || share >= 1.0 || p <= 0.0 || q <= 0.0 || hi <= lo {
         return num_err();
     }
-    let x = if share == 1.0 {
-        1.0
-    } else {
-        search(0.0, 1.0, |x| {
-            let (below, above) = beta_shares(cx, p, q, x, 1.0 - x)?;
-            Ok(if share > 0.5 {
-                above <= 1.0 - share
-            } else {
-                below >= share
-            })
-        })?
-    };
+    let x = search(0.0, 1.0, |x| {
+        let (below, above) = beta_shares(cx, p, q, x, 1.0 - x)?;
+        Ok(if share > 0.5 {
+            above <= 1.0 - share
+        } else {
+            below >= share
+        })
+    })?;
     ok(lo + x * (hi - lo))
 }
 
@@ -235,6 +242,7 @@ fn f_above(cx: &mut Cx, a: &[Value]) -> R<Value> {
 fn f_above_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let [q, d1, d2] = nums(cx, a)?;
     let (d1, d2) = (freedom(d1)?, freedom(d2)?);
+    exact(d1.max(d2))?;
     ok(quantile_above(q, |x| f_shares(cx, x, d1, d2))?)
 }
 
@@ -289,6 +297,7 @@ pub fn t_outside_inv(cx: &Cx, p: f64, df: f64) -> R<f64> {
     if p == 1.0 {
         return Ok(0.0);
     }
+    exact(df)?;
     within(search(0.0, f64::MAX, |t| Ok(t_outside(cx, t, df)? <= p))?)
 }
 
@@ -307,11 +316,11 @@ fn binomial_below(cx: &Cx, k: f64, n: f64, p: f64) -> R<f64> {
 
 fn binomial_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let [n, p, alpha] = nums(cx, a)?;
-    let n = n.trunc();
-    if !(0.0..1e15).contains(&n) || !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&alpha) {
+    let n = things(n)?;
+    if n < 0.0 || p <= 0.0 || p >= 1.0 || alpha <= 0.0 || alpha >= 1.0 {
         return num_err();
     }
-    if alpha > 1.0 - 1e-13 && p > 0.0 && p < 1.0 {
+    if alpha > 1.0 - 1e-13 {
         return Err(Stop::Unknown(
             "so close to 1 the result depends on the last digits Excel calculates with".into(),
         ));
@@ -331,17 +340,20 @@ fn binomial_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
 
 fn hypergeometric(cx: &Cx, a: &[Value], cumulative: bool) -> R<Value> {
     let [x, n, good, all] = nums(cx, a)?.map(f64::trunc);
-    if n <= 0.0
-        || good <= 0.0
-        || all <= 0.0
-        || all > 1e15
-        || n > all
-        || good > all
-        || x < 0.0
-        || x > n.min(good)
-        || x < n - (all - good)
-    {
+    if n < 0.0 || good < 0.0 || all < 0.0 || n > all || good > all || x < 0.0 {
         return num_err();
+    }
+    things(all)?;
+    things(x)?;
+    // What cannot be has no share.
+    if x < n - (all - good) {
+        return ok(0.0);
+    }
+    if x > n.min(good) {
+        return ok(if cumulative { 1.0 } else { 0.0 });
+    }
+    if all == 0.0 {
+        return ok(1.0);
     }
     let (p, bad) = (n / all, all - good);
     let q = (all - n) / all;
@@ -385,7 +397,7 @@ fn hypergeometric(cx: &Cx, a: &[Value], cumulative: bool) -> R<Value> {
 fn negative_binomial(cx: &Cx, a: &[Value], cumulative: bool) -> R<Value> {
     let [f, s, p] = nums(cx, a)?;
     let (f, s) = (f.trunc(), s.trunc());
-    if f < 0.0 || s < 1.0 || f + s > 1e15 || !(0.0..=1.0).contains(&p) {
+    if f < 0.0 || s < 1.0 || f + s > 1e15 || p <= 0.0 || p >= 1.0 {
         return num_err();
     }
     ok(if cumulative {
@@ -424,6 +436,9 @@ fn weibull(cx: &mut Cx, a: &[Value]) -> R<Value> {
         return num_err();
     }
     let z = (x / scale).powf(shape);
+    if z.is_infinite() {
+        return num_err();
+    }
     ok(if cx.boolean(&a[3])? {
         -(-z).exp_m1()
     } else {
@@ -436,6 +451,7 @@ fn weibull(cx: &mut Cx, a: &[Value]) -> R<Value> {
 /// The numbers that stand at the same places of two arguments of one shape,
 /// and that shape.
 fn two(cx: &Cx, a: &Value, b: &Value) -> R<(Vec<(f64, f64)>, usize, usize)> {
+    filled(cx, &[a.clone(), b.clone()])?;
     let (x, y) = (cx.array(a)?, cx.array(b)?);
     if x.data.len() != y.data.len() {
         return Err(ErrKind::NA.into());
@@ -473,6 +489,10 @@ fn chi_test(cx: &mut Cx, a: &[Value]) -> R<Value> {
 }
 
 fn f_test(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    filled(cx, a)?;
+    if a.iter().any(|v| matches!(v, Value::Text(_))) {
+        return Err(ErrKind::Div0.into());
+    }
     let (x, y) = (cx.numbers(&a[..1])?, cx.numbers(&a[1..2])?);
     let (vx, vy) = (variance(&x, true)?, variance(&y, true)?);
     if vx == 0.0 || vy == 0.0 {
@@ -483,7 +503,8 @@ fn f_test(cx: &mut Cx, a: &[Value]) -> R<Value> {
 }
 
 fn t_test(cx: &mut Cx, a: &[Value]) -> R<Value> {
-    let (tails, kind) = (cx.num(&a[2])?.trunc(), cx.num(&a[3])?.trunc());
+    filled(cx, &a[..2])?;
+    let (tails, kind) = (whole(cx.num(&a[2])?), whole(cx.num(&a[3])?));
     if !(1.0..=2.0).contains(&tails) || !(1.0..=3.0).contains(&kind) {
         return num_err();
     }
@@ -529,36 +550,27 @@ fn z_test(cx: &mut Cx, a: &[Value]) -> R<Value> {
             s
         }
     };
-    if sigma == 0.0 {
+    if sigma == 0.0 || v.len() < 2 {
         return Err(ErrKind::Div0.into());
     }
     ok(phi(-(mean(&v) - x) / (sigma / (v.len() as f64).sqrt())))
 }
 
 fn prob(cx: &mut Cx, a: &[Value]) -> R<Value> {
-    let (grids, _) = aligned(cx, &[&a[0], &a[1]]).map_err(|e| match e {
-        Stop::Err(ErrKind::Value) => ErrKind::NA.into(),
-        other => other,
-    })?;
+    let (pairs, ..) = two(cx, &a[0], &a[1])?;
     let lower = cx.num(&a[2])?;
     let upper = match a.get(3) {
         None => lower,
         Some(v) => cx.num(v)?,
     };
     let (mut total, mut inside) = (0.0, 0.0);
-    for (x, p) in grids[0].data.iter().zip(&grids[1].data) {
-        match (x, p) {
-            (Value::Err(e), _) | (_, Value::Err(e)) => return Err((*e).into()),
-            (Value::Num(x), Value::Num(p)) => {
-                if *p <= 0.0 || *p > 1.0 {
-                    return num_err();
-                }
-                total += p;
-                if *x >= lower && *x <= upper {
-                    inside += p;
-                }
-            }
-            _ => {}
+    for (x, p) in pairs {
+        if p <= 0.0 || p > 1.0 {
+            return num_err();
+        }
+        total += p;
+        if x >= lower && x <= upper {
+            inside += p;
         }
     }
     if (total - 1.0f64).abs() > 1e-7 {
@@ -620,6 +632,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("F.INV", 3, 3, ALL, |cx, a| {
         let [p, d1, d2] = nums(cx, a)?;
         let (d1, d2) = (freedom(d1)?, freedom(d2)?);
+        exact(d1.max(d2))?;
         ok(quantile(p, |x| f_shares(cx, x, d1, d2))?)
     }),
     func("F.INV.RT", 3, 3, ALL, f_above_inv),
@@ -647,7 +660,7 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("TDIST", 3, 3, ALL, |cx, a| {
         let [t, df, tails] = nums(cx, a)?;
-        let (df, tails) = (freedom(df)?, tails.trunc());
+        let (df, tails) = (freedom(df)?, whole(tails));
         if t < 0.0 || !(1.0..=2.0).contains(&tails) {
             return num_err();
         }
@@ -679,7 +692,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("CRITBINOM", 3, 3, ALL, binomial_inv),
     func("BINOM.DIST.RANGE", 3, 4, ALL, |cx, a| {
         let [n, p, lo] = nums(cx, a)?;
-        let (n, lo) = (n.trunc(), lo.trunc());
+        let (n, lo) = (things(n)?, lo.trunc());
         let hi = match a.get(3) {
             None => lo,
             Some(v) => cx.num(v)?.trunc(),
@@ -722,7 +735,7 @@ pub const FUNCS: &[FuncDef] = &[
         let lower = erf(cx.num(&a[0])?);
         ok(match a.get(1) {
             None => lower,
-            Some(Value::Empty) => return Err(super::unclear()),
+            Some(Value::Empty) => return Err(ErrKind::NA.into()),
             Some(v) => erf(cx.num(v)?) - lower,
         })
     }),
@@ -762,5 +775,9 @@ fn gamma_ln(cx: &mut Cx, a: &[Value]) -> R<Value> {
 
 fn t_inv(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let [p, df] = nums(cx, a)?;
+    if p > 1.0 && p < 2.0 {
+        // No such share lies outside, but Excel goes on below 0.
+        return ok(-t_outside_inv(cx, 2.0 - p, freedom(df)?)?);
+    }
     ok(t_outside_inv(cx, p, freedom(df)?)?)
 }

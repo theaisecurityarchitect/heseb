@@ -5,6 +5,7 @@ pub mod check;
 pub mod engine;
 pub mod eval;
 pub mod functions;
+mod letters;
 pub mod parse;
 mod regex;
 pub mod settle;

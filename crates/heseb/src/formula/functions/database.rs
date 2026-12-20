@@ -33,6 +33,9 @@ fn headers(cx: &Cx, table: &Array) -> R<HashMap<String, usize>> {
 /// field, `TRUE` for each such row.
 fn chosen(cx: &Cx, a: &[Value]) -> R<Vec<Value>> {
     let table: Arc<Array> = cx.long(&a[0])?;
+    if let Value::Err(e) = a[2] {
+        return Err(e.into());
+    }
     // An empty row among them, however many there are, lets all through.
     let conditions: Arc<Array> = cx.long(&a[2])?;
     let names = headers(cx, &table)?;
@@ -112,6 +115,15 @@ fn numbers(cx: &Cx, a: &[Value]) -> R<Vec<f64>> {
     Ok(out)
 }
 
+/// Whether the field is left out. An empty cell in its place is no field.
+fn no_field(cx: &Cx, a: &[Value]) -> R<bool> {
+    match (&a[1], cx.scalar(&a[1])?) {
+        (Value::Empty, _) => Ok(true),
+        (_, Value::Empty) => Err(ErrKind::Value.into()),
+        _ => Ok(false),
+    }
+}
+
 pub const FUNCS: &[FuncDef] = &[
     func("DSUM", 3, 3, NONE, |cx, a| {
         ok(numbers(cx, a)?.iter().sum::<f64>())
@@ -124,13 +136,14 @@ pub const FUNCS: &[FuncDef] = &[
         ok(v.iter().sum::<f64>() / v.len() as f64)
     }),
     func("DCOUNT", 3, 3, NONE, |cx, a| {
-        let all = matches!(cx.scalar(&a[1])?, Value::Empty);
+        let all = no_field(cx, a)?;
         let v = chosen(cx, a)?;
         ok(v.iter()
             .filter(|v| all || matches!(v, Value::Num(_)))
             .count() as f64)
     }),
     func("DCOUNTA", 3, 3, NONE, |cx, a| {
+        no_field(cx, a)?;
         ok(chosen(cx, a)?
             .iter()
             .filter(|v| !matches!(v, Value::Empty))

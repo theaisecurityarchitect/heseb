@@ -9,18 +9,39 @@ use std::sync::Arc;
 
 use heseb::addr::CellRef;
 use heseb::formula::engine::{Engine, Outcome};
-use heseb::formula::{Value, parse};
+use heseb::formula::{ErrKind, Value, parse};
 
 fn same(got: &Value, want: &str) -> bool {
     match got {
         Value::Num(n) => want
             .parse::<f64>()
             .is_ok_and(|w| (n - w).abs() <= 1e-9 * w.abs().max(1e-3)),
-        Value::Text(t) => serde_json::from_str::<String>(want).is_ok_and(|w| w == **t),
+        Value::Text(t) => {
+            serde_json::from_str::<String>(want).is_ok_and(|w| w == **t)
+                || (t.is_empty() && want.is_empty())
+        }
         Value::Bool(b) => want == if *b { "true" } else { "false" },
-        Value::Err(e) => want == e.to_string(),
+        // Excel stores #CALC! as #VALUE! in the cells of a file.
+        Value::Err(e) => want == e.to_string() || (*e == ErrKind::Calc && want == "#VALUE!"),
         Value::Empty => want.is_empty() || want == "\"\"",
         _ => false,
+    }
+}
+
+/// The sheet `D` that some of the formulas read.
+fn data(eng: &mut Engine) {
+    let d = eng.add_sheet("D");
+    let doc: serde_json::Value = serde_json::from_str(include_str!("excel/data.json")).unwrap();
+    for (at, v) in doc["sheets"][0]["cells"].as_object().unwrap() {
+        let at = CellRef::parse(at).unwrap();
+        if let Some(f) = v.get("formula") {
+            let expr = parse(f.as_str().unwrap()).unwrap();
+            eng.set_formula(d, at, Arc::new(expr), None);
+        } else if let Some(t) = v.as_str() {
+            eng.set_value(d, at, Value::text(t));
+        } else {
+            eng.set_value(d, at, Value::Num(v.as_f64().unwrap()));
+        }
     }
 }
 
@@ -33,10 +54,12 @@ fn check(lines: &str) {
         let mut eng = Engine::new();
         eng.add_sheet("S");
         let expr = parse(formula).unwrap_or_else(|e| panic!("{formula}: {e:?}"));
+        data(&mut eng);
+        let asked = eng.formulas.len();
         eng.set_formula(0, CellRef::parse("A1").unwrap(), Arc::new(expr), None);
         eng.calculate();
         count += 1;
-        if let Outcome::Unknown(why) = &eng.formulas[0].outcome {
+        if let Outcome::Unknown(why) = &eng.formulas[asked].outcome {
             wrong.push(format!("{formula}: left open, {why}"));
             continue;
         }
@@ -62,4 +85,27 @@ fn check(lines: &str) {
 #[test]
 fn forecasts_are_those_of_excel() {
     check(include_str!("excel/forecasts.tsv"));
+}
+
+#[test]
+fn groups_are_those_of_excel() {
+    check(include_str!("excel/groups.tsv"));
+}
+
+#[test]
+fn arrays_are_those_of_excel() {
+    check(include_str!("excel/arrays.tsv"));
+}
+
+/// Every function with many kinds of arguments, a part of 26,000 formulas.
+#[test]
+fn every_function_is_that_of_excel() {
+    check(include_str!("excel/every.tsv"));
+}
+
+/// Questions asked about one thing each, such as what `INT` does with what
+/// rounding leaves, and regular expressions.
+#[test]
+fn single_questions_are_answered_as_excel_does() {
+    check(include_str!("excel/asked.tsv"));
 }

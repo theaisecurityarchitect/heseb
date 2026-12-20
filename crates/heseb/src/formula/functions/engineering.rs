@@ -4,7 +4,7 @@ use super::{ALL, FuncDef, MANY, NONE, func};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::{Cx, finite, to_num};
-use crate::formula::value::{Value, general};
+use crate::formula::value::{Value, general_within};
 
 fn ok(n: f64) -> R<Value> {
     Ok(Value::Num(finite(n)?))
@@ -150,6 +150,16 @@ impl Complex {
     }
 
     /// Smith's way, so that nothing overflows on the way.
+    /// Both parts over cosh 2y ± cos 2x. Excel works out tangents and
+    /// secants in this way, which shows in the last places.
+    fn shared(self, re: f64, im: f64, sign: f64) -> Result<Self, ErrKind> {
+        let below = (2.0 * self.im).cosh() + sign * (2.0 * self.re).cos();
+        if below == 0.0 {
+            return Err(ErrKind::Num);
+        }
+        Ok(complex(re / below, im / below))
+    }
+
     fn over(self, o: Self) -> Result<Self, ErrKind> {
         if o.re == 0.0 && o.im == 0.0 {
             return Err(ErrKind::Num);
@@ -172,38 +182,60 @@ impl Complex {
         Ok(complex(self.abs().ln(), self.arg()))
     }
 
-    fn exp(self) -> Self {
+    fn exp(self) -> Result<Self, ErrKind> {
+        let (sin, cos) = turn(self.im)?;
         let r = self.re.exp();
-        complex(r * self.im.cos(), r * self.im.sin())
+        Ok(complex(r * cos, r * sin))
     }
 
-    fn sin(self) -> Self {
-        complex(
-            self.re.sin() * self.im.cosh(),
-            self.re.cos() * self.im.sinh(),
-        )
+    fn sin(self) -> Result<Self, ErrKind> {
+        let (sin, cos) = turn(self.re)?;
+        Ok(complex(sin * self.im.cosh(), cos * self.im.sinh()))
     }
 
-    fn cos(self) -> Self {
-        complex(
-            self.re.cos() * self.im.cosh(),
-            -self.re.sin() * self.im.sinh(),
-        )
+    fn cos(self) -> Result<Self, ErrKind> {
+        let (sin, cos) = turn(self.re)?;
+        Ok(complex(cos * self.im.cosh(), -sin * self.im.sinh()))
     }
 
-    fn sinh(self) -> Self {
-        complex(
-            self.re.sinh() * self.im.cos(),
-            self.re.cosh() * self.im.sin(),
-        )
+    fn sinh(self) -> Result<Self, ErrKind> {
+        let (sin, cos) = turn(self.im)?;
+        Ok(complex(self.re.sinh() * cos, self.re.cosh() * sin))
     }
 
-    fn cosh(self) -> Self {
-        complex(
-            self.re.cosh() * self.im.cos(),
-            self.re.sinh() * self.im.sin(),
-        )
+    fn cosh(self) -> Result<Self, ErrKind> {
+        let (sin, cos) = turn(self.im)?;
+        Ok(complex(self.re.cosh() * cos, self.re.sinh() * sin))
     }
+}
+
+/// Sine and cosine, for angles as Excel takes them.
+fn turn(x: f64) -> Result<(f64, f64), ErrKind> {
+    if x.abs() >= 134_217_728.0 {
+        return Err(ErrKind::Num);
+    }
+    Ok(x.sin_cos())
+}
+
+/// A power by squares, from the smallest digit of the exponent on, which
+/// shows in the last places.
+fn whole_power(mut x: f64, n: f64) -> f64 {
+    let mut k = n.abs() as u32;
+    let mut out = 1.0;
+    while k > 0 {
+        if k & 1 == 1 {
+            out *= x;
+        }
+        x *= x;
+        k >>= 1;
+    }
+    if n < 0.0 { 1.0 / out } else { out }
+}
+
+/// A number as a part of a complex one, which is written out one place
+/// further than others are.
+fn part_text(n: f64) -> String {
+    general_within(n, 21)
 }
 
 /// Reads `3+4i`, `-j`, `2.5` and the like, and tells the letter.
@@ -255,13 +287,13 @@ fn write_complex(c: Complex, letter: char) -> R<Value> {
     let (re, im) = (finite(c.re)?, finite(c.im)?);
     let mut out = String::new();
     if re != 0.0 || im == 0.0 {
-        out.push_str(&general(re));
+        out.push_str(&part_text(re));
     }
     if im != 0.0 {
         if im > 0.0 && !out.is_empty() {
             out.push('+');
         }
-        match general(im).as_str() {
+        match part_text(im).as_str() {
             "1" => {}
             "-1" => out.push('-'),
             s => out.push_str(s),
@@ -308,7 +340,10 @@ fn complex_fold(
 ) -> R<Value> {
     let (mut acc, mut letter) = (start, None);
     for v in a {
-        cx.each(v, &mut |v, from_range| {
+        // A single empty cell counts as the 0 in it.
+        let one = matches!(v, Value::Ref(r) if r.range.area() == 1).then(|| cx.scalar(v));
+        let one = one.transpose()?;
+        cx.each(one.as_ref().unwrap_or(v), &mut |v, from_range| {
             if from_range && matches!(v, Value::Empty) {
                 return Ok(());
             }
@@ -327,8 +362,14 @@ fn complex_power(cx: &mut Cx, a: &[Value]) -> R<Value> {
         if c.re == 0.0 && c.im == 0.0 {
             return if p > 0.0 { Ok(c) } else { Err(ErrKind::Num) };
         }
-        let (r, t) = (c.abs().powf(p), c.arg() * p);
-        Ok(complex(r * t.cos(), r * t.sin()))
+        let r = if p.fract() == 0.0 && p.abs() < 1e9 {
+            whole_power(c.abs(), p)
+        } else {
+            let r = c.abs().powf(p.abs());
+            if p < 0.0 { 1.0 / r } else { r }
+        };
+        let (sin, cos) = turn(c.arg() * p)?;
+        Ok(complex(r * cos, r * sin))
     })
 }
 
@@ -402,6 +443,25 @@ fn far(x: f64, one: bool) -> (f64, f64, f64, f64) {
 fn bessel_j01(x: f64, one: bool) -> f64 {
     if x >= 8.0 {
         let (root, at, p, q) = far(x, one);
+        // Here Excel differs from the handbook, and so from its own BESSELY:
+        // in one sum a coefficient counts twice, which moves those behind it,
+        // and in the other two digits of one have changed places.
+        let y = (8.0 / x) * (8.0 / x);
+        let p = if one {
+            poly(
+                y,
+                &[
+                    1.0,
+                    0.183_105e-2,
+                    -0.351_639_649_6e-4,
+                    -0.351_639_649_6e-4,
+                    0.245_752_017_4e-5,
+                    -0.240_337_019e-6,
+                ],
+            )
+        } else {
+            p + 3.6e-10 * y
+        };
         return root * (at.cos() * p - at.sin() * q);
     }
     let y = x * x;
@@ -779,6 +839,7 @@ enum Kind {
 /// the prefix is raised to; 0 for none).
 const UNITS: &[(&str, Kind, f64, i32)] = &[
     ("g", Kind::Mass, 1.0, 1),
+    ("u", Kind::Mass, 1.660_538_782e-24, 1),
     ("sg", Kind::Mass, 14_593.902_937_206_4, 0),
     ("lbm", Kind::Mass, 453.592_37, 0),
     ("ozm", Kind::Mass, 28.349_523_125, 0),
@@ -829,6 +890,9 @@ const UNITS: &[(&str, Kind, f64, i32)] = &[
     ("lbf", Kind::Force, 4.448_221_615_260_5, 0),
     ("pond", Kind::Force, 9.806_65e-3, 1),
     ("J", Kind::Energy, 1.0, 1),
+    // As it was measured in 2006, and so the atomic mass.
+    ("eV", Kind::Energy, 1.602_176_487e-19, 1),
+    ("ev", Kind::Energy, 1.602_176_487e-19, 1),
     ("e", Kind::Energy, 1e-7, 1),
     ("c", Kind::Energy, 4.184, 1),
     ("cal", Kind::Energy, 4.1868, 1),
@@ -977,20 +1041,6 @@ fn unit(s: &str) -> Option<(Kind, f64, &'static str)> {
 fn convert(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let x = number(cx, &a[0])?;
     let (from, to) = (cx.text(&a[1])?, cx.text(&a[2])?);
-    // What these are worth was measured anew more than once, and which of
-    // the values Excel uses is not known for sure.
-    for s in [&from, &to] {
-        let bare = PREFIXES
-            .iter()
-            .filter_map(|(p, _)| s.strip_prefix(p))
-            .chain([s.as_str()])
-            .any(|u| matches!(u, "u" | "eV" | "ev"));
-        if bare && plain_unit(s).is_none() {
-            return Err(Stop::Unknown(format!(
-                "Heseb does not know the value Excel uses for the unit \"{s}\""
-            )));
-        }
-    }
     let (Some((k1, f1, n1)), Some((k2, f2, n2))) = (unit(&from), unit(&to)) else {
         return Err(ErrKind::NA.into());
     };
@@ -1057,7 +1107,7 @@ pub const FUNCS: &[FuncDef] = &[
         let letter = match a.get(2) {
             Some(Value::Empty) | None => 'i',
             Some(v) => match cx.text(v)?.as_str() {
-                "i" => 'i',
+                "i" | "" => 'i',
                 "j" => 'j',
                 _ => return Err(ErrKind::Value.into()),
             },
@@ -1073,36 +1123,77 @@ pub const FUNCS: &[FuncDef] = &[
         Ok(c.arg())
     }),
     im!("IMCONJUGATE", |c| Ok(complex(c.re, -c.im))),
-    im!("IMEXP", |c| Ok(c.exp())),
+    im!("IMEXP", |c| c.exp()),
     im!("IMLN", |c| c.ln()),
     im!("IMLOG10", |c| {
         let l = c.ln()?;
-        Ok(complex(
-            l.re / std::f64::consts::LN_10,
-            l.im / std::f64::consts::LN_10,
-        ))
+        Ok(complex(c.abs().log10(), l.im / std::f64::consts::LN_10))
     }),
     im!("IMLOG2", |c| {
         let l = c.ln()?;
+        // Excel goes by way of the logarithm to 10.
+        const LOG2_10: f64 = 3.321_928_094_887_363;
         Ok(complex(
-            l.re / std::f64::consts::LN_2,
-            l.im / std::f64::consts::LN_2,
+            c.abs().log10() * LOG2_10,
+            l.im / std::f64::consts::LN_10 * LOG2_10,
         ))
     }),
     im!("IMSQRT", |c| {
         let (r, t) = (c.abs().sqrt(), c.arg() / 2.0);
         Ok(complex(r * t.cos(), r * t.sin()))
     }),
-    im!("IMSIN", |c| Ok(c.sin())),
-    im!("IMCOS", |c| Ok(c.cos())),
-    im!("IMTAN", |c| c.sin().over(c.cos())),
-    im!("IMCOT", |c| c.cos().over(c.sin())),
-    im!("IMSEC", |c| Complex::ONE.over(c.cos())),
-    im!("IMCSC", |c| Complex::ONE.over(c.sin())),
-    im!("IMSINH", |c| Ok(c.sinh())),
-    im!("IMCOSH", |c| Ok(c.cosh())),
-    im!("IMSECH", |c| Complex::ONE.over(c.cosh())),
-    im!("IMCSCH", |c| Complex::ONE.over(c.sinh())),
+    im!("IMSIN", |c| c.sin()),
+    im!("IMCOS", |c| c.cos()),
+    im!("IMTAN", |c| {
+        let (sin, cos) = turn(c.re)?;
+        if c.im == 0.0 {
+            return Ok(complex(sin / cos, 0.0));
+        }
+        c.shared((2.0 * c.re).sin(), (2.0 * c.im).sinh(), 1.0)
+    }),
+    im!("IMCOT", |c| {
+        let Ok((sin, cos)) = turn(c.re) else {
+            return Ok(complex(0.0, 0.0));
+        };
+        if c.im == 0.0 && sin != 0.0 {
+            return Ok(complex(1.0 / (sin / cos), 0.0));
+        }
+        c.shared((2.0 * c.re).sin(), -(2.0 * c.im).sinh(), -1.0)
+    }),
+    im!("IMSEC", |c| {
+        let (x, y) = (c.re, c.im);
+        let (_, cos) = turn(x)?;
+        if y == 0.0 {
+            return Ok(complex(1.0 / cos, 0.0));
+        }
+        c.shared(2.0 * x.cos() * y.cosh(), 2.0 * x.sin() * y.sinh(), 1.0)
+    }),
+    im!("IMCSC", |c| {
+        let (x, y) = (c.re, c.im);
+        let (sin, _) = turn(x)?;
+        if y == 0.0 && sin != 0.0 {
+            return Ok(complex(1.0 / sin, 0.0));
+        }
+        c.shared(2.0 * x.sin() * y.cosh(), -2.0 * x.cos() * y.sinh(), -1.0)
+    }),
+    im!("IMSINH", |c| c.sinh()),
+    im!("IMCOSH", |c| c.cosh()),
+    im!("IMSECH", |c| {
+        let (x, y) = (c.re, c.im);
+        turn(y)?;
+        if y == 0.0 {
+            return Ok(complex(1.0 / x.cosh(), 0.0));
+        }
+        complex(y, x).shared(2.0 * x.cosh() * y.cos(), -2.0 * x.sinh() * y.sin(), 1.0)
+    }),
+    im!("IMCSCH", |c| {
+        let (x, y) = (c.re, c.im);
+        turn(y)?;
+        if y == 0.0 && x != 0.0 {
+            return Ok(complex(1.0 / x.sinh(), 0.0));
+        }
+        complex(y, x).shared(2.0 * x.sinh() * y.cos(), -2.0 * x.cosh() * y.sin(), -1.0)
+    }),
     func("IMDIV", 2, 2, ALL, |cx, a| {
         complex_pair(cx, a, Complex::over)
     }),

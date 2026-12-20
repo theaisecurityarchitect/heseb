@@ -9,7 +9,8 @@ use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, Table
 use super::engine::{Engine, MAX_ARRAY_CELLS, MAX_HELD, R, Stop};
 use super::functions::{self, Kind};
 use super::value::{
-    AreaRef, Array, Lambda, MAX_FUNCTIONS, Value, compare_counted, general, length, parse_number,
+    AreaRef, Array, Lambda, MAX_FUNCTIONS, Places, Value, compare_counted, general, length,
+    parse_number, whole,
 };
 use crate::addr::{CellRef, Range};
 
@@ -65,6 +66,7 @@ impl<'e> Cx<'e> {
             Value::Ref(a) if a.range.area() == 1 => self.eng.cell(a.sheet, a.range.r1, a.range.c1),
             Value::Ref(a) => Ok(Value::Array(Arc::new(self.eng.to_array(a)?))),
             Value::Refs(_) => Ok(Value::Err(ErrKind::Value)),
+            Value::Places(p) => Ok(Value::Array(Arc::new(p.values()))),
             other => Ok(other),
         }
     }
@@ -299,6 +301,7 @@ impl<'e> Cx<'e> {
                 Ok(Value::Array(a))
             }
             Value::Refs(_) => Ok(Value::Err(ErrKind::Value)),
+            Value::Places(p) => Ok(Value::Array(Arc::new(p.values()))),
             other => Ok(other),
         }
     }
@@ -328,6 +331,11 @@ impl<'e> Cx<'e> {
                 self.hold(a)
             }
             Value::Lambda(l) if !l.scope.is_empty() => self.hold_kept(v),
+            Value::Places(p) => {
+                let cells = self.held.get().saturating_add(p.data.len());
+                self.held.set(cells);
+                self.room(cells)
+            }
             _ => Ok(()),
         }
     }
@@ -371,6 +379,7 @@ impl<'e> Cx<'e> {
         let several = match v {
             Value::Ref(a) => a.range.area() > 1,
             Value::Array(a) => a.several(),
+            Value::Places(_) => true,
             _ => false,
         };
         if several {
@@ -391,6 +400,7 @@ impl<'e> Cx<'e> {
                 None => Ok(Value::Err(ErrKind::Value)),
             },
             Value::Array(a) => Ok(a.data.first().cloned().unwrap_or(Value::Empty)),
+            Value::Places(_) => Ok(Value::Err(ErrKind::Value)),
             other => Ok(other.clone()),
         }
     }
@@ -402,9 +412,25 @@ impl<'e> Cx<'e> {
         Ok(to_num(&v)?)
     }
 
-    /// A whole number from an argument, cut towards zero.
+    /// A whole number from an argument, the next one if hardly anything
+    /// lacks to it, and else the one below.
     pub fn int(&self, v: &Value) -> R<i64> {
-        let n = self.num(v)?.trunc();
+        self.bounded(whole(self.num(v)?))
+    }
+
+    /// A whole number for the functions that cut off everything behind the
+    /// point.
+    pub fn int_cut(&self, v: &Value) -> R<i64> {
+        self.bounded(self.num(v)?.trunc())
+    }
+
+    /// A whole number for the functions that take the one below, however
+    /// little lacks to the next.
+    pub fn int_below(&self, v: &Value) -> R<i64> {
+        self.bounded(self.num(v)?.floor())
+    }
+
+    fn bounded(&self, n: f64) -> R<i64> {
         if n.abs() > 9.0e15 {
             return Err(ErrKind::Num.into());
         }
@@ -490,16 +516,10 @@ impl<'e> Cx<'e> {
         }
     }
 
-    /// The arrays of an argument: one, or one for each sheet where it is the
-    /// same range on several.
+    /// The arrays of an argument: one for each of its areas.
     pub fn layers(&self, v: &Value) -> R<Vec<Arc<Array>>> {
         match v {
-            Value::Refs(areas) => {
-                if areas.windows(2).any(|w| w[0].range != w[1].range) {
-                    return Err(functions::open_question("for several ranges at once"));
-                }
-                areas.iter().map(|a| self.long(&Value::Ref(*a))).collect()
-            }
+            Value::Refs(areas) => areas.iter().map(|a| self.long(&Value::Ref(*a))).collect(),
             v => Ok(vec![self.long(v)?]),
         }
     }
@@ -568,7 +588,9 @@ impl<'e> Cx<'e> {
                 match v {
                     Value::Num(n) => out.push(*n),
                     Value::Err(e) => return Err((*e).into()),
-                    Value::Empty => {}
+                    Value::Empty if from_range => {}
+                    // An argument left out is a 0.
+                    Value::Empty => out.push(0.0),
                     Value::Bool(_) | Value::Text(_) if from_range => {}
                     other => out.push(to_num(other)?),
                 }
@@ -588,7 +610,8 @@ impl<'e> Cx<'e> {
                 match v {
                     Value::Num(n) => out.push(*n),
                     Value::Err(e) => return Err((*e).into()),
-                    Value::Empty => {}
+                    Value::Empty if from_range => {}
+                    Value::Empty => out.push(0.0),
                     Value::Bool(b) => out.push(f64::from(u8::from(*b))),
                     Value::Text(_) if from_range => out.push(0.0),
                     other => out.push(to_num(other)?),
@@ -614,6 +637,7 @@ impl<'e> Cx<'e> {
                     }
                 }
                 Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
+                Value::Places(p) => p.data.first().cloned().unwrap_or(Value::Empty),
                 other => self.deref(other)?,
             }),
             UnOp::Spill => Ok(match v {
@@ -650,6 +674,7 @@ impl<'e> Cx<'e> {
                 Value::Err(e) => Value::Err(e),
                 _ => Value::Err(ErrKind::Ref),
             }),
+            UnOp::Pos if matches!(v, Value::Places(_)) => Ok(v),
             UnOp::Neg | UnOp::Pos | UnOp::Percent => {
                 let v = self.deref(v)?;
                 let f = |x: &Value| -> Value {
@@ -686,8 +711,17 @@ impl<'e> Cx<'e> {
 
     fn binary(&mut self, op: BinOp, a: Value, b: Value) -> R<Value> {
         match op {
-            BinOp::Range => Ok(match (a, b) {
-                (Value::Ref(x), Value::Ref(y)) if x.sheet == y.sheet => Value::Ref(AreaRef {
+            BinOp::Range => {
+                // From the first cell of all to the last.
+                let areas = match areas_of(a, b) {
+                    Ok((mut x, y)) => {
+                        x.extend(y);
+                        x
+                    }
+                    Err(e) => return Ok(Value::Err(e)),
+                };
+                self.eng.tick(areas.len() as u64)?;
+                let grow = |x: AreaRef, y: AreaRef| AreaRef {
                     sheet: x.sheet,
                     range: Range {
                         r1: x.range.r1.min(y.range.r1),
@@ -695,35 +729,44 @@ impl<'e> Cx<'e> {
                         r2: x.range.r2.max(y.range.r2),
                         c2: x.range.c2.max(y.range.c2),
                     },
-                }),
-                (Value::Err(e), _) | (_, Value::Err(e)) => Value::Err(e),
-                _ => Value::Err(ErrKind::Ref),
-            }),
+                };
+                Ok(areas
+                    .into_iter()
+                    .reduce(grow)
+                    .map_or(Value::Err(ErrKind::Value), Value::Ref))
+            }
             BinOp::Union => {
-                let mut areas = Vec::new();
-                for v in [a, b] {
-                    match v {
-                        Value::Ref(x) => areas.push(x),
-                        Value::Refs(xs) => areas.extend(xs.iter().copied()),
-                        Value::Err(e) => return Ok(Value::Err(e)),
-                        _ => return Ok(Value::Err(ErrKind::Value)),
-                    }
-                }
+                let (mut areas, more) = match areas_of(a, b) {
+                    Ok(both) => both,
+                    Err(e) => return Ok(Value::Err(e)),
+                };
+                self.eng.tick((areas.len() + more.len()) as u64)?;
+                areas.extend(more);
                 Ok(Value::Refs(Arc::new(areas)))
             }
-            BinOp::Intersect => Ok(match (a, b) {
-                (Value::Ref(x), Value::Ref(y)) if x.sheet == y.sheet => {
-                    match x.range.intersect(&y.range) {
-                        Some(range) => Value::Ref(AreaRef {
-                            sheet: x.sheet,
-                            range,
-                        }),
-                        None => Value::Err(ErrKind::Null),
+            BinOp::Intersect => {
+                let (x, y) = match areas_of(a, b) {
+                    Ok(both) => both,
+                    Err(e) => return Ok(Value::Err(e)),
+                };
+                self.eng.tick(x.len() as u64 * y.len() as u64)?;
+                let mut common = Vec::new();
+                for x in &x {
+                    for y in &y {
+                        if let Some(range) = x.range.intersect(&y.range) {
+                            common.push(AreaRef {
+                                sheet: x.sheet,
+                                range,
+                            });
+                        }
                     }
                 }
-                (Value::Err(e), _) | (_, Value::Err(e)) => Value::Err(e),
-                _ => Value::Err(ErrKind::Null),
-            }),
+                Ok(match common[..] {
+                    [] => Value::Err(ErrKind::Null),
+                    [one] => Value::Ref(one),
+                    _ => Value::Refs(Arc::new(common)),
+                })
+            }
             _ => {
                 let a = self.deref(a)?;
                 let b = self.deref(b)?;
@@ -777,7 +820,18 @@ impl<'e> Cx<'e> {
                 other => other?,
             });
         }
+        if !left_out(def.name, args, &mut vals) {
+            return Ok(Value::Err(ErrKind::NA));
+        }
         self.call_known(def, vals)
+    }
+
+    /// Calls a function that is surely there with these values.
+    pub fn call_function(&mut self, name: &str, args: &[Value]) -> R<Value> {
+        match functions::lookup(name) {
+            Some(def) => self.call_known(def, args.to_vec()),
+            None => Ok(Value::Err(ErrKind::Name)),
+        }
     }
 
     /// Calls a function with the values of its arguments.
@@ -789,11 +843,59 @@ impl<'e> Cx<'e> {
                     crate::date::take_used();
                     return Err(Stop::Unknown(SINCE_1904.into()));
                 }
+                let mut args = args;
+                if functions::from_tool_pak(def.name) {
+                    // These take the value of each cell of several.
+                    for v in &mut args {
+                        let Value::Places(p) = v else { continue };
+                        let one = |v: &Value| match v {
+                            Value::Ref(r) if r.range.area() > 1 => Ok(Value::Err(ErrKind::Value)),
+                            v => self.first(v),
+                        };
+                        let data: R<Vec<Value>> = p.data.iter().map(one).collect();
+                        *v = Value::Array(Arc::new(Array::new(p.rows, p.cols, data?)));
+                    }
+                }
+                if args.iter().any(|v| matches!(v, Value::Places(_))) {
+                    match self.over_places(def, lift, &mut args) {
+                        Err(Stop::Err(e)) => return Ok(Value::Err(e)),
+                        Ok(None) => {}
+                        done => return done.map(|v| v.unwrap_or(Value::Empty)),
+                    }
+                }
+                if let Some(v) = several_areas(def.name, &mut args) {
+                    return Ok(v);
+                }
+                if passes_errors(def.name) {
+                    let lists = if def.name == "FILTER" { 2 } else { args.len() };
+                    if let Some(e) = args.iter().take(lists).find(|v| v.is_err()) {
+                        return Ok(e.clone());
+                    }
+                }
+                if functions::from_tool_pak(def.name) {
+                    strictly(def, lift, &mut args)?;
+                }
                 let mut vals = Vec::with_capacity(args.len());
                 let mut lifted = false;
                 for (i, mut v) in args.into_iter().enumerate() {
                     if lifts(lift, i) {
-                        v = self.deref(v)?;
+                        let cells = matches!(v, Value::Ref(_));
+                        v = if cells && looks_at_first(def.name, i) {
+                            self.first(&v)?
+                        } else {
+                            self.deref(v)?
+                        };
+                        if cells && matches!(v, Value::Empty) && tells_empty(def.name, i) {
+                            v = Value::Num(0.0);
+                        }
+                        // The number of a row or column is no text in a cell.
+                        if cells
+                            && i == 2
+                            && matches!(v, Value::Text(_))
+                            && matches!(def.name, "VLOOKUP" | "HLOOKUP" | "MATCH")
+                        {
+                            return Ok(Value::Err(ErrKind::Ref));
+                        }
                         lifted |= matches!(v, Value::Array(_));
                     }
                     vals.push(v);
@@ -809,6 +911,220 @@ impl<'e> Cx<'e> {
             Err(Stop::Err(e)) => Ok(Value::Err(e)),
             other => other,
         }
+    }
+
+    /// Calls a function that was given lists of references: for each of them, or
+    /// with values in their place. Then the arguments are changed and nothing
+    /// is given back.
+    fn over_places(
+        &mut self,
+        def: &functions::FuncDef,
+        lift: u32,
+        args: &mut [Value],
+    ) -> R<Option<Value>> {
+        const EACH: &[&str] = &[
+            "N",
+            "T",
+            "SUBTOTAL",
+            "SUMIF",
+            "SUMIFS",
+            "COUNTIF",
+            "COUNTIFS",
+            "AVERAGEIF",
+            "AVERAGEIFS",
+            "MAXIFS",
+            "MINIFS",
+            "ROW",
+            "COLUMN",
+            "AREAS",
+            "COUNTBLANK",
+            "OFFSET",
+            "ISFORMULA",
+            "FORMULATEXT",
+            "RANK",
+            "RANK.EQ",
+            "RANK.AVG",
+        ];
+        // These look at the first cell of each only.
+        const FIRSTS: &[&str] = &[
+            "SUM",
+            "MAX",
+            "MIN",
+            "AVERAGE",
+            "PRODUCT",
+            "SUMSQ",
+            "STDEV",
+            "STDEV.S",
+            "STDEV.P",
+            "STDEVP",
+            "VAR",
+            "VAR.S",
+            "VAR.P",
+            "VARP",
+            "GEOMEAN",
+            "DEVSQ",
+            "NPV",
+            "FREQUENCY",
+        ];
+        // These are handed the references themselves.
+        const WHOLE: &[&str] = &["MAP", "REDUCE"];
+        const VALUES: &[&str] = &[
+            "TRANSPOSE",
+            "SORT",
+            "VSTACK",
+            "HSTACK",
+            "TOCOL",
+            "TOROW",
+            "TYPE",
+            "ROWS",
+            "COLUMNS",
+            "ISREF",
+        ];
+        const NOT_FOUND: &[&str] = &[
+            "MEDIAN",
+            "AND",
+            "OR",
+            "XOR",
+            "LARGE",
+            "SMALL",
+            "MODE.SNGL",
+            "MODE",
+            "MATCH",
+            "VLOOKUP",
+            "HLOOKUP",
+            "LOOKUP",
+            "XLOOKUP",
+            "XMATCH",
+            "SHEET",
+            "KURT",
+            "PERCENTILE.INC",
+        ];
+        const REFUSED: &[&str] = &["CONCAT", "TEXTJOIN", "GCD", "MULTINOMIAL", "IRR"];
+        if WHOLE.contains(&def.name) {
+            return Ok(None);
+        }
+        if NOT_FOUND.contains(&def.name) {
+            return Err(ErrKind::NA.into());
+        }
+        if REFUSED.contains(&def.name) {
+            return Err(ErrKind::Value.into());
+        }
+        if let (&[Value::Places(ref p)], "COUNT" | "COUNTA" | "SUMPRODUCT") = (&*args, def.name) {
+            let n = if def.name == "COUNTA" {
+                p.data.len()
+            } else {
+                0
+            };
+            return Ok(Some(Value::Num(n as f64)));
+        }
+        if !EACH.contains(&def.name) {
+            for (i, v) in args.iter_mut().enumerate() {
+                let Value::Places(p) = v else { continue };
+                self.eng.tick(p.data.len() as u64)?;
+                if FIRSTS.contains(&def.name) && p.data.len() > 1 {
+                    let data = p.data.iter().map(|v| self.first(v)).collect::<R<_>>()?;
+                    *v = Value::Array(Arc::new(Array::new(p.rows, p.cols, data)));
+                } else if lifts(lift, i) || VALUES.contains(&def.name) {
+                    *v = Value::Array(Arc::new(p.values()));
+                } else {
+                    return Err(functions::open_question("for a list of references here"));
+                }
+            }
+            return Ok(None);
+        }
+        let mut lists = vec![false; args.len()];
+        for (i, v) in args.iter_mut().enumerate() {
+            let number = i == 0 && def.name == "SUBTOTAL" || i > 0 && def.name == "OFFSET";
+            if lifts(lift, i) && !matches!(v, Value::Places(_)) || number {
+                *v = self.deref(v.clone())?;
+                lists[i] = matches!(v, Value::Array(_));
+            } else {
+                lists[i] = matches!(v, Value::Places(_));
+            }
+        }
+        // Grids of the same shape to go through.
+        let grids: Vec<Value> = args
+            .iter()
+            .zip(&lists)
+            .filter(|(_, l)| **l)
+            .map(|(v, _)| match v {
+                Value::Places(p) => {
+                    Value::Array(Arc::new(Array::new(p.rows, p.cols, p.data.clone())))
+                }
+                v => v.clone(),
+            })
+            .collect();
+        let refs: Vec<&Value> = grids.iter().collect();
+        let all = shape(&refs)?;
+        self.eng.tick(all.count() * args.len() as u64)?;
+        let mut data = Vec::with_capacity(all.count() as usize);
+        for (r, c) in all.places() {
+            let mut one = args.to_vec();
+            let mut wrong = None;
+            let mut next = grids.iter();
+            for (v, _) in one.iter_mut().zip(&lists).filter(|(_, l)| **l) {
+                let place = matches!(v, Value::Places(_));
+                *v = next.next().map_or(Value::Empty, |g| at(g, r, c));
+                if let (true, Value::Err(e)) = (place, &*v) {
+                    wrong = wrong.or(Some(*e));
+                }
+                if matches!(def.name, "N" | "T") {
+                    *v = self.first(v)?;
+                }
+            }
+            data.push(match wrong {
+                Some(e) => Value::Err(e),
+                None => {
+                    let v = self.apply(def, &one)?;
+                    if def.name == "OFFSET" {
+                        v
+                    } else {
+                        self.first(&v)?
+                    }
+                }
+            });
+        }
+        if def.name == "OFFSET" {
+            return Ok(Some(Value::Places(Arc::new(Places {
+                rows: all.rows,
+                cols: all.cols,
+                data,
+            }))));
+        }
+        Ok(Some(all.grid(data)))
+    }
+
+    /// The references a function gives for each value of some arguments.
+    pub fn places(
+        &mut self,
+        args: &[Value],
+        mut f: impl FnMut(&mut Self, &[Value]) -> R<Value>,
+    ) -> R<Value> {
+        let vals = args
+            .iter()
+            .map(|v| self.deref(v.clone()))
+            .collect::<R<Vec<_>>>()?;
+        let all = shape(&vals.iter().collect::<Vec<_>>())?;
+        if all.more > 0 {
+            return Err(functions::open_question("for so many references"));
+        }
+        self.eng.tick(all.count() * 4)?;
+        self.room(all.count() as usize)?;
+        let mut data = Vec::with_capacity(all.count() as usize);
+        for (r, c) in all.places() {
+            let one: Vec<Value> = vals.iter().map(|v| at(v, r, c)).collect();
+            data.push(match f(self, &one) {
+                Err(Stop::Err(e)) => Value::Err(e),
+                Ok(v @ (Value::Ref(_) | Value::Err(_))) => v,
+                Ok(_) => return Err(functions::open_question("for a list of references here")),
+                stop => return stop,
+            });
+        }
+        Ok(Value::Places(Arc::new(Places {
+            rows: all.rows,
+            cols: all.cols,
+            data,
+        })))
     }
 
     /// Calls a function for each value of the arguments that take one.
@@ -829,12 +1145,30 @@ impl<'e> Cx<'e> {
                     one[i] = at(v, r, c);
                 }
             }
-            let v = self.apply(def, &one)?;
+            // Of cells no part is cut out for each of several sizes.
+            let v = if matches!(def.name, "TAKE" | "DROP") && matches!(vals[0], Value::Ref(_)) {
+                Value::Err(ErrKind::Value)
+            } else {
+                self.apply(def, &one)?
+            };
             data.push(match v {
                 Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
                 Value::Ref(_) | Value::Refs(_) => self.first(&v)?,
                 other => other,
             });
+        }
+        // Where one of several rows asked for lies outside of the table, or
+        // is no number, all do.
+        if let ("VLOOKUP" | "HLOOKUP", Some(Value::Array(rows))) = (def.name, vals.get(2)) {
+            let below = |v: &Value| matches!(v, Value::Num(n) if *n < 1.0);
+            if rows.data.iter().any(below) {
+                return Ok(Value::Err(ErrKind::Value));
+            }
+            let outside = |v: &Value| matches!(v, Value::Err(ErrKind::Ref));
+            let text = |v: &Value| matches!(v, Value::Text(_));
+            if data.iter().any(outside) || rows.data.iter().any(text) {
+                return Ok(Value::Err(ErrKind::Ref));
+            }
         }
         Ok(all.grid(data))
     }
@@ -894,7 +1228,17 @@ impl<'e> Cx<'e> {
     }
 
     /// Calls a function made with `LAMBDA`.
+    /// Where it does not take as many arguments, nothing comes of all that the
+    /// caller makes with it.
     pub fn apply_lambda(&mut self, l: &Lambda, args: Vec<Value>) -> R<Value> {
+        let takes = match &*l.body {
+            Expr::Func(name) => functions::lookup(name)
+                .is_none_or(|d| (d.min as usize..=d.max as usize).contains(&args.len())),
+            _ => args.len() <= l.params.len() && l.params[args.len()..].iter().all(|p| p.1),
+        };
+        if !takes {
+            return Err(ErrKind::Value.into());
+        }
         self.run_lambda(l, args.into_iter().map(Some).collect())
     }
 
@@ -1141,26 +1485,7 @@ impl<'e> Cx<'e> {
         let v = self.deref(v)?;
         if matches!(v, Value::Array(_)) {
             let vals = self.each_value(v, &args[1..])?;
-            return self.each_place(&vals, |cx, one| {
-                let (v, rest) = (&one[0], &one[1..]);
-                if v.is_err() {
-                    return Ok(v.clone());
-                }
-                for pair in rest.as_chunks::<2>().0 {
-                    if pair[0].is_err() {
-                        return Ok(pair[0].clone());
-                    }
-                    let (order, cost) = compare_counted(v, &pair[0]);
-                    cx.eng.tick(cost)?;
-                    if order == Ordering::Equal && same_kind(v, &pair[0]) {
-                        return Ok(zero_if_empty(pair[1].clone()));
-                    }
-                }
-                Ok(match rest.len() % 2 {
-                    1 => zero_if_empty(rest[rest.len() - 1].clone()),
-                    _ => Value::Err(ErrKind::NA),
-                })
-            });
+            return self.each_place(&vals, switched);
         }
         if v.is_err() {
             return Ok(v);
@@ -1169,6 +1494,16 @@ impl<'e> Cx<'e> {
         let mut i = 0;
         while i + 1 < rest.len() {
             let k = self.eval(&rest[i])?;
+            let k = self.deref(k)?;
+            if matches!(k, Value::Array(_)) && i == 0 {
+                // Several values to compare with give several results.
+                let mut vals = vec![v.clone(), k];
+                for a in &rest[1..] {
+                    let a = self.eval(a)?;
+                    vals.push(self.deref(a)?);
+                }
+                return self.each_place(&vals, switched);
+            }
             let k = self.scalar(&k)?;
             if k.is_err() {
                 return Ok(k);
@@ -1459,7 +1794,7 @@ impl Engine {
                     Some(def) => {
                         // INDEX with a row or a column picked gives one
                         // cell; only a 0 or a gap asks for a whole line.
-                        if picks_one(def.name, args) {
+                        if self.picks_one(def.name, args, sheet) {
                             stack.extend(args[1..].iter());
                             continue;
                         }
@@ -1603,6 +1938,13 @@ impl Engine {
                         }
                     }
                     Some(def) => {
+                        // What kind its value has depends on how many there
+                        // are, also where it is only one.
+                        if def.name == "TYPE"
+                            && !matches!(args[0].unparen(), Expr::Ref(r) if r.area.kind == AreaKind::Cell)
+                        {
+                            return true;
+                        }
                         // Older versions of Excel give one number here.
                         if plain
                             && matches!(def.name, "ROW" | "COLUMN")
@@ -1611,7 +1953,7 @@ impl Engine {
                             return true;
                         }
                         if single && def.array && !asks_for_one_place(def.name, args) {
-                            if !picks_one(def.name, args) {
+                            if !self.picks_one(def.name, args, sheet) {
                                 return true;
                             }
                         }
@@ -1621,7 +1963,14 @@ impl Engine {
                             Kind::Special => stack.extend(args.iter().map(|a| (a, single))),
                             Kind::Fn { lift, .. } => {
                                 for (i, a) in args.iter().enumerate() {
-                                    stack.push((a, lifts(lift, i)));
+                                    // For several distances or texts these give
+                                    // several references.
+                                    let many = match def.name {
+                                        "OFFSET" => i > 0,
+                                        "INDIRECT" => true,
+                                        _ => false,
+                                    };
+                                    stack.push((a, many || lifts(lift, i)));
                                 }
                             }
                         }
@@ -1645,6 +1994,298 @@ impl Engine {
     }
 }
 
+/// The areas on both sides of an operator between references, all on one
+/// sheet.
+fn areas_of(a: Value, b: Value) -> Result<(Vec<AreaRef>, Vec<AreaRef>), ErrKind> {
+    let of = |v: Value| {
+        // Of a list of references the first one counts.
+        let v = match v {
+            Value::Places(p) => p.data.first().cloned().unwrap_or(Value::Empty),
+            v => v,
+        };
+        match v {
+            Value::Ref(x) => Ok(vec![x]),
+            Value::Refs(xs) => Ok(xs.to_vec()),
+            Value::Err(e) => Err(e),
+            _ => Err(ErrKind::Value),
+        }
+    };
+    let (a, b) = (of(a)?, of(b)?);
+    let one = a.first().map(|x| x.sheet);
+    if a.iter().chain(&b).any(|x| Some(x.sheet) != one) {
+        return Err(ErrKind::Value);
+    }
+    Ok((a, b))
+}
+
+/// Whether the function looks at the first cell only of a range in this
+/// argument, though it goes through an array.
+fn looks_at_first(name: &str, i: usize) -> bool {
+    match name {
+        "LINEST" | "LOGEST" => i >= 2,
+        "GROWTH" | "TREND" => i == 3,
+        "MATCH" => i == 2,
+        "N" => true,
+        _ => false,
+    }
+}
+
+/// Whether an empty cell is a 0 for the function, while an argument left out
+/// is something else.
+fn tells_empty(name: &str, i: usize) -> bool {
+    name.starts_with("FORECAST.ETS")
+        || i == 2 && matches!(name, "ADDRESS" | "TEXTAFTER" | "TEXTBEFORE")
+        || i == 1 && matches!(name, "ERF" | "WEEKNUM")
+        || i == 3 && name == "XMATCH"
+        || i == 5 && name == "XLOOKUP"
+        || matches!(i, 4 | 7) && name == "ACCRINT"
+        || i == 3 && name == "ACCRINTM"
+        || i == 1
+            && matches!(
+                name,
+                "BIN2HEX"
+                    | "BIN2OCT"
+                    | "DEC2BIN"
+                    | "DEC2HEX"
+                    | "DEC2OCT"
+                    | "HEX2BIN"
+                    | "HEX2OCT"
+                    | "OCT2BIN"
+                    | "OCT2HEX"
+            )
+        || matches!(
+            name,
+            "LINEST"
+                | "LOGEST"
+                | "GROWTH"
+                | "TREND"
+                | "TAKE"
+                | "DROP"
+                | "EXPAND"
+                | "WRAPROWS"
+                | "WRAPCOLS"
+                | "GROUPBY"
+                | "PIVOTBY"
+                | "NETWORKDAYS.INTL"
+                | "WORKDAY.INTL"
+        )
+}
+
+/// Whether an error given in place of a list is what comes out, though the
+/// function itself would look at the list first.
+fn passes_errors(name: &str) -> bool {
+    matches!(
+        name,
+        "CHISQ.TEST"
+            | "CHITEST"
+            | "CORREL"
+            | "COVAR"
+            | "COVARIANCE.P"
+            | "COVARIANCE.S"
+            | "FILTER"
+            | "FORECAST"
+            | "FORECAST.ETS"
+            | "FORECAST.ETS.CONFINT"
+            | "FORECAST.ETS.SEASONALITY"
+            | "FORECAST.ETS.STAT"
+            | "FORECAST.LINEAR"
+            | "HLOOKUP"
+            | "HYPERLINK"
+            | "INTERCEPT"
+            | "MATCH"
+            | "PEARSON"
+            | "PROB"
+            | "RSQ"
+            | "SLOPE"
+            | "SORT"
+            | "SORTBY"
+            | "STEYX"
+            | "SUMPRODUCT"
+            | "SUMX2MY2"
+            | "SUMX2PY2"
+            | "SUMXMY2"
+            | "T.TEST"
+            | "TTEST"
+            | "VLOOKUP"
+            | "XMATCH"
+    )
+}
+
+/// Looks after arguments that are several areas, as in `ROWS((A1,C1:C3))`:
+/// most functions take none and give an error, which differs, and a few look
+/// at the first area only.
+fn several_areas(name: &str, args: &mut [Value]) -> Option<Value> {
+    for (i, v) in args.iter_mut().enumerate() {
+        let Value::Refs(areas) = v else { continue };
+        // The same cells on several sheets are something else.
+        if areas.windows(2).any(|w| w[0].sheet != w[1].sheet) {
+            continue;
+        }
+        let e = match (name, i) {
+            ("N" | "T" | "SHEET" | "FORMULATEXT" | "ISFORMULA", _) => {
+                *v = areas.first().map_or(Value::Empty, |a| Value::Ref(*a));
+                continue;
+            }
+            ("EXPAND", 3)
+            | ("TEXTSPLIT", 5)
+            | ("VALUETOTEXT", 0)
+            | ("CHOOSECOLS" | "CHOOSEROWS", 1..)
+            | ("FILTER", 2)
+            | ("LINEST" | "LOGEST", 2..)
+            | ("GROWTH" | "TREND", 3)
+            | ("TEXTAFTER" | "TEXTBEFORE", 1)
+            | ("TEXTJOIN", 0) => {
+                *v = Value::Err(ErrKind::Value);
+                continue;
+            }
+            (
+                "ROW" | "ROWS" | "COLUMN" | "COLUMNS" | "CHOOSECOLS" | "CHOOSEROWS" | "FILTER"
+                | "GROWTH" | "LINEST" | "LOGEST" | "TREND",
+                _,
+            )
+            | ("HLOOKUP" | "VLOOKUP" | "MATCH", 2) => ErrKind::Ref,
+            ("HLOOKUP" | "VLOOKUP" | "MATCH" | "LOOKUP" | "XLOOKUP" | "XMATCH", 1)
+            | ("LOOKUP" | "XLOOKUP", 2) => ErrKind::NA,
+            (
+                "AGGREGATE" | "CORREL" | "COVAR" | "COVARIANCE.P" | "COVARIANCE.S" | "F.TEST"
+                | "FORECAST" | "FORECAST.LINEAR" | "FTEST" | "FVSCHEDULE" | "GCD" | "HYPERLINK"
+                | "IMPRODUCT" | "IMSUM" | "INDIRECT" | "INTERCEPT" | "LCM" | "MODE" | "MODE.MULT"
+                | "MODE.SNGL" | "MULTINOMIAL" | "NETWORKDAYS" | "NETWORKDAYS.INTL" | "PEARSON"
+                | "PROB" | "RSQ" | "SERIESSUM" | "SLOPE" | "SORT" | "STEYX" | "TEXTSPLIT"
+                | "UNIQUE" | "WORKDAY" | "WORKDAY.INTL" | "XIRR" | "XNPV",
+                _,
+            )
+            | ("INDEX" | "OFFSET", 1..)
+            | ("SUBTOTAL", 0) => {
+                if name == "AGGREGATE" && i >= 2 {
+                    continue;
+                }
+                if name == "WORKDAY.INTL" && i == 2 {
+                    ErrKind::Num
+                } else {
+                    ErrKind::Value
+                }
+            }
+            _ => continue,
+        };
+        return Some(Value::Err(e));
+    }
+    None
+}
+
+/// The functions of the old Analysis ToolPak take no truth values and no
+/// ranges of several cells, though arrays, and an argument left out is
+/// missing. Each such argument becomes the error Excel gives for it.
+fn strictly(def: &functions::FuncDef, lift: u32, args: &mut [Value]) -> R<()> {
+    let of = |v: &Value, needed: bool| match v {
+        Value::Bool(_) => Some(ErrKind::Value),
+        Value::Empty if needed => Some(ErrKind::NA),
+        Value::Ref(r) if r.range.area() > 1 => Some(ErrKind::Value),
+        _ => None,
+    };
+    // The par of a bond may be left out, and how to count is a truth value.
+    let free = |i: usize| match def.name {
+        "ACCRINT" => i == 4 || i == 7,
+        "ACCRINTM" => i == 3,
+        _ => false,
+    };
+    // Lists of numbers are no single values, but must be there.
+    let lists = match def.name {
+        "FVSCHEDULE" => 1..2,
+        "XIRR" => 0..2,
+        "XNPV" => 1..3,
+        _ => 0..0,
+    };
+    for v in &mut args[lists] {
+        if let Some(e) = match &*v {
+            Value::Ref(_) | Value::Text(_) => None,
+            v => of(v, true),
+        } {
+            *v = Value::Err(e);
+        }
+    }
+    let arrays = args.iter().any(|v| matches!(v, Value::Array(_)));
+    for (i, v) in args.iter_mut().enumerate().filter(|(i, _)| lifts(lift, *i)) {
+        if free(i) && (matches!(v, Value::Empty) || i == 7 && matches!(v, Value::Bool(_))) {
+            continue;
+        }
+        // Which days are free is looked at in a way of its own.
+        if i == 2 && def.name.ends_with("DAYS.INTL") || i == 2 && def.name == "WORKDAY.INTL" {
+            if v.is_err() {
+                *v = Value::Err(if def.name == "WORKDAY.INTL" {
+                    ErrKind::Num
+                } else {
+                    ErrKind::Value
+                });
+            }
+            continue;
+        }
+        if let Value::Array(a) = v {
+            if a.data.iter().any(|v| matches!(v, Value::Bool(_))) {
+                let data = a.data.iter().map(|v| match of(v, false) {
+                    Some(e) => Value::Err(e),
+                    None => v.clone(),
+                });
+                *v = Value::Array(Arc::new(Array::new(a.rows, a.cols, data.collect())));
+            }
+        } else if let Some(e) = of(v, i < def.min as usize) {
+            if arrays && matches!(v, Value::Ref(_)) {
+                return Err(functions::open_question("for an array beside a range here"));
+            }
+            *v = Value::Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Looks after arguments that are left out where Excel does not take them for
+/// empty cells. False says that it gives `#N/A`.
+fn left_out(name: &str, args: &[Expr], vals: &mut Vec<Value>) -> bool {
+    // What a name stands for may be nothing too.
+    let nothing = |i: usize, v: &Value| {
+        matches!(v, Value::Empty) && matches!(args[i].unparen(), Expr::Missing | Expr::Name(_))
+    };
+    match name {
+        "GCD" | "LCM" | "MULTINOMIAL" | "IMSUM" | "IMPRODUCT" | "PRODUCT" => {
+            if name != "PRODUCT" && vals.first().is_some_and(|v| nothing(0, v)) {
+                return false;
+            }
+            let mut i = 0;
+            vals.retain(|v| {
+                i += 1;
+                !nothing(i - 1, v)
+            });
+        }
+        "TEXTJOIN" if vals.get(1).is_some_and(|v| nothing(1, v)) => vals[1] = Value::Bool(true),
+        "ADDRESS" if vals.get(4).is_some_and(|v| nothing(4, v)) => vals.truncate(4),
+        "BINOM.DIST.RANGE" | "PROB" if vals.get(3).is_some_and(|v| nothing(3, v)) => {
+            vals[3] = vals[2].clone();
+        }
+        "CEILING.MATH" | "FLOOR.MATH" | "CEILING.PRECISE" | "FLOOR.PRECISE" | "ISO.CEILING"
+        | "SEQUENCE" | "MAKEARRAY" | "FIXED" | "PERCENTRANK" | "PERCENTRANK.INC"
+        | "PERCENTRANK.EXC" => {
+            let default = |i: usize| match (name, i) {
+                ("SEQUENCE", _) | ("MAKEARRAY", 0 | 1) => Some(1.0),
+                ("FIXED", 1) => Some(2.0),
+                ("PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC", 2) => Some(3.0),
+                (
+                    "FIXED" | "MAKEARRAY" | "PERCENTRANK" | "PERCENTRANK.INC" | "PERCENTRANK.EXC",
+                    _,
+                ) => None,
+                (_, 1) => Some(1.0),
+                _ => None,
+            };
+            for (i, v) in vals.iter_mut().enumerate() {
+                if let (true, Some(n)) = (nothing(i, v), default(i)) {
+                    *v = Value::Num(n);
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 /// Whether this is `ROW` or `COLUMN` of one cell, which gives one number
 /// though of a range it gives many.
 pub fn asks_for_one_place(name: &str, args: &[Expr]) -> bool {
@@ -1658,7 +2299,8 @@ pub fn asks_for_one_place(name: &str, args: &[Expr]) -> bool {
                 Expr::Table(t) => t.is_one_cell(),
                 Expr::Call(name, args) => {
                     name == "INDEX"
-                        && picks_one("INDEX", args)
+                        && args.len() > 2
+                        && picks_place(args)
                         && args[1..]
                             .iter()
                             .all(|a| matches!(a.unparen(), Expr::Num(_)))
@@ -1669,11 +2311,39 @@ pub fn asks_for_one_place(name: &str, args: &[Expr]) -> bool {
         }
 }
 
-/// Whether this is `INDEX` with a row or a column picked, which gives one
-/// cell; only a 0 or a gap asks for a whole line.
-pub fn picks_one(name: &str, args: &[Expr]) -> bool {
-    name == "INDEX"
-        && args.len() >= 2
+impl Engine {
+    /// Whether this is surely a single row or column. With a row alone, `INDEX`
+    /// gives all of the row where there are several columns.
+    fn is_line(&self, e: &Expr, sheet: u32) -> bool {
+        let e = match e.unparen() {
+            Expr::Name(n) => match self.name(n, sheet) {
+                Some(def) => def.expr.unparen(),
+                None => return false,
+            },
+            e => e,
+        };
+        match e {
+            Expr::Ref(r) => {
+                let a = r.area.range;
+                !matches!(r.sheet, Some(SheetRef::Span(..))) && (a.r1 == a.r2 || a.c1 == a.c2)
+            }
+            Expr::Table(t) => t.is_one_cell() || t.columns.as_ref().is_some_and(|(a, b)| a == b),
+            Expr::Array(rows) => rows.len() == 1 || rows.iter().all(|r| r.len() == 1),
+            _ => false,
+        }
+    }
+
+    /// Whether this is `INDEX` with a row or a column picked, which gives one
+    /// cell; a 0 or a gap asks for a whole line, and so does a row alone.
+    pub fn picks_one(&self, name: &str, args: &[Expr], sheet: u32) -> bool {
+        name == "INDEX" && picks_place(args) && (args.len() > 2 || self.is_line(&args[0], sheet))
+    }
+}
+
+/// Whether neither the row nor the column that `INDEX` is given is a 0 or a
+/// gap.
+fn picks_place(args: &[Expr]) -> bool {
+    args.len() >= 2
         && !args[1..].iter().any(|a| {
             matches!(a.unparen(), Expr::Missing) || matches!(a.unparen(), Expr::Num(n) if *n == 0.0)
         })
@@ -1869,6 +2539,7 @@ fn searches(name: &str) -> bool {
 fn cells(v: &Value) -> u64 {
     match v {
         Value::Array(a) => a.data.len().saturating_sub(8) as u64,
+        Value::Places(p) => p.data.len() as u64,
         _ => 0,
     }
 }
@@ -1964,4 +2635,26 @@ pub fn power(x: f64, y: f64) -> Result<f64, ErrKind> {
         return Err(ErrKind::Num);
     }
     Ok(r)
+}
+
+/// What `SWITCH` gives for single values: the one to look for, and pairs.
+fn switched(cx: &mut Cx, one: &[Value]) -> R<Value> {
+    let (v, rest) = (&one[0], &one[1..]);
+    if v.is_err() {
+        return Ok(v.clone());
+    }
+    for pair in rest.as_chunks::<2>().0 {
+        if pair[0].is_err() {
+            return Ok(pair[0].clone());
+        }
+        let (order, cost) = compare_counted(v, &pair[0]);
+        cx.eng.tick(cost)?;
+        if order == Ordering::Equal && same_kind(v, &pair[0]) {
+            return Ok(zero_if_empty(pair[1].clone()));
+        }
+    }
+    Ok(match rest.len() % 2 {
+        1 => zero_if_empty(rest[rest.len() - 1].clone()),
+        _ => Value::Err(ErrKind::NA),
+    })
 }

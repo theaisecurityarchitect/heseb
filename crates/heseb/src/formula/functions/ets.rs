@@ -239,6 +239,9 @@ fn calendar(t: &[f64], months: Option<&[i64]>, gaps: &[f64]) -> R<Option<(Vec<i6
 
 /// Reads values and their times and puts them at even distances.
 fn series(cx: &Cx, values: &Value, times: &Value, completion: usize, how: usize) -> R<Series> {
+    if matches!(values, Value::Empty) || matches!(times, Value::Empty) {
+        return Err(ErrKind::Value.into());
+    }
     let (values, times) = (cx.array(values)?, cx.array(times)?);
     if values.data.len() != times.data.len() {
         return Err(ErrKind::NA.into());
@@ -344,7 +347,7 @@ impl Series {
     fn ahead(&self, target: f64) -> R<f64> {
         let h = self.steps_to(target)?;
         // Parts of a step before the first point still count as that point.
-        if h <= -(self.y.len() as f64) {
+        if h <= -(self.y.len() as f64) || h >= 1e9 {
             return Err(ErrKind::Num.into());
         }
         Ok(h)

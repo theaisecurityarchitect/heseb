@@ -125,7 +125,7 @@ fn lex(src: &str) -> Result<Vec<Lexed>, ParseError> {
                     }
                 }
                 let text: String = chars[start..i].iter().collect();
-                let n: f64 = text
+                let n: f64 = crate::formula::value::fifteen(&text)
                     .parse()
                     .map_err(|_| ParseError::new(pos, format!("\"{text}\" is not a number")))?;
                 if !n.is_finite() {
@@ -387,6 +387,7 @@ pub fn parse_with(src: &str, is_name: &dyn Fn(&str) -> bool) -> Result<Expr, Par
         i: 0,
         depth: 0,
         applied: 0,
+        joins: false,
     };
     let mut e = p.expr().map_err(shift)?;
     Settle {
@@ -447,6 +448,8 @@ struct Parser {
     depth: usize,
     /// How many results were called like functions.
     applied: usize,
+    /// Whether a comma joins ranges here, which it does in parentheses.
+    joins: bool,
 }
 
 /// The names `LET` and `LAMBDA` give to values, for a call of one of them.
@@ -563,6 +566,8 @@ impl Settle<'_> {
                 "PIVOTBY" => i == 3,
                 "IF" | "CHOOSE" | "SWITCH" => i > 0 && want,
                 "IFS" => i % 2 == 1 && want,
+                // Functions above their names, inside another stack.
+                "HSTACK" | "VSTACK" => want,
                 _ => !known,
             };
             match a {
@@ -575,6 +580,10 @@ impl Settle<'_> {
                     for f in fs {
                         self.expr(f, true);
                     }
+                }
+                // Elsewhere a list of functions is a slip.
+                Expr::Call(stack, _) if matches!(stack.as_str(), "HSTACK" | "VSTACK") => {
+                    self.expr(a, want && matches!(name, "HSTACK" | "VSTACK"));
                 }
                 a => self.expr(a, want),
             }
@@ -591,7 +600,17 @@ fn gives_function(e: &Expr) -> bool {
         Expr::Call(name, _) => {
             matches!(
                 name.as_str(),
-                "LAMBDA" | "LET" | "IF" | "IFS" | "CHOOSE" | "SWITCH"
+                "LAMBDA"
+                    | "LET"
+                    | "IF"
+                    | "IFS"
+                    | "CHOOSE"
+                    | "SWITCH"
+                    | "INDEX"
+                    | "IFERROR"
+                    | "IFNA"
+                    | "XLOOKUP"
+                    | "REDUCE"
             ) || super::functions::lookup(name).is_none()
         }
         _ => false,
@@ -688,8 +707,20 @@ impl Parser {
         Ok(e)
     }
 
-    /// A primary with the reference operators `:` and space around it.
+    /// A primary with the reference operators around it. The comma that joins
+    /// ranges binds closer than any sign: `(A1,B1*2)` is `(A1,B1)*2`.
     fn reference_expr(&mut self) -> Result<Expr, ParseError> {
+        let mut e = self.shared_expr()?;
+        while self.joins && *self.peek() == Tok::Comma {
+            self.next();
+            let rhs = self.shared_expr()?;
+            e = Expr::Binary(BinOp::Union, Box::new(e), Box::new(rhs));
+        }
+        Ok(e)
+    }
+
+    /// A primary with the reference operators `:` and space around it.
+    fn shared_expr(&mut self) -> Result<Expr, ParseError> {
         let mut lhs = self.range_expr()?;
         loop {
             // A space is the intersection of two references, and only that.
@@ -843,12 +874,9 @@ impl Parser {
             Tok::Err(e) => Ok(Expr::Error(e)),
             Tok::LParen => {
                 self.enter()?;
-                let mut e = self.expr()?;
-                while *self.peek() == Tok::Comma {
-                    self.next();
-                    let rhs = self.expr()?;
-                    e = Expr::Binary(BinOp::Union, Box::new(e), Box::new(rhs));
-                }
+                let joins = std::mem::replace(&mut self.joins, true);
+                let e = self.expr()?;
+                self.joins = joins;
                 self.depth -= 1;
                 match self.next() {
                     Tok::RParen => Ok(Expr::Paren(Box::new(e))),
@@ -1186,6 +1214,13 @@ impl Parser {
 
     /// The arguments of a call, behind its opening parenthesis.
     fn args(&mut self, name: &str, pos: usize) -> Result<Vec<Expr>, ParseError> {
+        let joins = std::mem::replace(&mut self.joins, false);
+        let args = self.separated(name, pos);
+        self.joins = joins;
+        args
+    }
+
+    fn separated(&mut self, name: &str, pos: usize) -> Result<Vec<Expr>, ParseError> {
         let mut args = Vec::new();
         if *self.peek() == Tok::RParen {
             self.next();
@@ -1291,7 +1326,7 @@ fn is_reference_like(e: &Expr) -> bool {
         Expr::Ref(_) | Expr::Name(_) | Expr::Table(_) => true,
         Expr::Paren(inner) => is_reference_like(inner),
         Expr::Unary(UnOp::Spill, _) => true,
-        Expr::Binary(BinOp::Range | BinOp::Union | BinOp::Intersect, ..) => true,
+        Expr::Binary(BinOp::Range | BinOp::Union | BinOp::Intersect, ..) | Expr::Apply(..) => true,
         Expr::Call(name, _) => is_ref_function(name),
         _ => false,
     }
@@ -1300,19 +1335,7 @@ fn is_reference_like(e: &Expr) -> bool {
 /// Functions that give a reference rather than a value.
 fn is_ref_function(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    matches!(
-        strip_prefixes(&upper),
-        "INDEX"
-            | "OFFSET"
-            | "INDIRECT"
-            | "CHOOSE"
-            | "IF"
-            | "IFS"
-            | "XLOOKUP"
-            | "SWITCH"
-            | "TAKE"
-            | "DROP"
-    )
+    super::functions::may_give_reference(strip_prefixes(&upper))
 }
 
 fn table_ref(table: String, inner: &str, pos: usize) -> Result<TableRef, ParseError> {

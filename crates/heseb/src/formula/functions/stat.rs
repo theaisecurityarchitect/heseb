@@ -1,8 +1,8 @@
 //! Counting, averages, spread, ranks and simple regression.
 
-use super::math::{aligned, matching, resized};
+use super::math::{aligned, matching, resized, things};
 use super::special::{beta_shares, binomial_density, erfc, gamma_shares, poisson_density};
-use super::{ALL, EVEN, FuncDef, MANY, NONE, ODD, func, func_a, func_e};
+use super::{ALL, EVEN, FuncDef, MANY, NONE, ODD, filled, func, func_a, func_e};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::R;
 use crate::formula::eval::{Cx, finite, to_num};
@@ -64,6 +64,7 @@ fn percentile_exc(v: &[f64], p: f64) -> Result<f64, ErrKind> {
 
 /// The pairs of numbers at the same places of two arguments.
 fn pairs(cx: &Cx, a: &Value, b: &Value) -> R<(Vec<f64>, Vec<f64>)> {
+    filled(cx, &[a.clone(), b.clone()])?;
     let (grids, _) = aligned(cx, &[a, b]).map_err(|e| match e {
         crate::formula::engine::Stop::Err(ErrKind::Value) => ErrKind::NA.into(),
         other => other,
@@ -177,7 +178,7 @@ fn count(cx: &mut Cx, a: &[Value]) -> R<Value> {
         cx.each(arg, &mut |v, from_range| {
             match v {
                 Value::Num(_) => n += 1,
-                Value::Bool(_) if !from_range => n += 1,
+                Value::Bool(_) | Value::Empty if !from_range => n += 1,
                 Value::Text(_) if !from_range && to_num(v).is_ok() => n += 1,
                 _ => {}
             }
@@ -190,12 +191,16 @@ fn count(cx: &mut Cx, a: &[Value]) -> R<Value> {
 fn counta(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let mut n = 0u64;
     for arg in a {
-        cx.each(arg, &mut |v, _| {
-            if !matches!(v, Value::Empty) {
-                n += 1;
-            }
-            Ok(())
-        })?;
+        match arg {
+            // Empty cells do not count, but empty places of an array do, and
+            // also an argument left out.
+            Value::Ref(_) | Value::Refs(_) => cx.each(arg, &mut |v, _| {
+                n += u64::from(!matches!(v, Value::Empty));
+                Ok(())
+            })?,
+            Value::Array(a) => n += (a.height() * a.cols) as u64,
+            _ => n += 1,
+        }
     }
     ok(n as f64)
 }
@@ -204,6 +209,7 @@ fn rank(cx: &mut Cx, a: &[Value], average: bool) -> R<Value> {
     let x = cx.num(&a[0])?;
     let nums = cx.numbers(&a[1..2])?;
     let ascending = match a.get(2) {
+        Some(Value::Text(_)) => return Err(ErrKind::Value.into()),
         Some(v) => cx.num(v)? != 0.0,
         None => false,
     };
@@ -230,10 +236,12 @@ fn rank(cx: &mut Cx, a: &[Value], average: bool) -> R<Value> {
 
 fn nth(cx: &mut Cx, a: &[Value], largest: bool) -> R<Value> {
     let v = sorted(cx.numbers(&a[..1])?);
-    let k = cx.num(&a[1])?.ceil();
+    let k = cx.num(&a[1])?;
     if k < 1.0 || k > v.len() as f64 {
         return Err(ErrKind::Num.into());
     }
+    // A place between two is the smaller number of both.
+    let k = if largest { k.ceil() } else { k.trunc() };
     let k = k as usize;
     ok(if largest { v[v.len() - k] } else { v[k - 1] })
 }
@@ -242,10 +250,13 @@ fn percent_rank(cx: &mut Cx, a: &[Value], inclusive: bool) -> R<Value> {
     let v = sorted(cx.numbers(&a[..1])?);
     let x = cx.num(&a[1])?;
     let sig = match a.get(2) {
-        Some(s) => cx.int(s)?,
+        Some(s) => cx.int_cut(s)?,
         None => 3,
     };
-    if v.is_empty() || sig < 1 || x < v[0] || x > v[v.len() - 1] {
+    if sig < 1 {
+        return Err(ErrKind::Num.into());
+    }
+    if v.is_empty() || x < v[0] || x > v[v.len() - 1] {
         return Err(ErrKind::NA.into());
     }
     let n = v.len() as f64;
@@ -264,7 +275,14 @@ fn percent_rank(cx: &mut Cx, a: &[Value], inclusive: bool) -> R<Value> {
         let (rl, rh) = (rank_of(below - 1), rank_of(below));
         rl + (rh - rl) * (x - lo) / (hi - lo)
     };
-    let p = 10f64.powi(sig.min(15) as i32);
+    if sig > 308 {
+        return Err(ErrKind::Div0.into());
+    }
+    if sig >= 15 {
+        // There are no more digits to cut.
+        return ok(super::math::sig15(r));
+    }
+    let p = 10f64.powi(sig as i32);
     ok((r * p).floor() / p)
 }
 
@@ -594,16 +612,25 @@ pub const FUNCS: &[FuncDef] = &[
     func("BINOM.DIST", 4, 4, ALL, binom),
     func("BINOMDIST", 4, 4, ALL, binom),
     func("PERMUTATIONA", 2, 2, ALL, |cx, a| {
-        let (n, k) = (cx.num(&a[0])?.trunc(), cx.num(&a[1])?.trunc());
+        let (n, k) = (things(cx.num(&a[0])?)?, things(cx.num(&a[1])?)?);
         if n < 0.0 || k < 0.0 {
             return Err(ErrKind::Num.into());
         }
         ok(n.powf(k))
     }),
     func_a("FREQUENCY", 2, 2, NONE, |cx, a| {
-        let data = cx.numbers(&a[..1])?;
+        let numbers = |v: &Value| match v {
+            Value::Empty => Err(ErrKind::Value.into()),
+            // What is written there itself counts only as a number.
+            Value::Text(_) | Value::Bool(_) => Ok(Vec::new()),
+            v => cx.numbers(std::slice::from_ref(v)),
+        };
+        let data = numbers(&a[0])?;
         // Each limit keeps its place; of the same ones the first counts.
-        let limits = cx.numbers(&a[1..2])?;
+        let mut limits = numbers(&a[1])?;
+        if limits.is_empty() {
+            limits.push(0.0);
+        }
         let mut order: Vec<usize> = (0..limits.len()).collect();
         order.sort_by(|a, b| limits[*a].total_cmp(&limits[*b]));
         let mut counts = vec![0.0; limits.len() + 1];
@@ -614,7 +641,8 @@ pub const FUNCS: &[FuncDef] = &[
         Ok(Array::column(counts.into_iter().map(Value::Num).collect()).into_value())
     }),
     func_a("MODE.MULT", 1, MANY, NONE, |cx, a| {
-        let v = sorted(cx.numbers(a)?);
+        let all = counted_numbers(cx, a)?;
+        let v = sorted(all.clone());
         let mut best = 1;
         let mut runs: Vec<(f64, usize)> = Vec::new();
         for x in v {
@@ -627,13 +655,16 @@ pub const FUNCS: &[FuncDef] = &[
         if best < 2 {
             return Err(ErrKind::NA.into());
         }
-        Ok(Array::column(
-            runs.into_iter()
-                .filter(|r| r.1 == best)
-                .map(|r| Value::Num(r.0))
-                .collect(),
-        )
-        .into_value())
+        // Those that are there most often, in the order in which they come.
+        let mut winners: Vec<f64> = runs.iter().filter(|r| r.1 == best).map(|r| r.0).collect();
+        let mut out = Vec::with_capacity(winners.len());
+        for x in all {
+            if let Ok(i) = winners.binary_search_by(|y| y.total_cmp(&x)) {
+                cx.eng.tick(1 + winners.len() as u64 / 64)?;
+                out.push(Value::Num(winners.remove(i)));
+            }
+        }
+        Ok(Array::column(out).into_value())
     }),
 ];
 
@@ -674,22 +705,23 @@ fn extreme_of(vals: &[Value], max: bool) -> R<Value> {
     ok(best.unwrap_or(0.0))
 }
 
-fn mode(cx: &mut Cx, a: &[Value]) -> R<Value> {
+/// The numbers that `MODE` looks at.
+fn counted_numbers(cx: &Cx, a: &[Value]) -> R<Vec<f64>> {
+    filled(cx, a)?;
+    let mut numbers = Vec::with_capacity(a.len());
     for v in a {
         match v {
-            Value::Text(_) => return Err(ErrKind::Value.into()),
             Value::Err(e) => return Err((*e).into()),
-            // Excel was seen to refuse an empty cell here.
-            Value::Ref(r)
-                if r.range.area() == 1
-                    && !matches!(cx.scalar(v)?, Value::Num(_) | Value::Err(_)) =>
-            {
-                return Err(super::open_question("for a single cell without a number"));
-            }
-            _ => {}
+            // Not even a number written as a text counts here.
+            Value::Text(_) | Value::Bool(_) => {}
+            v => numbers.push(v.clone()),
         }
     }
-    let nums = cx.numbers(a)?;
+    cx.numbers(&numbers)
+}
+
+fn mode(cx: &mut Cx, a: &[Value]) -> R<Value> {
+    let nums = counted_numbers(cx, a)?;
     // The most frequent number; of several, the one that comes first.
     let v = sorted(nums.clone());
     let mut best = 1;
@@ -786,8 +818,8 @@ fn expon(cx: &mut Cx, a: &[Value]) -> R<Value> {
 
 fn binom(cx: &mut Cx, a: &[Value]) -> R<Value> {
     let (k, n, p) = (
-        cx.num(&a[0])?.trunc(),
-        cx.num(&a[1])?.trunc(),
+        things(cx.num(&a[0])?)?,
+        things(cx.num(&a[1])?)?,
         cx.num(&a[2])?,
     );
     if k < 0.0 || k > n || !(0.0..=1.0).contains(&p) {

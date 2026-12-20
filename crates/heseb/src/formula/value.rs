@@ -1,5 +1,6 @@
 //! The values a formula works with, and how one kind turns into another.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -146,12 +147,18 @@ impl Array {
         }
     }
 
-    /// The array as a value: a single value if it has one place only.
-    pub fn into_value(mut self) -> Value {
-        if self.height() == 1 && self.cols == 1 {
-            self.data.pop().unwrap_or(Value::Empty)
+    /// The array as a value. One with a single place stays an array, as in
+    /// Excel: `TYPE(TAKE(x,1))` is 64, and `BYROW` takes no such result.
+    pub fn into_value(self) -> Value {
+        Value::Array(Arc::new(self))
+    }
+
+    /// The only value of an array that has one place only, or else the array.
+    pub fn or_single(mut self) -> Value {
+        if self.several() {
+            self.into_value()
         } else {
-            Value::Array(Arc::new(self))
+            self.data.pop().unwrap_or(Value::Empty)
         }
     }
 }
@@ -189,6 +196,29 @@ impl Value {
     }
 }
 
+/// A grid of references, as `OFFSET` gives for several distances. Where values
+/// are asked for there are none, but a few functions go through them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Places {
+    /// The number of rows; at least 1.
+    pub rows: usize,
+    /// The number of columns; at least 1.
+    pub cols: usize,
+    /// References or errors, row after row.
+    pub data: Vec<Value>,
+}
+
+impl Places {
+    /// What stands there where values are asked for.
+    pub fn values(&self) -> Array {
+        let data = self.data.iter().map(|v| match v {
+            Value::Err(e) => Value::Err(*e),
+            _ => Value::Err(ErrKind::Value),
+        });
+        Array::new(self.rows, self.cols, data.collect())
+    }
+}
+
 /// A value in a calculation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -208,6 +238,8 @@ pub enum Value {
     Ref(AreaRef),
     /// A reference to several areas.
     Refs(Arc<Vec<AreaRef>>),
+    /// References beside and below each other.
+    Places(Arc<Places>),
     /// A function made with `LAMBDA`.
     Lambda(Arc<Lambda>),
 }
@@ -558,8 +590,13 @@ pub fn compare_counted(a: &Value, b: &Value) -> (Ordering, u64) {
 }
 
 /// A number as text when no format is given: up to fifteen digits, and an
-/// exponent for the very large and the very small.
+/// exponent where it would be longer than 20 characters without one.
 pub fn general(n: f64) -> String {
+    general_within(n, 20)
+}
+
+/// The same for another length.
+pub fn general_within(n: f64, most: i32) -> String {
     if n == 0.0 {
         return "0".into();
     }
@@ -578,7 +615,13 @@ pub fn general(n: f64) -> String {
     if neg {
         out.push('-');
     }
-    if exp >= 15 || exp < -9 {
+    // Before the point, or behind it with the zeros in front.
+    let long = if exp >= 0 {
+        exp + 1
+    } else {
+        1 - exp + digits.len() as i32
+    };
+    if long > most {
         out.push_str(&digits[..1]);
         if digits.len() > 1 {
             out.push('.');
@@ -609,6 +652,42 @@ pub fn general(n: f64) -> String {
     out
 }
 
+/// What a number may lack to the next whole one and still be taken for it by
+/// many functions: that is what is left of calculating with fractions.
+const NEARLY: f64 = 1.0 / 4_194_304.0;
+
+/// The whole number at or below a number, or the next one if hardly anything
+/// lacks.
+pub fn whole(x: f64) -> f64 {
+    (x + NEARLY).floor()
+}
+
+/// The same towards zero.
+pub fn cut(x: f64) -> f64 {
+    whole(x.abs()).copysign(x)
+}
+
+/// A number as it is written, with the digits behind the fifteenth as zeros.
+/// So Excel reads numbers in formulas and texts; it does not round them.
+pub fn fifteen(text: &str) -> Cow<'_, str> {
+    if text.len() < 16 {
+        return text.into();
+    }
+    let mut seen = 0;
+    let mut exp = false;
+    text.chars()
+        .map(|c| {
+            exp |= matches!(c, 'e' | 'E');
+            if exp || !c.is_ascii_digit() || seen == 0 && c == '0' {
+                return c;
+            }
+            seen += 1;
+            if seen > 15 { '0' } else { c }
+        })
+        .collect::<String>()
+        .into()
+}
+
 /// Reads a text as a number the way a cell entry is read: `1,234.5`, `12%`,
 /// `-3`, `1.5E3`, `(5)`, a currency sign, a fraction, a date or a time as in
 /// English. Where Excel may read a date that is not read here, that is noted
@@ -618,7 +697,7 @@ pub fn parse_number(s: &str) -> Option<f64> {
     if t.is_empty() {
         return None;
     }
-    if let Ok(n) = t.parse::<f64>() {
+    if let Ok(n) = fifteen(t).parse::<f64>() {
         // Rust also reads "inf", "nan" and "infinity".
         if n.is_finite()
             && t.bytes()
@@ -690,7 +769,7 @@ pub fn parse_number(s: &str) -> Option<f64> {
             digits.push('.');
             digits.push_str(f);
         }
-        return finish(digits.parse().ok()?);
+        return finish(fifteen(&digits).parse().ok()?);
     }
     if body
         .bytes()
@@ -700,7 +779,7 @@ pub fn parse_number(s: &str) -> Option<f64> {
             .next()
             .is_some_and(|b| b.is_ascii_digit() || b == b'.')
     {
-        if let Ok(n) = body.parse::<f64>() {
+        if let Ok(n) = fifteen(body).parse::<f64>() {
             return if n.is_finite() { finish(n) } else { None };
         }
     }
@@ -749,12 +828,15 @@ mod tests {
             (1.0 / 3.0, "0.333333333333333"),
             (2.0 / 3.0, "0.666666666666667"),
             (123_456_789_012_345.0, "123456789012345"),
-            (1e15, "1E+15"),
-            (1_234_567_890_123_456.0, "1.23456789012346E+15"),
+            (1e15, "1000000000000000"),
+            (1_234_567_890_123_456.0, "1234567890123460"),
             (0.000_000_001, "0.000000001"),
-            (0.000_000_000_1, "1E-10"),
-            (1.234e-10, "1.234E-10"),
+            (0.000_000_000_1, "0.0000000001"),
+            (1.234e-10, "0.0000000001234"),
             (100.0, "100"),
+            (1e19, "10000000000000000000"),
+            (1e20, "1E+20"),
+            (1.2345678901234e-10, "1.2345678901234E-10"),
             (1e21, "1E+21"),
             (-0.5, "-0.5"),
         ] {
