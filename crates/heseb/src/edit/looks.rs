@@ -738,7 +738,7 @@ impl Work<'_, '_> {
                 {
                     continue;
                 }
-                let shown = value_text(&value, &look.code, &self.fmt.locale);
+                let shown = value_text(&value, &look.code, &self.fmt.locale, self.book.date1904);
                 let wide = shown.lines().map(text_width).fold(0.0, f64::max) * look.scale;
                 let mut w = if look.turned { 3.0 } else { wide };
                 if look.wrap {

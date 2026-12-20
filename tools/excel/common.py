@@ -104,3 +104,14 @@ def show(v):
 
 def lines(b):
     return " ; ".join(" | ".join(show(v) for v in r) for r in b)
+
+
+def word(v):
+    """A value as the files in tests/excel write it."""
+    if v is None:
+        return ""
+    if isinstance(v, tuple):
+        return v[1]
+    if isinstance(v, (str, bool)):
+        return json.dumps(v, ensure_ascii=False)
+    return repr(int(v)) if v == int(v) and abs(v) < 1e15 else "%.12g" % v

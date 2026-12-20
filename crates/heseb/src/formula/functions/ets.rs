@@ -8,7 +8,7 @@
 
 use super::stat::phi_inv;
 use super::{FuncDef, func, open_question};
-use crate::date::{MAX_SERIAL, days_in_month, serial_from_ymd, ymd_from_serial};
+use crate::date::{days_in_month, first_sure_day, last_day, serial_from_ymd, ymd_from_serial};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::{Cx, finite};
@@ -160,13 +160,13 @@ fn months_after(serial: f64, months: i64) -> Option<f64> {
     let (y, m, d) = ymd_from_serial(serial)?;
     let total = y * 12 + i64::from(m) - 1 + months;
     let first = serial_from_ymd(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, 1)?;
-    Some(first + f64::from(d) - 1.0).filter(|n| (61.0..=MAX_SERIAL).contains(n))
+    Some(first + f64::from(d) - 1.0).filter(|n| (first_sure_day()..=last_day()).contains(n))
 }
 
 /// The months of dates that all fall on the same day of their month, or on
 /// its last where the month is too short.
 fn months_of(t: &[f64]) -> Option<Vec<i64>> {
-    if t[0] < 61.0 || t.iter().any(|t| t.fract() != 0.0 || *t > MAX_SERIAL) {
+    if t[0] < first_sure_day() || t.iter().any(|t| t.fract() != 0.0 || *t > last_day()) {
         return None;
     }
     let days: Vec<(i64, u32, u32)> = t
@@ -214,13 +214,13 @@ fn calendar(t: &[f64], months: Option<&[i64]>, gaps: &[f64]) -> R<Option<(Vec<i6
         _ => (0, 0),
     };
     if same && t.len() <= few && t[0] >= 0.0 {
-        if last < 61.0 {
+        if last < first_sure_day() {
             return Err(open_question("for a forecast from days before March 1900"));
         }
         let m = (0..t.len() as i64).map(|i| i * each).collect();
         return Ok(Some((m, each)));
     }
-    if !same || step.fract() != 0.0 || step < 360.0 || t[0] < 0.0 || last < 61.0 {
+    if !same || step.fract() != 0.0 || step < 360.0 || t[0] < 0.0 || last < first_sure_day() {
         return Ok(None);
     }
     let years = (step / 365.25).round();
@@ -369,7 +369,7 @@ impl Series {
                 }
             }
             Pace::Months(step) => {
-                if target > MAX_SERIAL {
+                if target > last_day() {
                     return Err(open_question("for a forecast so far away"));
                 }
                 let at = |i: i64| {

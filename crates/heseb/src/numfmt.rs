@@ -1663,8 +1663,8 @@ fn best_fraction(x: f64, max_den: u64) -> (u64, u64) {
 
 /// Shows a value in a format, or `None` if the code is not a format or the
 /// value cannot be shown in it, as a date before 1900.
-pub fn format_value(code: &str, v: &Value, loc: &Locale) -> Option<String> {
-    show(code, v, loc, false).ok()
+pub fn format_value(code: &str, v: &Value, loc: &Locale, from_1904: bool) -> Option<String> {
+    show(code, v, loc, from_1904).ok()
 }
 
 /// What the function `TEXT` gives. Days may be counted from 1904.
@@ -1783,7 +1783,7 @@ mod tests {
     use super::*;
 
     fn f(code: &str, n: f64) -> String {
-        format_value(code, &Value::Num(n), &Locale::EN).unwrap_or_else(|| panic!("{code}"))
+        format_value(code, &Value::Num(n), &Locale::EN, false).unwrap_or_else(|| panic!("{code}"))
     }
 
     #[test]
@@ -1912,7 +1912,7 @@ mod tests {
         ] {
             assert_eq!(t(c), Err(NotShown::Unsure), "{c}");
         }
-        let cell = format_value("[$-409]mmmm", &Value::Num(45_366.0), &Locale::DE);
+        let cell = format_value("[$-409]mmmm", &Value::Num(45_366.0), &Locale::DE, false);
         assert_eq!(cell.unwrap(), "March");
     }
 
@@ -1978,10 +1978,10 @@ mod tests {
             f("_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)", -12.5),
             " (12.50)"
         );
-        let t = format_value("0;-0;0;\"<\"@\">\"", &Value::text("hi"), &Locale::EN).unwrap();
+        let t = format_value("0;-0;0;\"<\"@\">\"", &Value::text("hi"), &Locale::EN, false).unwrap();
         assert_eq!(t, "<hi>");
         assert_eq!(
-            format_value("0.00", &Value::text("abc"), &Locale::EN).unwrap(),
+            format_value("0.00", &Value::text("abc"), &Locale::EN, false).unwrap(),
             "abc"
         );
     }
@@ -2003,11 +2003,11 @@ mod tests {
         assert_eq!(f("mm:ss.00", 0.5 / 86_400.0), "00:00.50");
         assert_eq!(f("hh:mm:ss", 0.999_999_9), "00:00:00");
         assert_eq!(f("yyyy-mm-dd", 60.0), "1900-02-29");
-        assert!(format_value("yyyy-mm-dd", &Value::Num(-1.0), &Locale::EN).is_none());
-        let de = format_value("dddd, d. mmmm yyyy", &Value::Num(d), &Locale::DE).unwrap();
+        assert!(format_value("yyyy-mm-dd", &Value::Num(-1.0), &Locale::EN, false).is_none());
+        let de = format_value("dddd, d. mmmm yyyy", &Value::Num(d), &Locale::DE, false).unwrap();
         assert_eq!(de, "Freitag, 18. Dezember 2026");
         assert_eq!(
-            format_value("#,##0.00", &Value::Num(1234.5), &Locale::DE).unwrap(),
+            format_value("#,##0.00", &Value::Num(1234.5), &Locale::DE, false).unwrap(),
             "1.234,50"
         );
         assert!(is_date_format("dd.mm.yyyy"));

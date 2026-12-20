@@ -372,7 +372,7 @@ pub const FUNCS: &[FuncDef] = &[
     func("XNPV", 3, 3, 0b001, |cx, a| {
         let rate = cx.num(&a[0])?;
         let (v, d) = dated(cx, &a[1], &a[2])?;
-        if rate <= 0.0 {
+        if rate <= 0.0 || d.first().is_some_and(|d| *d < 1.0) {
             return Err(ErrKind::Num.into());
         }
         ok(xnpv(rate, &v, &d))

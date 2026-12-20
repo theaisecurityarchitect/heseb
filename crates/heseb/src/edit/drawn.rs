@@ -173,6 +173,7 @@ impl Work<'_, '_> {
         }
         parts.sort_unstable();
         let locale = self.fmt.locale;
+        let from_1904 = self.book.date1904;
         let mut new: Vec<(String, String)> = Vec::new();
         let mut texts: Vec<(String, String)> = Vec::new();
         for name in parts {
@@ -195,6 +196,7 @@ impl Work<'_, '_> {
             touched,
         };
         let mut caches = Caches::new(&mut now, &locale, false);
+        caches.from_1904 = from_1904;
         for (part, text) in texts {
             let out = match caches.chart(&text, &part)? {
                 Some(t) => Some(caches.drawing(&t, &part)?.unwrap_or(t)),

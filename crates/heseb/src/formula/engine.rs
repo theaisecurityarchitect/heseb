@@ -380,8 +380,7 @@ pub struct Engine {
     /// Whether the workbook lets formulas in a circle run round it. What
     /// they give then is not known here.
     pub iterates: bool,
-    /// Whether the workbook counts days from 1904. What has to do with days
-    /// is not known here then.
+    /// Whether the workbook counts days from 1904.
     pub from_1904: bool,
     /// Formulas not calculated yet that may fill cells another formula has
     /// already read as empty, with those cells.
@@ -1123,12 +1122,10 @@ impl Engine {
                     let mut cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
                     let expr = Arc::clone(&fm.expr);
                     written::take_unsure();
-                    date::take_used();
+                    let count = date::Since1904::when(cx.eng.from_1904);
                     let out = cx.eval_top(&expr);
+                    drop(count);
                     match out {
-                        Ok(_) | Err(Stop::Err(_)) if self.from_1904 && date::take_used() => {
-                            Err(Stop::Unknown(super::eval::SINCE_1904.into()))
-                        }
                         Ok(_) | Err(Stop::Err(_)) if written::take_unsure() => {
                             Err(Stop::Unknown(
                                 "it reads a text that may be a date as a number, which depends on the region set in the system"

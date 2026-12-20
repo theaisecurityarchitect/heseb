@@ -1851,8 +1851,8 @@ fn rules_that_name_their_own_row_give_no_warning() {
 
 #[test]
 fn what_looks_for_a_place_in_whole_columns_is_not_kept() {
-    // Heseb does not calculate with days in a workbook that counts from 1904.
-    let file = small_book(r#", "G1": { "formula": "=IF(YEAR(9)>0,MATCH(\"x\",A:A,0))" }"#);
+    let file =
+        small_book(r#", "G1": { "formula": "=IF(LEN(PHONETIC(B1))>=0,MATCH(\"x\",A:A,0))" }"#);
     let mut parts: Vec<(String, Vec<u8>)> = unzip(&file).into_iter().collect();
     for p in &mut parts {
         if p.0 == "xl/workbook.xml" {
@@ -1870,7 +1870,7 @@ fn what_looks_for_a_place_in_whole_columns_is_not_kept() {
     let done = change(&fixture::zip_of(&parts), add);
     let s = text(&unzip(&done.xlsx), "xl/worksheets/sheet1.xml");
     let c = cell(&s, "G1");
-    assert!(c.contains("<f>") && !c.contains("<v>9</v>"), "{c}");
+    assert!(c.contains("<f") && !c.contains("<v>9</v>"), "{c}");
 }
 
 #[test]
@@ -2239,7 +2239,7 @@ fn what_asks_for_the_formula_of_a_cell_is_calculated_again() {
 }
 
 #[test]
-fn only_formulas_with_days_wait_where_they_count_from_1904() {
+fn formulas_with_days_count_from_1904() {
     let rows = concat!(
         r#"<row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>A1*2</f><v>4</v></c>"#,
         r#"<c r="C1"><f>YEAR(A1)</f><v>1904</v></c>"#,
@@ -2254,10 +2254,10 @@ fn only_formulas_with_days_wait_where_they_count_from_1904() {
             p.1 = t.into_bytes();
         }
     }
-    let (sheet, _) = data_after(&fixture::zip_of(&parts), r#"{ "A1": 3 }"#);
-    assert!(cell(&sheet, "B1").contains("<v>6</v>"), "{sheet}");
-    assert!(!cell(&sheet, "C1").contains("<v>"), "{sheet}");
-    assert!(cell(&sheet, "D1").contains("<v>1904-01-04</v>"), "{sheet}");
+    let (sheet, _) = data_after(&fixture::zip_of(&parts), r#"{ "A1": 400 }"#);
+    assert!(cell(&sheet, "B1").contains("<v>800</v>"), "{sheet}");
+    assert!(cell(&sheet, "C1").contains("<v>1905</v>"), "{sheet}");
+    assert!(cell(&sheet, "D1").contains("<v>1905-02-04</v>"), "{sheet}");
 }
 
 #[test]

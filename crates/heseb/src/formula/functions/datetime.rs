@@ -18,7 +18,7 @@ fn ok(n: f64) -> R<Value> {
 /// A day from an argument: a serial number without its time of day.
 fn day(cx: &Cx, v: &Value) -> R<f64> {
     let n = cx.num(v)?.floor();
-    if !(0.0..=date::MAX_SERIAL).contains(&n) {
+    if !(0.0..=date::last_day()).contains(&n) {
         return Err(ErrKind::Num.into());
     }
     Ok(n)
@@ -41,7 +41,7 @@ fn ymd(cx: &Cx, v: &Value) -> R<(i64, u32, u32)> {
 
 fn hms(cx: &Cx, v: &Value) -> R<(u32, u32, u32)> {
     let n = cx.num(v)?;
-    if !(0.0..=date::MAX_SERIAL + 1.0).contains(&n) {
+    if !(0.0..=date::last_day() + 1.0).contains(&n) {
         return Err(ErrKind::Num.into());
     }
     let (h, m, s, _) = hms_from_serial(n);
@@ -120,11 +120,15 @@ fn holidays(cx: &Cx, v: Option<&Value>) -> R<Vec<f64>> {
                 Ok(())
             })?;
         } else {
+            if date::later() > 0.0 && matches!(v, Value::Text(_)) {
+                let why = "for a holiday given as a text where days count from 1904";
+                return Err(super::open_question(why));
+            }
             days = cx.numbers(std::slice::from_ref(v))?;
         }
         for n in days {
             let n = n.floor();
-            if !(0.0..=date::MAX_SERIAL).contains(&n) {
+            if !(0.0..=date::last_day()).contains(&n) {
                 return Err(ErrKind::Num.into());
             }
             out.push(n);
@@ -175,7 +179,7 @@ fn work_day(cx: &Cx, start: f64, days: i64, free: &[bool; 7], holidays: &[f64]) 
     cx.eng.tick(left * 2 + 1)?;
     while left > 0 {
         d += step;
-        if !(0.0..=date::MAX_SERIAL).contains(&d) {
+        if !(0.0..=date::last_day()).contains(&d) {
             return Err(ErrKind::Num.into());
         }
         if !free[monday_based(d)] && holidays.binary_search_by(|h| h.total_cmp(&d)).is_err() {
@@ -377,7 +381,7 @@ pub const FUNCS: &[FuncDef] = &[
     }),
     func("ISOWEEKNUM", 1, 1, ALL, |cx, a| {
         let d = day(cx, &a[0])?;
-        if d < 2.0 {
+        if d + date::later() < 2.0 {
             // The first Sunday belongs to the year before all.
             return ok(52.0);
         }

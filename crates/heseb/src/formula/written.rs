@@ -108,7 +108,12 @@ fn day(y: u32, digits: usize, m: u32, d: u32) -> Written {
         // Where the century changes is set in the system.
         _ => return Written::Unsure,
     };
-    serial_from_ymd(i64::from(y), m, d).map_or(Written::Unsure, Written::Is)
+    match serial_from_ymd(i64::from(y), m, d) {
+        // A day before 1904 where days are counted from there.
+        Some(n) if n < 0.0 => Written::No,
+        Some(n) => Written::Is(n),
+        None => Written::Unsure,
+    }
 }
 
 /// The date that tokens say.

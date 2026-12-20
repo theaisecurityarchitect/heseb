@@ -839,10 +839,6 @@ impl<'e> Cx<'e> {
         let out = match def.kind {
             Kind::Unsupported | Kind::Special => return Err(unsupported(def.name)),
             Kind::Fn { lift, .. } => {
-                if self.eng.from_1904 && functions::counts_days(def.name) {
-                    crate::date::take_used();
-                    return Err(Stop::Unknown(SINCE_1904.into()));
-                }
                 let mut args = args;
                 if functions::from_tool_pak(def.name) {
                     // These take the value of each cell of several.
@@ -2518,9 +2514,6 @@ pub fn finite(n: f64) -> Result<f64, ErrKind> {
         Err(ErrKind::Num)
     }
 }
-
-/// Why some formulas are not calculated in some workbooks.
-pub const SINCE_1904: &str = "it works with dates, which the workbook counts from 1904";
 
 /// Functions whose work does not grow with the arrays they are given, only
 /// with what they give back.

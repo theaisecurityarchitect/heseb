@@ -54,6 +54,8 @@ pub(crate) struct Caches<'a> {
     pub(crate) locale: &'a Locale,
     /// Whether a copy is written also if it says the same as the cells.
     pub(crate) all: bool,
+    /// Whether days are counted from 1904.
+    pub(crate) from_1904: bool,
     read: u64,
     bytes: usize,
 }
@@ -155,6 +157,7 @@ impl<'a> Caches<'a> {
             cells,
             locale,
             all,
+            from_1904: false,
             read: 0,
             bytes: 0,
         }
@@ -256,7 +259,10 @@ impl<'a> Caches<'a> {
         let text = match v {
             Value::Empty => return None,
             Value::Text(t) => t.to_string(),
-            v => value_text(v, c.code.as_deref().unwrap_or("General"), self.locale),
+            v => {
+                let code = c.code.as_deref().unwrap_or("General");
+                value_text(v, code, self.locale, self.from_1904)
+            }
         };
         (!text.is_empty()).then_some(text)
     }

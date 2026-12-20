@@ -479,15 +479,6 @@ pub fn takes_arrays(name: &str) -> bool {
     )
 }
 
-/// Whether a function asks what day a number is.
-pub fn counts_days(name: &str) -> bool {
-    datetime::FUNCS.iter().any(|f| f.name == name)
-        && !matches!(
-            name,
-            "HOUR" | "MINUTE" | "SECOND" | "TIME" | "TIMEVALUE" | "DAYS"
-        )
-}
-
 /// The names of all functions, sorted.
 pub fn names() -> Vec<&'static str> {
     let mut v: Vec<&str> = table().keys().copied().collect();

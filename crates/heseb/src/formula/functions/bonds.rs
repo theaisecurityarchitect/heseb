@@ -3,7 +3,7 @@
 
 use super::datetime::{add_months, days360, year_frac, year_length};
 use super::{ALL, FuncDef, func};
-use crate::date::{MAX_SERIAL, days_in_month, ymd_from_serial};
+use crate::date::{days_in_month, first_day, last_day, later, ymd_from_serial};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::R;
 use crate::formula::eval::{Cx, finite};
@@ -19,7 +19,7 @@ fn num_err<T>() -> R<T> {
 
 fn day(cx: &Cx, v: &Value) -> R<f64> {
     let n = cx.num(v)?.floor();
-    if !(1.0..=MAX_SERIAL).contains(&n) {
+    if !(first_day()..=last_day()).contains(&n) {
         return num_err();
     }
     Ok(n)
@@ -148,7 +148,7 @@ fn coupons(cx: &Cx, a: &[Value]) -> R<(f64, Period, f64, i64)> {
         return num_err();
     }
     let open = || super::open_question("for a coupon before the year 1900");
-    if settle == 0.0 {
+    if settle + later() == 0.0 {
         return Err(open());
     }
     let p = period(settle, maturity, freq).map_err(|_| open())?;
@@ -374,7 +374,7 @@ fn accrued(cx: &mut Cx, a: &[Value]) -> R<Value> {
         None | Some(Value::Empty) => true,
         Some(v) => cx.boolean(v)?,
     };
-    if rate <= 0.0 || par <= 0.0 || issue >= settle {
+    if rate <= 0.0 || par <= 0.0 || issue >= settle || issue < 1.0 {
         return num_err();
     }
     let each = par * rate / freq;
@@ -520,10 +520,10 @@ fn odd_last(cx: &Cx, a: &[Value]) -> R<OddLast> {
     if rate < 0.0 || last >= settle {
         return num_err();
     }
-    if last < 30.0 {
+    if last + later() < 30.0 {
         return num_err();
     }
-    if last < 290.0 {
+    if last + later() < 290.0 {
         return Err(super::open_question("for a coupon before the year 1900"));
     }
     // From the last day of a month Excel counts in a way of its own.
@@ -668,7 +668,12 @@ pub const FUNCS: &[FuncDef] = &[
         let (settle, maturity) = dates(cx, a)?;
         let freq = frequency(cx, &a[2])?;
         basis(cx, a.get(3))?;
-        ok(period(settle, maturity, freq)?.left)
+        let p = period(settle, maturity, freq)?;
+        // The coupon before has to be a day there is.
+        if p.before < 0.0 {
+            return num_err();
+        }
+        ok(p.left)
     }),
     func("COUPDAYS", 3, 4, ALL, |cx, a| {
         let (_, p, f, b) = coupons(cx, a)?;

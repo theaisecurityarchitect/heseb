@@ -1875,6 +1875,7 @@ pub fn edit_with(
     };
     if let Some(now) = &edit.now {
         match date::parse_iso(now) {
+            Some(n) if w.book.date1904 => w.now = Some(n - date::FROM_1904),
             Some(n) => w.now = Some(n),
             None => w.err(
                 "/now",
@@ -2837,13 +2838,6 @@ pub fn edit_with(
     let touched = w.book.pkg.changed();
     if touched {
         finish_workbook(&mut w.book, has_formulas).map_err(Error::Input)?;
-    }
-    if w.book.date1904 && !left.is_empty() {
-        w.warn(
-            "",
-            "the workbook counts dates from 1904; its formulas that work with dates are not calculated here and are left to Excel",
-            None,
-        );
     }
     if unchecked > 0 {
         w.warn(

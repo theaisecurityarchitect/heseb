@@ -59,26 +59,58 @@ pub const fn days_in_month(y: i64, m: u32) -> u32 {
 }
 
 thread_local! {
-    /// Whether a day was turned into its number or back.
-    static USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many days later than usual the count begins.
+    static LATER: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
-/// Whether a day was turned into its number or back since this was asked
-/// last.
-pub fn take_used() -> bool {
-    USED.replace(false)
+/// Days are counted from 1904 as long as this lives.
+#[derive(Debug)]
+pub struct Since1904(f64);
+
+impl Since1904 {
+    /// Begins it, if the workbook counts that way.
+    pub fn when(it_does: bool) -> Self {
+        Self(LATER.replace(if it_does { FROM_1904 } else { 0.0 }))
+    }
+}
+
+impl Drop for Since1904 {
+    fn drop(&mut self) {
+        LATER.set(self.0);
+    }
+}
+
+/// How many days later than usual the count begins.
+pub fn later() -> f64 {
+    LATER.get()
+}
+
+/// The number of the last day as days are counted now.
+pub fn last_day() -> f64 {
+    MAX_SERIAL - LATER.get()
+}
+
+/// The number of the first day there is: 1 January of 1900 or of 1904.
+pub fn first_day() -> f64 {
+    if LATER.get() > 0.0 { 0.0 } else { 1.0 }
+}
+
+/// The number of the first day after those that Excel counts wrongly, as if
+/// 1900 had been a leap year.
+pub fn first_sure_day() -> f64 {
+    (61.0 - LATER.get()).max(0.0)
 }
 
 /// The serial number of a real date. `None` before 1900 or after 9999.
 pub fn serial_from_ymd(y: i64, m: u32, d: u32) -> Option<f64> {
-    USED.set(true);
     if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
         return None;
     }
     let days = days_from_civil(y, m, d) - EPOCH_1900;
     // Before 1 March 1900 the count is one short of the plain one.
     let serial = if days < 61 { days - 1 } else { days };
-    Some(serial as f64)
+    // Where days are counted from 1904 those before have numbers below 0.
+    Some(serial as f64 - LATER.get())
 }
 
 /// The serial number of a year, a month and a day that may overflow, as the
@@ -94,14 +126,13 @@ pub fn serial_from_loose(y: i64, m: i64, d: i64) -> Option<f64> {
     // Serial numbers already count the day that never was, so plain
     // addition gives what Excel gives.
     let serial = first + (d - 1) as f64;
-    (serial >= 0.0 && serial <= MAX_SERIAL).then_some(serial)
+    (serial >= 0.0 && serial <= last_day()).then_some(serial)
 }
 
 /// The year, month and day of a serial number. Day 60 gives 29 February
 /// 1900, as Excel shows it, and day 0 gives 0 January 1900.
 pub fn ymd_from_serial(serial: f64) -> Option<(i64, u32, u32)> {
-    USED.set(true);
-    shown_day(serial)
+    shown_day(serial + LATER.get())
 }
 
 /// The same for showing a day, when the caller minds from where days are
@@ -123,8 +154,7 @@ pub fn shown_day(serial: f64) -> Option<(i64, u32, u32)> {
 
 /// The day of the week of a serial number: 0 is Sunday.
 pub fn weekday(serial: f64) -> u32 {
-    USED.set(true);
-    shown_weekday(serial)
+    shown_weekday(serial + LATER.get())
 }
 
 /// The same for showing a day.

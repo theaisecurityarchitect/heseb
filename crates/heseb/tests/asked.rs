@@ -46,6 +46,11 @@ fn data(eng: &mut Engine) {
 }
 
 fn check(lines: &str) {
+    check_as(lines, false);
+}
+
+/// Where days are counted from 1904 only the first cell of a result is kept.
+fn check_as(lines: &str, from_1904: bool) {
     let mut wrong = Vec::new();
     let mut count = 0;
     for line in lines.lines() {
@@ -55,6 +60,7 @@ fn check(lines: &str) {
         eng.add_sheet("S");
         let expr = parse(formula).unwrap_or_else(|e| panic!("{formula}: {e:?}"));
         data(&mut eng);
+        eng.from_1904 = from_1904;
         let asked = eng.formulas.len();
         eng.set_formula(0, CellRef::parse("A1").unwrap(), Arc::new(expr), None);
         eng.calculate();
@@ -108,4 +114,10 @@ fn every_function_is_that_of_excel() {
 #[test]
 fn single_questions_are_answered_as_excel_does() {
     check(include_str!("excel/asked.tsv"));
+}
+
+/// Formulas with days in a workbook that counts them from 1904.
+#[test]
+fn days_from_1904_are_those_of_excel() {
+    check_as(include_str!("excel/from1904.tsv"), true);
 }

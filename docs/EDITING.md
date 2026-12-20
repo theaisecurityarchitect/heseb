@@ -356,8 +356,7 @@ It does so with care, since no calculator matches Excel in everything:
 3. A formula Heseb cannot calculate, or does not trust itself with, keeps
    its stored result if nothing it reads has changed, directly or through
    other formulas. Otherwise its stored result is removed. That holds also
-   for formulas with a name Heseb cannot follow, for formulas that turn days
-   into numbers or back in workbooks that count dates from 1904, for all in
+   for formulas with a name Heseb cannot follow, for all in
    workbooks that calculate with the numbers as shown, and for circles in
    workbooks that let them run.
 4. The file tells Excel to calculate everything when it opens. Excel then
@@ -533,9 +532,6 @@ call themselves, before or after Heseb.
 - Charts of the newer kinds, such as waterfall and treemap, and charts whose cells
   a formula works out, such as `OFFSET` in a name, keep their copy of the numbers
   until Excel opens the file and reads the cells again.
-- In a workbook that counts dates from 1904, formulas that turn days into
-  numbers or back, such as `YEAR` and `DATE`, are not calculated here; those
-  the changes touch are left to Excel.
 
 ## Limits
 

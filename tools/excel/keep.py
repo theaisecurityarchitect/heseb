@@ -4,22 +4,11 @@
 
 The formulas must have been asked with ask.py under the names of their files.
 Of more than COUNT some are picked."""
-import json
 import os
 import random
 import sys
 
-from common import OUT, block, english, formulas, grid, same
-
-
-def word(v):
-    if v is None:
-        return ""
-    if isinstance(v, tuple):
-        return v[1]
-    if isinstance(v, (str, bool)):
-        return json.dumps(v, ensure_ascii=False)
-    return repr(int(v)) if v == int(v) and abs(v) < 1e15 else "%.12g" % v
+from common import OUT, block, english, formulas, grid, same, word
 
 
 def main():
