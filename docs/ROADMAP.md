@@ -79,6 +79,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] Notes, protected sheets and cells
 - [x] Comments with authors, dates, answers and "resolved", and people named with `@` (kept as such when Excel saves the file)
 - [x] Encryption with a password (AES-256, opened again by an independent script; opened in Excel by hand)
+- [x] Files encrypted by Office 2007 and 2010 opened (made after the description of the form, and opened by LibreOffice as well)
 - [x] Defined names, document properties
 
 ## 7. Templates and existing files

@@ -132,7 +132,7 @@ rows of `tables` and in rows put in under `rows`.
 - Theme colours are those of the workbook. The formats `currency` and `accounting` use `currency`,
   else what is usual for `lang` and `region`.
 - A look stays with the cell, not with its value; for that see conditional
-  formats, which Heseb writes into new workbooks only.
+  formats, which [`add`](#add-charts-pictures-shapes-and-rules) puts in.
 
 ### `sheets`: the sheets themselves
 
@@ -643,8 +643,10 @@ save it in Excel.
 
 The form is that of a current Office: AES with 256 bits, the password hashed
 100,000 times with SHA-512, and a seal that shows changes. Files that hash with
-SHA-256 or SHA-384 are opened as well; those of Office 2007 and 2010, which
-hash with SHA-1, are not. A lost password cannot be recovered. This
+SHA-256 or SHA-384 are opened as well, and those of Office 2007 and 2010, which
+hash with SHA-1; what is written back has the current form. Files of Office
+2007 have no seal: a change made without the password is not noticed. A lost
+password cannot be recovered. This
 is done by the crate `office-lock`, which programs that use Heseb as a library
 call themselves, before or after Heseb.
 

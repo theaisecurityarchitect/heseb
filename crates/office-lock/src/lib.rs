@@ -4,7 +4,8 @@
 //! becomes one stream of an older container, with the key beside it, locked
 //! with the password. [MS-OFFCRYPTO] describes the form. This crate writes
 //! what a current Office writes, AES-256 with SHA-512 ("agile encryption"),
-//! and opens files in that form.
+//! and opens files in that form. Files of Office 2007 and 2010, which hash
+//! with SHA-1, are opened as well, but not written.
 //!
 //! It knows nothing of what the file holds, so it serves documents,
 //! workbooks and presentations alike.
@@ -12,8 +13,9 @@
 mod cfb;
 
 use aes::cipher::block_padding::NoPadding;
-use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use aes::cipher::{BlockCipherDecrypt, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use hmac::{Hmac, KeyInit, Mac};
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 /// How often the password is hashed, as Office does it.
@@ -72,6 +74,7 @@ impl std::error::Error for Error {}
 /// The ways to hash a file may name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hash {
+    Sha1,
     Sha256,
     Sha384,
     Sha512,
@@ -87,6 +90,7 @@ impl Hash {
             d.finalize().to_vec()
         }
         match self {
+            Self::Sha1 => run::<Sha1>(parts),
             Self::Sha256 => run::<Sha256>(parts),
             Self::Sha384 => run::<Sha384>(parts),
             Self::Sha512 => run::<Sha512>(parts),
@@ -103,6 +107,7 @@ impl Hash {
             }};
         }
         match self {
+            Self::Sha1 => run!(Sha1),
             Self::Sha256 => run!(Sha256),
             Self::Sha384 => run!(Sha384),
             Self::Sha512 => run!(Sha512),
@@ -111,6 +116,7 @@ impl Hash {
 
     const fn size(self) -> usize {
         match self {
+            Self::Sha1 => 20,
             Self::Sha256 => 32,
             Self::Sha384 => 48,
             Self::Sha512 => 64,
@@ -398,6 +404,7 @@ fn attr<'a>(attrs: &'a str, name: &str) -> Result<&'a str, Error> {
 impl<'a> Way<'a> {
     fn read(attrs: &'a str) -> Result<Self, Error> {
         let hash = match attr(attrs, "hashAlgorithm")? {
+            "SHA1" | "SHA-1" => Hash::Sha1,
             "SHA256" | "SHA-256" => Hash::Sha256,
             "SHA384" | "SHA-384" => Hash::Sha384,
             "SHA512" | "SHA-512" => Hash::Sha512,
@@ -457,13 +464,18 @@ pub fn unlock(file: &[u8], password: &str) -> Result<Vec<u8>, Error> {
     let Some(info) = box_.stream("EncryptionInfo")? else {
         return Err(Error::NotLocked);
     };
-    if info.len() < 8 || info[..4] != [4, 0, 4, 0] {
-        return Err(Error::Unknown(
-            "it has the form of Office 2007; saving it again in a current Office helps".into(),
-        ));
-    }
     if info.len() > MAX_INFO {
         return Err(damaged("what it says about its encryption is too long"));
+    }
+    match info.first_chunk::<8>() {
+        Some([4, 0, 4, 0, ..]) => {}
+        Some([2..=4, 0, 2, 0, ..]) => return unlock_2007(&box_, &info, password),
+        Some(_) => {
+            return Err(Error::Unknown(
+                "it has a form older than Office 2007 or one of a program of its own".into(),
+            ));
+        }
+        None => return Err(damaged("it does not say how it is encrypted")),
     }
     let xml = std::str::from_utf8(&info[8..])
         .map_err(|_| damaged("it does not say how it is encrypted"))?;
@@ -533,6 +545,91 @@ pub fn unlock(file: &[u8], password: &str) -> Result<Vec<u8>, Error> {
     Ok(content)
 }
 
+/// The way of Office 2007: AES block by block, the key made with SHA-1. It
+/// has no seal, so a change of the content made without the password is not
+/// noticed here.
+fn unlock_2007(box_: &cfb::Container<'_>, info: &[u8], password: &str) -> Result<Vec<u8>, Error> {
+    /// How often the password is hashed there.
+    const SPINS: u32 = 50_000;
+    let cut = || damaged("it does not say how it is encrypted");
+    let word = |b: &[u8], at: usize| -> Result<u32, Error> {
+        let b = b.get(at..).and_then(|b| b.first_chunk());
+        b.map(|b| u32::from_le_bytes(*b)).ok_or_else(cut)
+    };
+    let length = word(info, 8)? as usize;
+    let (head, rest) = info[12..].split_at_checked(length).ok_or_else(cut)?;
+    // AES with 128, 192 or 256 bits and SHA-1 are all this form may name.
+    let key = match (word(head, 8)?, word(head, 16)?) {
+        (0x660E, 0 | 128) => 16,
+        (0x660F, 192) => 24,
+        (0x6610, 256) => 32,
+        (0x6801, _) => {
+            return Err(Error::Unknown(
+                "its cipher is RC4, which is not safe".into(),
+            ));
+        }
+        _ => return Err(cut()),
+    };
+    if !matches!(word(head, 12)?, 0 | 0x8004) {
+        return Err(Error::Unknown("it does not hash with SHA-1".into()));
+    }
+    let (16, Some(salt), Some(input), Some(proof)) = (
+        word(rest, 0)?,
+        rest.get(4..20),
+        rest.get(20..36),
+        rest.get(40..72),
+    ) else {
+        return Err(cut());
+    };
+    // No such file has an empty password or a longer one.
+    check(password).map_err(|_| Error::WrongPassword)?;
+
+    let last = Hash::Sha1.of(&[&stretch(Hash::Sha1, password, salt, SPINS), &[0; 4]]);
+    let half = |with: u8| {
+        let mut b = [with; 64];
+        b.iter_mut().zip(&last).for_each(|(b, l)| *b ^= l);
+        Hash::Sha1.of(&[&b])
+    };
+    let key = &[half(0x36), half(0x5c)].concat()[..key];
+    let mut proofs = [input, proof].concat();
+    blocks(key, &mut proofs);
+    if Hash::Sha1.of(&[&proofs[..16]]) != proofs[16..36] {
+        return Err(Error::WrongPassword);
+    }
+    let mut content = box_
+        .stream("EncryptedPackage")?
+        .ok_or_else(|| damaged("it has no content"))?;
+    let Some((head, body)) = content.split_at_mut_checked(8) else {
+        return Err(damaged("it has no content"));
+    };
+    let size = u64::from_le_bytes(head.try_into().expect("eight bytes"));
+    if size > (body.len() / 16 * 16) as u64 {
+        return Err(damaged("its content is cut off"));
+    }
+    blocks(key, body);
+    content.drain(..8);
+    content.truncate(size as usize);
+    Ok(content)
+}
+
+/// Decrypts whole blocks, each by itself.
+fn blocks(key: &[u8], data: &mut [u8]) {
+    use aes::cipher::KeyInit;
+    macro_rules! run {
+        ($c:ty) => {{
+            let c = <$c>::new_from_slice(key).expect("a key of a length AES knows");
+            for b in data.as_chunks_mut::<16>().0 {
+                c.decrypt_block(b.into());
+            }
+        }};
+    }
+    match key.len() {
+        16 => run!(aes::Aes128),
+        24 => run!(aes::Aes192),
+        _ => run!(aes::Aes256),
+    }
+}
+
 const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64(b: &[u8]) -> String {
@@ -575,6 +672,145 @@ fn bytes(text: &str) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encrypts whole blocks with 128 bits, in a chain or each by itself.
+    fn encrypt_128(key: &[u8], iv: Option<&[u8]>, data: &mut [u8]) {
+        use aes::cipher::{BlockCipherEncrypt, KeyInit};
+        let c = aes::Aes128::new_from_slice(key).expect("a key");
+        let mut last: [u8; 16] = iv.map_or([0; 16], |iv| iv.try_into().expect("a start"));
+        for b in data.as_chunks_mut::<16>().0 {
+            if iv.is_some() {
+                b.iter_mut().zip(last).for_each(|(b, l)| *b ^= l);
+            }
+            c.encrypt_block(b.into());
+            last = *b;
+        }
+    }
+
+    fn words(list: &[u32]) -> Vec<u8> {
+        list.iter().flat_map(|n| n.to_le_bytes()).collect()
+    }
+
+    fn whole(file: &[u8]) -> Vec<u8> {
+        let mut content = [&(file.len() as u64).to_le_bytes(), file].concat();
+        content.resize(8 + file.len().next_multiple_of(16), 0);
+        content
+    }
+
+    /// A file as Office 2007 writes it.
+    fn like_2007(file: &[u8], password: &str) -> Vec<u8> {
+        let salt = &RANDOM[..16];
+        let sha = |parts: &[&[u8]]| Hash::Sha1.of(parts);
+        let mut h = stretch(Hash::Sha1, password, salt, 50_000);
+        h.extend([0; 4]);
+        let mut b = [0x36; 64];
+        b.iter_mut().zip(sha(&[&h])).for_each(|(b, h)| *b ^= h);
+        let key = &sha(&[&b])[..16];
+        let mut input = RANDOM[16..32].to_vec();
+        let mut proof = sha(&[&input]);
+        proof.resize(32, 0);
+        encrypt_128(key, None, &mut input);
+        encrypt_128(key, None, &mut proof);
+        let name = "Microsoft Enhanced RSA and AES Cryptographic Provider\0";
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut head = words(&[0x24, 0, 0x660E, 0x8004, 128, 0x18, 0, 0]);
+        head.extend(name);
+        let mut info = words(&[0x0002_0003, 0x24, head.len() as u32]);
+        info.extend(head);
+        info.extend(words(&[16]));
+        info.extend([salt, &input].concat());
+        info.extend(words(&[20]));
+        info.extend(proof);
+        let mut content = whole(file);
+        encrypt_128(key, None, &mut content[8..]);
+        container(&info, &content).expect("a file")
+    }
+
+    /// A file as Office 2010 writes it.
+    fn like_2010(file: &[u8], password: &str) -> Vec<u8> {
+        let sha = |parts: &[&[u8]]| Hash::Sha1.of(parts);
+        let (key, salt, door_salt) = (&RANDOM[..16], &RANDOM[16..32], &RANDOM[32..48]);
+        let chained = |key: &[u8], iv: &[u8], what: &[u8]| {
+            let mut out = what.to_vec();
+            out.resize(what.len().next_multiple_of(16), 0);
+            encrypt_128(key, Some(&iv[..16]), &mut out);
+            out
+        };
+        let mut content = whole(file);
+        for (i, piece) in content[8..].chunks_mut(PIECE).enumerate() {
+            let iv = sha(&[salt, &(i as u32).to_le_bytes()]);
+            encrypt_128(key, Some(&iv[..16]), piece);
+        }
+        let sealed = |what: &[u8], purpose| base64(&chained(key, &sha(&[salt, purpose]), what));
+        let seal = Hash::Sha1.seal(&RANDOM[48..68], &content);
+        let (seal_key, seal) = (
+            sealed(&RANDOM[48..68], &FOR_SEAL_KEY),
+            sealed(&seal, &FOR_SEAL),
+        );
+        let door = stretch(Hash::Sha1, password, door_salt, SPINS);
+        let locked = |what: &[u8], purpose: &[u8]| {
+            base64(&chained(&sha(&[&door, purpose])[..16], door_salt, what))
+        };
+        let input = &RANDOM[70..86];
+        let (proof, key) = (locked(&sha(&[input]), &FOR_HASH), locked(key, &FOR_KEY));
+        let input = locked(input, &FOR_INPUT);
+        let kind = "saltSize=\"16\" blockSize=\"16\" keyBits=\"128\" hashSize=\"20\" cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" hashAlgorithm=\"SHA1\"";
+        let (salt, door_salt) = (base64(salt), base64(door_salt));
+        let space = "http://schemas.microsoft.com/office/2006";
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<encryption xmlns=\"{space}/encryption\" xmlns:p=\"{space}/keyEncryptor/password\"><keyData {kind} saltValue=\"{salt}\"/><dataIntegrity encryptedHmacKey=\"{seal_key}\" encryptedHmacValue=\"{seal}\"/><keyEncryptors><keyEncryptor uri=\"{space}/keyEncryptor/password\"><p:encryptedKey spinCount=\"100000\" {kind} saltValue=\"{door_salt}\" encryptedVerifierHashInput=\"{input}\" encryptedVerifierHashValue=\"{proof}\" encryptedKeyValue=\"{key}\"/></keyEncryptor></keyEncryptors></encryption>"
+        );
+        let info = [&[4, 0, 4, 0, 0x40, 0, 0, 0], xml.as_bytes()].concat();
+        container(&info, &content).expect("a file")
+    }
+
+    #[test]
+    fn older_files_are_opened() {
+        // With a workbook named there, the files are kept, to be opened in
+        // Office: the password is "Grüße".
+        let given = std::env::var("OLDER").ok();
+        let file = match &given {
+            Some(path) => std::fs::read(path).expect("the workbook"),
+            None => (0..5000).map(|i| (i % 253) as u8).collect(),
+        };
+        for (year, locked) in [
+            ("2007", like_2007(&file, "Grüße")),
+            ("2010", like_2010(&file, "Grüße")),
+        ] {
+            if let Some(path) = &given {
+                std::fs::write(format!("{path}.{year}.xlsx"), &locked).expect("written");
+            }
+            assert!(is_locked(&locked), "{year}");
+            assert!(unlock(&locked, "Grüße").expect("opened") == file, "{year}");
+            assert_eq!(unlock(&locked, "Gruesse"), Err(Error::WrongPassword));
+        }
+    }
+
+    #[test]
+    fn broken_older_files_never_panic() {
+        let locked = like_2007(&[7; 100], "a");
+        let info = |change: &dyn Fn(&mut Vec<u8>)| {
+            let c = cfb::Container::open(&locked).expect("a container");
+            let mut info = c.stream("EncryptionInfo").expect("read").expect("there");
+            change(&mut info);
+            let content = c.stream("EncryptedPackage").expect("read").expect("there");
+            unlock(&container(&info, &content).expect("a file"), "a")
+        };
+        assert_eq!(info(&|_| {}), Ok(vec![7; 100]));
+        let full = 12 + 32 + 108 + 72;
+        for n in (0..full).step_by(3) {
+            assert!(info(&|i| i.truncate(n)).is_err(), "{n}");
+        }
+        // Where the key is made anew for each, some are enough.
+        for at in (0..48).chain((48..full).step_by(11)) {
+            for new in [0, 1, 0x7f, 0xff] {
+                let _ = info(&|i| i[at] = new);
+            }
+        }
+        // RC4 is not opened.
+        let rc4 = info(&|i| i[20..24].copy_from_slice(&0x6801u32.to_le_bytes()));
+        assert!(matches!(rc4, Err(Error::Unknown(_))));
+    }
 
     const RANDOM: [u8; 160] = {
         let mut r = [0u8; 160];
