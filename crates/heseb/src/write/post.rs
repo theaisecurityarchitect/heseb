@@ -1072,6 +1072,7 @@ pub(super) fn finish(
     plan: &Plan,
     bytes: Vec<u8>,
     bulk: &super::bulk::Bulk,
+    shades: &super::shades::Shades,
 ) -> Result<Vec<u8>, String> {
     let splits = plan.sheets.iter().any(|s| s.split != Default::default());
     let tables = plan
@@ -1090,7 +1091,7 @@ pub(super) fn finish(
     let pivots = all.any(|(i, p)| p.body.is_some() || own_name(i, p));
     let comments = super::comments::any(plan);
     let marks = plan.sheets.iter().any(has_marks);
-    let more = plan.theme.is_set() || splits || tables || charts || shapes;
+    let more = plan.theme.is_set() || splits || tables || charts || shapes || shades.any();
     if !(more || pivots || comments || marks || bulk.any()) {
         return Ok(bytes);
     }
@@ -1102,6 +1103,9 @@ pub(super) fn finish(
         total_bytes: u64::MAX,
     };
     let mut pkg = Package::open(&bytes, &limits)?;
+    if shades.any() {
+        shades.put(&mut pkg)?;
+    }
     if plan.theme.is_set() {
         let part = "xl/theme/theme1.xml";
         let xml = theme(&plan.theme, pkg.read_text(part)?)?;

@@ -12,6 +12,9 @@ pub enum Color {
     /// A colour of the theme, in one of the shades Excel offers: 0 is the
     /// colour itself, 1 to 5 are the steps of the palette.
     Theme(ThemeColor, u8),
+    /// A colour of the theme in any other shade: mixed with white (above 0)
+    /// or black (below 0), from -100,000 to 100,000.
+    Tint(ThemeColor, i32),
 }
 
 /// A place in the palette of a theme.
@@ -318,8 +321,8 @@ impl Color {
     }
 
     /// The colour mixed with white (positive) or black (negative), from -1
-    /// to 1. Colours of the theme come only in the steps Excel offers.
-    fn shaded(self, amount: f64) -> Result<Self, String> {
+    /// to 1.
+    fn shaded(self, amount: f64) -> Self {
         match self {
             Self::Rgb(r, g, b) => {
                 let mix = |c: u8| -> u8 {
@@ -331,33 +334,15 @@ impl Color {
                     };
                     v.round().clamp(0.0, 255.0) as u8
                 };
-                Ok(Self::Rgb(mix(r), mix(g), mix(b)))
+                Self::Rgb(mix(r), mix(g), mix(b))
             }
-            Self::Theme(..) if amount == 0.0 => Ok(self),
-            Self::Theme(t, _) => {
-                let steps = t.steps();
-                let wanted = (amount * 100.0).round() as i32;
-                match steps
-                    .iter()
-                    .position(|s| *s == wanted && (amount * 100.0 - f64::from(*s)).abs() < 0.01)
-                {
-                    Some(i) => Ok(Self::Theme(t, i as u8 + 1)),
-                    None => {
-                        let all: Vec<String> = steps
-                            .iter()
-                            .map(|s| {
-                                format!(
-                                    "\"{}\": {}",
-                                    if *s > 0 { "lighter" } else { "darker" },
-                                    f64::from(s.abs()) / 100.0
-                                )
-                            })
-                            .collect();
-                        Err(format!(
-                            "Excel has this colour of the theme only in the shades {}",
-                            all.join(", ")
-                        ))
-                    }
+            Self::Theme(t, _) | Self::Tint(t, _) => {
+                let share = (amount * 100_000.0).round() as i32;
+                let step = t.steps().iter().position(|s| *s * 1000 == share);
+                match step {
+                    Some(i) => Self::Theme(t, i as u8 + 1),
+                    None if share == 0 => Self::Theme(t, 0),
+                    None => Self::Tint(t, share),
                 }
             }
         }
@@ -397,17 +382,11 @@ impl Color {
             return None;
         }
         let base = base?;
-        if matches!(base, Self::Theme(_, 1..)) {
+        if matches!(base, Self::Theme(_, 1..) | Self::Tint(..)) {
             cx.error("a shade cannot be shaded again", None);
             return None;
         }
-        match base.shaded(amount.unwrap_or(0.0)) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                cx.error(e, None);
-                None
-            }
-        }
+        Some(base.shaded(amount.unwrap_or(0.0)))
     }
 }
 
@@ -498,10 +477,13 @@ mod tests {
             Some(Color::Rgb(50, 50, 50))
         );
         assert!(read(json!("accent7")).1.contains("accent"));
-        assert!(
-            read(json!({ "base": "accent1", "lighter": 0.3 }))
-                .1
-                .contains("0.4")
+        assert_eq!(
+            read(json!({ "base": "accent1", "lighter": 0.3 })).0,
+            Some(Color::Tint(accent, 30_000))
+        );
+        assert_eq!(
+            read(json!({ "base": "accent1", "darker": 0 })).0,
+            Some(Color::Theme(accent, 0))
         );
         assert!(
             read(json!({ "base": "red", "lighter": 2 }))

@@ -845,7 +845,7 @@ impl Builder<'_> {
         ] {
             match value {
                 Some(Color::Rgb(r, g, b)) => out.colors.push((element, [r, g, b])),
-                Some(Color::Theme(..)) => self.err(
+                Some(Color::Theme(..) | Color::Tint(..)) => self.err(
                     &format!("/theme/colors/{key}"),
                     "a colour of the theme cannot be another colour of the theme",
                     Some("write a colour such as \"#1a2b3c\"".into()),

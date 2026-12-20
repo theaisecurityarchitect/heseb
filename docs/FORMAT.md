@@ -228,9 +228,10 @@ A colour is `"#1a2b3c"`, `"#abc"`, `"rgb(20, 40, 60)"`, a name such as
 `"navy"`, or a colour of the theme: `text`, `background`, `text2`,
 `background2`, `accent1` to `accent6`. An object gives a shade of a colour:
 `{ "base": "accent1", "lighter": 0.8 }` or `{ "base": "#1f3864", "darker":
-0.25 }`. Colours of the theme have the shades of Excel's palette: `text2` and
-the accents are `lighter` by 0.8, 0.6 and 0.4 or `darker` by 0.25 and 0.5;
-for other shades the message names those there are.
+0.25 }`, by any share from 0 to 1. A shade of a colour of the theme stays one:
+it follows when somebody changes the theme in Excel. The shades that Excel's
+own palette shows are, for `text2` and the accents, `lighter` by 0.8, 0.6 and
+0.4 and `darker` by 0.25 and 0.5.
 
 ### Number formats
 

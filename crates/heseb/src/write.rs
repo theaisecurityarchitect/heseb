@@ -11,6 +11,7 @@ mod comments;
 mod newer;
 mod post;
 pub(crate) use post::shared_items;
+mod shades;
 mod slicers;
 
 use rust_xlsxwriter as xl;
@@ -44,8 +45,10 @@ type R<T> = Result<T, xl::XlsxError>;
 fn color(c: Color) -> xl::Color {
     match c {
         Color::Rgb(r, g, b) => {
-            xl::Color::RGB((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+            let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            xl::Color::RGB(shades::plain(rgb))
         }
+        Color::Tint(t, share) => xl::Color::RGB(shades::shade(t, share)),
         Color::Theme(t, shade) => xl::Color::Theme(t.column(), shade),
     }
 }
@@ -1518,8 +1521,8 @@ pub fn write(plan: &Plan) -> Result<Vec<u8>, String> {
 /// Writes the workbook. Sheets with that many cells are large.
 fn write_from(plan: &Plan, large: usize) -> Result<Vec<u8>, String> {
     let bulk = bulk::Bulk::new(plan, large);
-    let bytes = write_inner(plan, &bulk).map_err(|e| e.to_string())?;
-    post::finish(plan, bytes, &bulk)
+    let (bytes, shades) = shades::with(|| write_inner(plan, &bulk).map_err(|e| e.to_string()));
+    post::finish(plan, bytes?, &bulk, &shades)
 }
 
 fn write_inner(plan: &Plan, bulk: &bulk::Bulk) -> R<Vec<u8>> {

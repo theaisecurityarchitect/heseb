@@ -65,6 +65,10 @@ fn tint(c: Color) -> String {
         Color::Rgb(r, g, b) => {
             return format!("<a:srgbClr val=\"{r:02X}{g:02X}{b:02X}\"/>");
         }
+        Color::Tint(t, share) => {
+            let (name, shade) = (super::shades::name(t), super::shades::in_drawing(share));
+            return format!("<a:schemeClr val=\"{name}\">{shade}</a:schemeClr>");
+        }
         Color::Theme(t, shade) => (t, usize::from(shade.min(5))),
     };
     let (name, steps): (String, [(u32, u32); 5]) = match name {
@@ -553,6 +557,8 @@ fn on_parts(c: &PlanNewChart) -> String {
         }
         Color::Theme(ThemeColor::Background | ThemeColor::Background2, shade) => *shade < 4,
         Color::Theme(_, shade) => matches!(shade, 1 | 2),
+        Color::Tint(ThemeColor::Background | ThemeColor::Background2, share) => *share > -50_000,
+        Color::Tint(_, share) => *share >= 50_000,
     };
     let dark = c.colors.iter().filter(light).count() * 2 > c.colors.len();
     let color = if dark { "tx1" } else { "bg1" };

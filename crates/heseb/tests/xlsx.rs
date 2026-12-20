@@ -3102,3 +3102,35 @@ fn pivot_tables_with_nothing_left() {
         }
     }
 }
+
+/// Any shade of a colour of the theme stays a colour of the theme, wherever
+/// colours stand.
+#[test]
+fn any_shade_of_the_theme() {
+    let p = render(
+        r##"{ "heseb": 1, "sheets": [{ "name": "S", "tab_color": { "base": "accent3", "lighter": 0.3 },
+          "rows": [
+            [{ "value": "a", "fill": { "base": "accent1", "lighter": 0.33 }, "color": { "base": "accent1", "darker": 0.7 } }, 1],
+            ["rgb=\"FF5A3C17\"", 2], [{ "value": "own", "fill": "#5a3c17" }, 3]
+          ],
+          "conditional": [{ "range": "B1:B3", "scale": [{ "base": "accent2", "lighter": 0.9 }, "accent2"] }],
+          "charts": [{ "type": "column", "at": "D2", "series": [{ "name": "n", "values": "B1:B3", "color": { "base": "accent1", "lighter": 0.1 } }] }]
+        }] }"##,
+    );
+    let sheet = &p["xl/worksheets/sheet1.xml"];
+    let styles = &p["xl/styles.xml"];
+    for (xml, want) in [
+        (sheet, "<tabColor theme=\"6\" tint=\"0.3\"/>"),
+        (sheet, "<color theme=\"5\" tint=\"0.9\"/>"),
+        (styles, "<fgColor theme=\"4\" tint=\"0.33\"/>"),
+        (styles, "<color theme=\"4\" tint=\"-0.7\"/>"),
+        (styles, "<fgColor rgb=\"FF5A3C17\"/>"),
+        (&p["xl/sharedStrings.xml"], "rgb=\"FF5A3C17\""),
+        (
+            &p["xl/charts/chart1.xml"],
+            "<a:schemeClr val=\"accent1\"><a:lumMod val=\"90000\"/><a:lumOff val=\"10000\"/></a:schemeClr>",
+        ),
+    ] {
+        assert!(xml.contains(want), "{want}\n{xml}");
+    }
+}

@@ -305,6 +305,10 @@ fn written(p: &str, name: &str, attrs: &[(String, String)], inside: &str) -> Str
 fn coloured(p: &str, name: &str, c: Color) -> String {
     match c {
         Color::Rgb(r, g, b) => format!("<{p}{name} rgb=\"FF{r:02X}{g:02X}{b:02X}\"/>"),
+        Color::Tint(t, share) => {
+            let (of, tint) = (t.column(), f64::from(share) / 100_000.0);
+            format!("<{p}{name} theme=\"{of}\" tint=\"{tint}\"/>")
+        }
         Color::Theme(t, shade) => {
             let of = t.column();
             match shade {
