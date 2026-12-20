@@ -59,6 +59,7 @@ impl Waiting {
             corner: self.at,
             source: area((self.source.sheet as u32, self.source.range)),
             fields: Vec::new(),
+            grouped: Vec::new(),
             rows: Vec::new(),
             columns: Vec::new(),
             above: Vec::new(),
@@ -426,7 +427,8 @@ impl Builder<'_> {
         for si in 0..self.sheets.len() {
             for i in 0..self.sheets[si].pivots.len() {
                 let mut p = self.sheets[si].pivots[i].clone();
-                let filtered = !p.chosen.is_empty() || !p.slicers.is_empty();
+                let filtered =
+                    !p.chosen.is_empty() || !p.slicers.is_empty() || !p.groups.is_empty();
                 let done = self.pivot_fills.remove(&pivot::name_key(&p.name));
                 let fill = match done {
                     Some(f) => Ok(f.fill),
@@ -454,7 +456,7 @@ impl Builder<'_> {
                         // The file has to say what the labels are.
                         self.err(
                             &format!("/sheets/{si}/pivots/{i}"),
-                            format!("a pivot table with a filter or a slicer has to be worked out here: {why}"),
+                            format!("a pivot table with groups, a filter or a slicer has to be worked out here: {why}"),
                             None,
                         );
                         return;

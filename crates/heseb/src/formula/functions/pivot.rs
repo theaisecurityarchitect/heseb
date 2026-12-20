@@ -83,6 +83,8 @@ pub struct PivotInfo {
     pub source: AreaRef,
     /// The headers of the source in lower case.
     pub fields: Vec<String>,
+    /// Those whose values are put together, as places in `fields`.
+    pub grouped: Vec<usize>,
     /// The fields down the side, as places in `fields`.
     pub rows: Vec<usize>,
     /// The fields across the top.
@@ -115,6 +117,8 @@ pub enum Label {
     Error(ErrKind),
     /// An empty cell.
     Blank,
+    /// Values put together, by the number of the group.
+    Group(u32),
 }
 
 impl Label {
@@ -137,6 +141,7 @@ impl Label {
             Self::Bool(_) => 2,
             Self::Error(_) => 3,
             Self::Blank => 4,
+            Self::Group(_) => 5,
         }
     }
 
@@ -170,6 +175,7 @@ impl Label {
             (Self::Text(a), Self::Text(b)) => text_cmp(a, b),
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Error(a), Self::Error(b)) => a.code().cmp(&b.code()),
+            (Self::Group(a), Self::Group(b)) => a.cmp(b),
             _ => self.rank().cmp(&o.rank()),
         }
     }
@@ -307,12 +313,21 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
             "for a value that is shown as something else than its number",
         ));
     }
+    let grouped = |f: usize| p.grouped.contains(&f);
+    if p.chosen.iter().any(|c| grouped(c.0)) {
+        return Err(open_question(
+            "for a pivot table that is filtered by groups",
+        ));
+    }
     let mut asked: Vec<(usize, Label)> = Vec::new();
     for pair in a[2..].as_chunks::<2>().0 {
         let name = cx.text(&pair[0])?.trim().to_lowercase();
         let Some(f) = p.fields.iter().position(|x| *x == name) else {
             return Err(ErrKind::Ref.into());
         };
+        if grouped(f) {
+            return Err(open_question("for a group of values"));
+        }
         let item = match cx.scalar(&pair[1])? {
             Value::Err(e) => return Err(e.into()),
             v => Label::of(&v),

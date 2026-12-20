@@ -783,6 +783,35 @@ fn pivot_tables_are_bounded() {
     );
     assert!(p.contains("touch more than 10000 rows"), "{p}");
     assert!(start.elapsed() < Duration::from_secs(10));
+    // Groups by small steps count as rows, and have a bound of their own.
+    let start = Instant::now();
+    let grouped =
+        r#"{ "source": "A1:B3", "rows": [{ "field": "a", "by": 0.001 }], "values": ["b"] }"#;
+    let many: Vec<String> = (0..20)
+        .map(|i| {
+            grouped.replace(
+                "\"rows\"",
+                &format!("\"at\": \"D{}\", \"rows\"", 1 + i * 20_000),
+            )
+        })
+        .collect();
+    let p = problems(
+        &sheet(&format!(
+            r#""rows": [["a", "b"], [0, 1], [9.99, 2]], "pivots": [{}]"#,
+            many.join(", ")
+        )),
+        &small,
+    );
+    assert!(p.contains("touch more than 10000 rows"), "{p}");
+    let p = problems(
+        &sheet(
+            r#""rows": [["a", "b"], [0, 1], [99, 2]],
+            "pivots": [{ "source": "A1:B3", "rows": [{ "field": "a", "by": 0.001 }], "values": ["b"] }]"#,
+        ),
+        &Limits::default(),
+    );
+    assert!(p.contains("more than 10000 groups"), "{p}");
+    assert!(start.elapsed() < Duration::from_secs(10));
     // Texts in the places of a pivot table stay texts.
     let r = heseb::render(
         &sheet(

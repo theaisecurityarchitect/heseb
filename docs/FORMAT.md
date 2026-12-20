@@ -792,7 +792,7 @@ Excel.
 | `name` | The name, by which slicers call it. Without one it is `PivotTable1`, `PivotTable2` and so on, in the order of the file. |
 | `source` | A table by its name, or a range with its header row, such as `"Data!A1:D200"`. Every column needs a header, and no two the same. |
 | `at` | The cell of the top left corner. Filter fields stand there, and the table two rows below them. |
-| `rows`, `columns`, `filters` | The fields down the side, across the top, and those that filter the whole table, by their headers. A field stands in one place. |
+| `rows`, `columns`, `filters` | The fields down the side, across the top, and those that filter the whole table, by their headers. A field stands in one place. An object such as `{ "field": "Date", "by": "months" }` puts values together, see below. |
 | `filter` | The labels that count, by field: `{ "Region": { "only": ["East", "West"] } }`. `null` stands for empty cells. |
 | `values` | The fields summed up: a header, or `{ "field", "function", "name", "format", "show_as" }`. The functions are `sum`, `count`, `average`, `max`, `min`, `product`, `count-numbers`, `stdev`, `stdevp`, `var`, `varp`. |
 | `style` | `light1` to `light28`, `medium1` to `medium28`, `dark1` to `dark28`, or `none`. |
@@ -824,6 +824,53 @@ of the whole:
 only one. Parts have the format `0.00%` unless `format` says otherwise. Places
 that have nothing to compare with stay empty, as in Excel. What
 `GETPIVOTDATA` gives for such a value is left to Excel.
+
+### Groups
+
+A field may put its values together instead of showing each: dates by a part
+of them, numbers by steps.
+
+```json
+"rows": [
+  { "field": "Date", "by": "years" },
+  { "field": "Date", "by": "months" }
+],
+"columns": [{ "field": "Age", "by": 10, "from": 20, "to": 79 }]
+```
+
+| Property | Meaning |
+| --- | --- |
+| `field` | The header of a column of numbers or dates. Empty cells may stand among them; texts may not. |
+| `by` | For dates `years`, `quarters`, `months`, `days`, `hours`, `minutes` or `seconds`, or a number of days, such as 7 for weeks. For other numbers the size of the steps. |
+| `from`, `to` | Where the groups begin and end: a number, or a date as `{ "date": "2026-01-01" }`. By default the lowest and the highest value. |
+
+A column counts as dates if its cells have a date format. One column may be
+put together in several ways, each a field of its own, such as years and
+months; the column itself may stand in the table as well. Steps go with no
+other groups of the same column. All groups of a column begin and end at the
+same place.
+
+Each part of a date is a field of its own named after the column, such as
+`Months (Date)`, or `Monate (Date)` with `"lang": "de"`; `filter`, `along` and
+slicers know it by either name. Numbers put together keep the name of their
+column. The labels are those of Excel: `Jan` to `Dec`, `Qtr1` to `Qtr4`,
+years, days as `1-Jan`, and for steps `0-9`, `10-19` and so on; a last step
+that ends right at `to` takes it in, as `20-30`. Values before the start are
+`<20` and after the end `>79`, and empty cells stand among those before, or
+are `(blank)` if the groups begin at the lowest value. Only groups that hold
+something are shown.
+
+`filter` picks groups by `only`, with the labels as Excel writes them in
+English or German, `Q1` for a quarter or a year as a number; by `top` and
+`bottom`; or by a condition on a value with `by`. `difference` and its kin
+compare with a group by its label in `from`. What `GETPIVOTDATA` gives for a
+group is left to Excel; the totals of a table with groups it gives.
+
+A pivot table with groups has a source of its own in the file, shared with
+others that have the same source and the same groups. A slicer filters only
+pivot tables with the same groups.
+
+### What Excel does with them
 
 Heseb works out the numbers and puts them into the cells, so that programs
 that do not calculate pivot tables show them too. **Excel works them out again

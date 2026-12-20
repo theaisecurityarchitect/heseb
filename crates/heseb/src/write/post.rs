@@ -6,8 +6,8 @@ use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range, quote_sheet};
 use crate::book::relationships;
 use crate::build::{
     Against, ChartRange, Content, DEGREE, Dash, FilterOp, FilterRule, FilterValue, PivotLabel,
-    PivotLine, PivotLineKind, Plan, PlanChart, PlanPivot, PlanSeries, PlanShape, PlanSheet,
-    PlanTable, PlanTheme,
+    PivotLine, PivotLineKind, Plan, PlanChart, PlanGroup, PlanPivot, PlanSeries, PlanShape,
+    PlanSheet, PlanTable, PlanTheme,
 };
 use crate::caches::{Caches, Cells, Shown};
 use crate::edit::patch::{cell_text, number_text};
@@ -701,9 +701,13 @@ fn drawing<'p>(
 fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
     let lost = || "a pivot table was written in an unknown form".to_owned();
     let cells = format!("{}:{}", body.first(), body.last());
-    let mut set = vec![("ref", cells.as_str())];
-    if p.columns.is_empty() {
-        // The headings of the values stand in one row with the others.
+    let first = p
+        .first_number()
+        .map_or(0, |at| at.col - body.c1)
+        .to_string();
+    let mut set = vec![("ref", cells.as_str()), ("firstDataCol", first.as_str())];
+    if p.columns.is_empty() && p.values.len() == 1 {
+        // The heading of the value stands in one row with the others.
         set.extend([("firstHeaderRow", "0"), ("firstDataRow", "1")]);
     }
     let mut xml = crate::edit::patch::set_attributes(xml, 1, "location", &set)
@@ -788,6 +792,162 @@ fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
     Ok(xml)
 }
 
+/// The fields of a pivot table with groups, which the writer does not know.
+fn lay_out(p: &PlanPivot, xml: &str) -> Result<String, String> {
+    use crate::model::PivotLayout as L;
+    let lost = || "a pivot table was written in an unknown form".to_owned();
+    let place = |name: &String| p.fields.iter().position(|f| f == name);
+    let places = |list: &[String]| list.iter().filter_map(place).collect::<Vec<_>>();
+    let (rows, columns, filters) = (places(&p.rows), places(&p.columns), places(&p.filters));
+    let summed: Vec<usize> = p.values.iter().filter_map(|v| place(&v.field)).collect();
+    let mut out = format!("<pivotFields count=\"{}\">", p.fields.len());
+    for f in 0..p.fields.len() {
+        out.push_str("<pivotField");
+        let axis = if rows.contains(&f) {
+            Some("axisRow")
+        } else if columns.contains(&f) {
+            Some("axisCol")
+        } else if filters.contains(&f) {
+            Some("axisPage")
+        } else {
+            None
+        };
+        if let Some(a) = axis {
+            out.push_str(&format!(" axis=\"{a}\""));
+        }
+        if summed.contains(&f) {
+            out.push_str(" dataField=\"1\"");
+        }
+        match p.layout {
+            L::Compact => {}
+            L::Outline => out.push_str(" compact=\"0\""),
+            L::Tabular => out.push_str(" compact=\"0\" outline=\"0\""),
+        }
+        out.push_str(" showAll=\"0\"");
+        match axis {
+            Some(_) => {
+                out.push_str("><items count=\"1\"><item t=\"default\"/></items></pivotField>")
+            }
+            None => out.push_str("/>"),
+        }
+    }
+    out.push_str("</pivotFields>");
+    let list = |name: &str, all: &[usize], more: bool| {
+        let mut out = format!("<{name} count=\"{}\">", all.len() + usize::from(more));
+        for f in all {
+            out.push_str(&format!("<field x=\"{f}\"/>"));
+        }
+        if more {
+            out.push_str("<field x=\"-2\"/>");
+        }
+        out.push_str(&format!("</{name}>"));
+        out
+    };
+    if !rows.is_empty() {
+        out.push_str(&list("rowFields", &rows, false));
+    }
+    let start = xml.find("<pivotFields ").ok_or_else(lost)?;
+    let end = xml.find("</pivotFields>").ok_or_else(lost)? + "</pivotFields>".len();
+    let mut xml = format!("{}{out}{}", &xml[..start], &xml[end..]);
+    // The writer knew of the values only.
+    let several = p.values.len() > 1;
+    let fields = match (columns.is_empty(), several) {
+        (true, false) => String::new(),
+        _ => list("colFields", &columns, several),
+    };
+    if let Some(at) = xml.find("<colFields ") {
+        let end = xml[at..].find("</colFields>").ok_or_else(lost)? + at + 12;
+        xml.replace_range(at..end, &fields);
+    } else {
+        let at = xml
+            .find("<colItems ")
+            .or_else(|| xml.find("<dataFields "))
+            .ok_or_else(lost)?;
+        xml.insert_str(at, &fields);
+    }
+    if !filters.is_empty() {
+        let mut pages = format!("<pageFields count=\"{}\">", filters.len());
+        for f in &filters {
+            pages.push_str(&format!("<pageField fld=\"{f}\" hier=\"-1\"/>"));
+        }
+        pages.push_str("</pageFields>");
+        let at = xml.find("<dataFields ").ok_or_else(lost)?;
+        xml.insert_str(at, &pages);
+    }
+    // Where the table begins, as the writer says it.
+    let first_data_row = format!("{}", 1 + columns.len() + usize::from(several));
+    let first_col = match (rows.is_empty() && columns.is_empty(), p.layout) {
+        (true, _) => 0,
+        (false, L::Compact) => 1,
+        (false, _) => rows.len().max(1),
+    }
+    .to_string();
+    let pages = filters.len().to_string();
+    let mut set = vec![
+        ("firstHeaderRow", "1"),
+        ("firstDataRow", first_data_row.as_str()),
+        ("firstDataCol", first_col.as_str()),
+    ];
+    if !filters.is_empty() {
+        set.extend([("rowPageCount", pages.as_str()), ("colPageCount", "1")]);
+    }
+    crate::edit::patch::set_attributes(&xml, 1, "location", &set)
+        .ok()
+        .flatten()
+        .ok_or_else(lost)
+}
+
+/// The groups of a field of the source of a pivot table.
+fn field_group(g: &PlanGroup) -> String {
+    use crate::build::GroupBy;
+    let mut range = String::from("<rangePr");
+    if !g.auto[0] {
+        range.push_str(" autoStart=\"0\"");
+    }
+    if !g.auto[1] {
+        range.push_str(" autoEnd=\"0\"");
+    }
+    match g.by {
+        GroupBy::Steps(n) => {
+            range.push_str(&format!(
+                " startNum=\"{}\" endNum=\"{}\"",
+                number_text(g.start),
+                number_text(g.end)
+            ));
+            if n != 1.0 {
+                range.push_str(&format!(" groupInterval=\"{}\"", number_text(n)));
+            }
+        }
+        GroupBy::Days(_) | GroupBy::Unit(_) => {
+            let by = match g.by {
+                GroupBy::Unit(u) => u.as_str(),
+                _ => "days",
+            };
+            range.push_str(&format!(
+                " groupBy=\"{by}\" startDate=\"{}\" endDate=\"{}\"",
+                moment(g.start),
+                moment(g.end)
+            ));
+            if let GroupBy::Days(n) = g.by
+                && n != 1.0
+            {
+                range.push_str(&format!(" groupInterval=\"{}\"", number_text(n)));
+            }
+        }
+    }
+    let mut out = format!(
+        "<fieldGroup base=\"{}\">{range}/><groupItems count=\"{}\">",
+        g.base,
+        g.labels.len()
+    );
+    for l in &g.labels {
+        let l = cell_text(l).replace('"', "&quot;");
+        out.push_str(&format!("<s v=\"{l}\"/>"));
+    }
+    out.push_str("</groupItems></fieldGroup>");
+    out
+}
+
 /// The values of a pivot table that are shown as something else than their
 /// number.
 fn shown_as(p: &PlanPivot, xml: &str) -> Result<String, String> {
@@ -827,7 +987,9 @@ fn shown_as(p: &PlanPivot, xml: &str) -> Result<String, String> {
                 // Its place among the labels in the order shown.
                 let shape = p.shape.as_ref();
                 let labels = shape.and_then(|s| s.labels.iter().find(|l| Some(l.0) == show.along));
+                let grouped = p.groups.iter().any(|g| Some(g.field) == show.along);
                 let label = |l: &PivotLabel| match &l.content {
+                    _ if grouped => Label::Group(l.found),
                     Content::Number(n) => Label::of(&Value::Num(*n)),
                     Content::Text(t) => Label::of(&Value::text(t)),
                     Content::Bool(b) => Label::Bool(*b),
@@ -1023,7 +1185,12 @@ pub(crate) fn shared_items(labels: &[PivotLabel]) -> String {
 }
 
 /// The source of a pivot table, with the labels of its fields.
-fn pivot_source(all: &BTreeMap<usize, &[PivotLabel]>, xml: &str) -> Result<String, String> {
+fn pivot_source(
+    all: &BTreeMap<usize, &[PivotLabel]>,
+    grouped: Option<&PlanPivot>,
+    xml: &str,
+) -> Result<String, String> {
+    let groups = grouped.map_or(&[][..], |p| p.groups.as_slice());
     let lost = || "the source of a pivot table was written in an unknown form".to_owned();
     let usual = "<sharedItems/>";
     let mut parts = xml.split(usual);
@@ -1040,8 +1207,34 @@ fn pivot_source(all: &BTreeMap<usize, &[PivotLabel]>, xml: &str) -> Result<Strin
             }
             _ => out.push_str(usual),
         }
+        // Numbers are put together in their own field, dates in new ones.
+        if let Some(g) = groups.iter().find(|g| g.field == i) {
+            out.push_str(&field_group(g));
+        } else if let Some(g) = groups.iter().rev().find(|g| g.base == i) {
+            out.push_str(&format!("<fieldGroup par=\"{}\"/>", g.field));
+        }
         out.push_str(part);
     }
+    let derived: Vec<&PlanGroup> = groups.iter().filter(|g| g.field != g.base).collect();
+    if derived.is_empty() {
+        return Ok(out);
+    }
+    let close = "</cacheFields>";
+    let at = out.find(close).ok_or_else(lost)?;
+    let mut more = String::new();
+    for g in &derived {
+        let name = grouped.map_or("", |p| p.fields[g.field].as_str());
+        more.push_str(&format!(
+            "<cacheField name=\"{}\" numFmtId=\"0\" databaseField=\"0\">{}</cacheField>",
+            escape_attr(&cell_text(name)),
+            field_group(g)
+        ));
+    }
+    out.insert_str(at, &more);
+    let count = out.find("<cacheFields count=\"").ok_or_else(lost)? + 20;
+    let end = count + out[count..].find('"').ok_or_else(lost)?;
+    let n: usize = out[count..end].parse().map_err(|_| lost())?;
+    out.replace_range(count..end, &(n + derived.len()).to_string());
     Ok(out)
 }
 
@@ -1238,7 +1431,8 @@ pub(super) fn finish(
             newer += charts.len();
         }
     }
-    let mut sources: BTreeMap<String, BTreeMap<usize, &[PivotLabel]>> = BTreeMap::new();
+    type Labels<'a> = BTreeMap<usize, &'a [PivotLabel]>;
+    let mut sources: BTreeMap<String, (Labels, Option<&PlanPivot>)> = BTreeMap::new();
     for (i, p) in plan.sheets.iter().flat_map(|s| &s.pivots).enumerate() {
         if own_name(i, p) {
             let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
@@ -1281,19 +1475,44 @@ pub(super) fn finish(
         }
         if let Some(body) = p.body {
             let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
-            let xml = pivot(p, body, &pkg.read_text(&part)?)?;
+            let mut xml = pkg.read_text(&part)?;
+            if !p.groups.is_empty() {
+                xml = lay_out(p, &xml)?;
+            }
+            let xml = pivot(p, body, &xml)?;
             pkg.write(&part, xml.into_bytes());
             let mut all = relationships(&mut pkg, &part)?.into_iter();
             let source = all.find(|(_, kind, _)| kind.ends_with("/pivotCacheDefinition"));
             if let (Some((_, _, part)), Some(shape)) = (source, &p.shape) {
                 // Tables over the same cells share their source.
-                let labels = sources.entry(part).or_default();
+                let (labels, grouped) = sources.entry(part).or_default();
                 labels.extend(shape.labels.iter().map(|(f, l)| (*f, l.as_slice())));
+                if !p.groups.is_empty() {
+                    // Numbers that are put together are there as they are.
+                    labels.extend(shape.raws.iter().map(|(f, l)| (*f, l.as_slice())));
+                    *grouped = Some(p);
+                }
             }
         }
     }
-    for (part, labels) in sources {
-        let xml = pivot_source(&labels, &pkg.read_text(&part)?)?;
+    for (part, (labels, grouped)) in sources {
+        let mut xml = pivot_source(&labels, grouped, &pkg.read_text(&part)?)?;
+        if let Some(p) = grouped {
+            // The writer was told of other cells.
+            let r = p.source.range;
+            let cells = format!("{}:{}", r.first(), r.last());
+            let records = (r.r2 - r.r1).to_string();
+            let set = [("recordCount", records.as_str())];
+            let new = crate::edit::patch::set_attributes(&xml, 0, "pivotCacheDefinition", &set);
+            let new = new.ok().flatten();
+            let set = [("ref", cells.as_str())];
+            let new = new.and_then(|x| {
+                crate::edit::patch::set_attributes(&x, 2, "worksheetSource", &set)
+                    .ok()
+                    .flatten()
+            });
+            xml = new.ok_or("the source of a pivot table was written in an unknown form")?;
+        }
         pkg.write(&part, xml.into_bytes());
     }
     if charts {

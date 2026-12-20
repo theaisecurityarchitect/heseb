@@ -4,7 +4,7 @@
 //! anything: the plan says where every cell stands, how it looks and what
 //! every formula gives.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod bulk;
 mod comments;
@@ -1273,25 +1273,34 @@ impl Writer<'_> {
             let shape = text_box(&plan.theme, t);
             ws.insert_shape_with_offset(t.at.row, t.at.col as u16, &shape, d, d)?;
         }
-        for p in &s.pivots {
+        let ends = plan.grouped_ends();
+        for (k, p) in s.pivots.iter().enumerate() {
             let src = p.source.range;
+            let r2 = match p.groups.is_empty() {
+                true => src.r2,
+                // Its source has fields of its own; the writer gives it its
+                // own if it seems to have other cells.
+                false => ends.get(&(si, k)).copied().unwrap_or(src.r2),
+            };
             let mut pivot = xl::PivotTable::new()
                 .set_data_source((
                     plan.sheets[p.source.sheet].name.as_str(),
                     src.r1,
                     src.c1 as u16,
-                    src.r2,
+                    r2,
                     src.c2 as u16,
                 ))
-                .set_field_names(&p.fields);
-            for f in &p.rows {
-                pivot = pivot.add_row_field(f);
-            }
-            for f in &p.columns {
-                pivot = pivot.add_column_field(f);
-            }
-            for f in &p.filters {
-                pivot = pivot.add_filter_field(f);
+                .set_field_names(&p.fields[..src.cols() as usize]);
+            if p.groups.is_empty() {
+                for f in &p.rows {
+                    pivot = pivot.add_row_field(f);
+                }
+                for f in &p.columns {
+                    pivot = pivot.add_column_field(f);
+                }
+                for f in &p.filters {
+                    pivot = pivot.add_filter_field(f);
+                }
             }
             for v in &p.values {
                 use crate::model::PivotFunction as F;
@@ -1340,6 +1349,52 @@ impl Writer<'_> {
             ws.add_pivot_table(p.at.row, p.at.col as u16, &pivot)?;
         }
         self.extras(si, ws)
+    }
+}
+
+impl Plan {
+    /// The last rows the writer is told pivot tables with groups sum up, by
+    /// sheet and place. Those with the same source and groups share one; no
+    /// other pivot table over the same columns has it.
+    pub(crate) fn grouped_ends(&self) -> HashMap<(usize, usize), u32> {
+        let all = || {
+            (self.sheets.iter().enumerate())
+                .flat_map(|(si, s)| s.pivots.iter().enumerate().map(move |(k, p)| (si, k, p)))
+        };
+        let columns = |p: &crate::build::PlanPivot| {
+            let r = p.source.range;
+            (p.source.sheet, r.r1, r.c1, r.c2)
+        };
+        let mut taken: HashSet<(usize, u32, u32, u32, u32)> = HashSet::new();
+        for (_, _, p) in all() {
+            let (sheet, r1, c1, c2) = columns(p);
+            taken.insert((sheet, r1, c1, c2, p.source.range.r2));
+        }
+        let mut out = HashMap::new();
+        let mut kinds: Vec<(&crate::build::PlanPivot, u32)> = Vec::new();
+        for (si, k, p) in all() {
+            if p.groups.is_empty() {
+                continue;
+            }
+            let same = kinds
+                .iter()
+                .find(|(o, _)| o.source == p.source && o.groups == p.groups);
+            let row = match same {
+                Some((_, row)) => *row,
+                None => {
+                    let (sheet, r1, c1, c2) = columns(p);
+                    let r2 = p.source.range.r2;
+                    let mut rows = (r2 + 1..crate::addr::MAX_ROWS).chain((r1 + 1..r2).rev());
+                    let row = rows.find(|x| !taken.contains(&(sheet, r1, c1, c2, *x)));
+                    let row = row.unwrap_or(r2);
+                    taken.insert((sheet, r1, c1, c2, row));
+                    kinds.push((p, row));
+                    row
+                }
+            };
+            out.insert((si, k), row);
+        }
+        out
     }
 }
 

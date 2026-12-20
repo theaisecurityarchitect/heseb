@@ -40,6 +40,7 @@ mod filter;
 pub(crate) mod newer;
 mod pivot;
 mod pivot_fill;
+mod pivot_group;
 mod pivot_settle;
 mod slicers;
 pub use comments::{MAX_COMMENTS, MAX_NOTE, PlanComment, Said};
@@ -53,6 +54,7 @@ pub use newer::PlanNewChart;
 pub use pivot::{
     Against, PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, PlanPivotValue, PlanShow,
 };
+pub use pivot_group::{GroupBy, PlanGroup};
 pub use slicers::{PlanSlicer, SlicerOf};
 
 /// The bounds a workbook has to stay within.

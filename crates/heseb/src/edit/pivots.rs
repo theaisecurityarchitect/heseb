@@ -483,6 +483,7 @@ impl Work<'_, '_> {
             }
             let key = |s: &str| s.trim().to_lowercase();
             let fields = p.rows.iter().chain(&p.columns).chain(&p.filters);
+            let fields = fields.map(|f| &f.0.field);
             let fields: HashSet<String> = fields.chain(p.filter.keys()).map(|f| key(f)).collect();
             let summed: HashSet<String> = (p.values.iter())
                 .filter(|v| {
@@ -766,7 +767,7 @@ impl Work<'_, '_> {
         let mut heads: Vec<(Key, String)> = Vec::new();
         for p in made.plan.sheets.iter().flat_map(|s| &s.pivots) {
             let (sheet, r) = (p.source.sheet, p.source.range);
-            let names = (r.c1..).zip(&p.fields);
+            let names = (r.c1..=r.c2).zip(&p.fields);
             heads.extend(names.map(|(col, f)| ((sheet, r.r1, col), f.clone())));
         }
         for ((sheet, row, col), name) in heads {

@@ -1238,7 +1238,7 @@ fn pivot_tables() {
     );
     let t2 = &p["xl/pivotTables/pivotTable2.xml"];
     assert!(
-        t2.contains("ref=\"A30:B39\" firstHeaderRow=\"0\" firstDataRow=\"1\""),
+        t2.contains("ref=\"A30:B39\" firstDataCol=\"1\" firstHeaderRow=\"0\" firstDataRow=\"1\""),
         "{t2}"
     );
     assert!(
@@ -2117,6 +2117,8 @@ fn pivot_tables_hold_their_numbers() {
     assert_eq!(
         block(&p, 1, "A1:D7"),
         [
+            // Several values have a line of their own above, as in Excel.
+            "|Values||",
             "Row Labels|Sum of Volume|Count of Volume|",
             // Nothing to add up, and a text that is none.
             "East|||",
@@ -2124,7 +2126,6 @@ fn pivot_tables_hold_their_numbers() {
             "south|20|1|",
             "(blank)|0|1|",
             "Grand Total|35|4|",
-            "|||",
         ]
     );
     // Numbers in order as numbers; totals switched off.
@@ -2164,14 +2165,15 @@ fn pivot_tables_hold_their_numbers() {
         r#""values": [{ "field": "Volume", "function": "max" }, { "field": "Volume", "function": "min" }, { "field": "Volume", "function": "stdevp" }, { "field": "Volume", "function": "product" }], "at": "C2", "filters": ["Item"]"#,
         "",
     );
-    let got = block(&p, 1, "C2:G5");
+    let got = block(&p, 1, "C2:G6");
     assert_eq!(got[0], "Item|(All)|||");
+    assert_eq!(got[2], "Values||||");
     assert_eq!(
-        got[2],
+        got[3],
         "Max of Volume|Min of Volume|StdDevp of Volume|Product of Volume|"
     );
     assert!(
-        got[3].starts_with("20|5|6.2360956") && got[3].ends_with("|1000|"),
+        got[4].starts_with("20|5|6.2360956") && got[4].ends_with("|1000|"),
         "{got:?}"
     );
     // Too few numbers for a spread, and an error in the source.

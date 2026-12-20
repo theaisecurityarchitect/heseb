@@ -5,6 +5,7 @@
 
 use super::pivot::{Against, PlanShow};
 use super::pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape};
+use super::pivot_group::FieldOf;
 use super::pivot_settle::Fill;
 use super::*;
 pub(super) use crate::formula::functions::pivot::Label;
@@ -16,9 +17,8 @@ use crate::style::{Align, HAlign};
 pub(super) struct Words {
     row_labels: &'static str,
     column_labels: &'static str,
-    values: &'static str,
     grand_total: &'static str,
-    blank: &'static str,
+    pub(super) blank: &'static str,
     all: &'static str,
     several: &'static str,
     /// The total of a group: what stands before and after its label.
@@ -30,7 +30,6 @@ pub(super) struct Words {
 const ENGLISH: Words = Words {
     row_labels: "Row Labels",
     column_labels: "Column Labels",
-    values: "Values",
     grand_total: "Grand Total",
     blank: "(blank)",
     all: "(All)",
@@ -42,7 +41,6 @@ const ENGLISH: Words = Words {
 const GERMAN: Words = Words {
     row_labels: "Zeilenbeschriftungen",
     column_labels: "Spaltenbeschriftungen",
-    values: "Werte",
     grand_total: "Gesamtergebnis",
     blank: "(Leer)",
     all: "(Alle)",
@@ -50,6 +48,9 @@ const GERMAN: Words = Words {
     total: ("", " Ergebnis"),
     total_of: "Gesamt: ",
 };
+
+/// The caption of the values, as the writer names it in the file.
+const VALUES: &str = "Values";
 
 pub(super) fn words(lang: &str) -> &'static Words {
     if lang == "de" { &GERMAN } else { &ENGLISH }
@@ -102,11 +103,21 @@ fn around(before: &str, label: &str, after: &str) -> String {
     format!("{before}{label}{after}")
 }
 
+/// Where the text of a label comes from.
+#[derive(Clone, Copy)]
+enum From {
+    /// The empty rows below the source.
+    Nowhere,
+    /// The cell of the source that has it first.
+    Cell(CellRef),
+    /// The values put together in a field, by its place among them.
+    Group(usize),
+}
+
 /// The labels of some fields, and the groups they make.
 struct Axis {
-    /// For each field its labels in order, each with the cell of the source
-    /// that has it first.
-    labels: Vec<Vec<(Label, Option<CellRef>)>>,
+    /// For each field its labels in order, and where each comes from.
+    labels: Vec<Vec<(Label, From)>>,
     /// The different rows of labels, in order, as indexes into `labels`,
     /// each with a record of the source that has it.
     leaves: Vec<(Vec<u32>, usize)>,
@@ -535,12 +546,13 @@ impl Builder<'_> {
         let records = (last - r.r1) as usize + usize::from(r.r2 > last);
         let mut counted = vec![true; records];
         for (f, labels) in &p.chosen {
+            let f = FieldOf::new(&p.source, &p.groups, *f);
             for (i, counts) in counted.iter_mut().enumerate() {
                 let row = r.r1 + 1 + i as u32;
                 let label = if row > last {
-                    Label::Blank
+                    f.blank()
                 } else {
-                    self.label(p.source.sheet, row, r.c1 + *f as u32)?
+                    self.field_label(p.source.sheet, row, &f)?
                 };
                 *counts &= labels.contains(&label);
             }
@@ -550,22 +562,41 @@ impl Builder<'_> {
 
     fn axis(&self, p: &PlanPivot, fields: &[String], last: u32, counted: &[bool]) -> Option<Axis> {
         let r = p.source.range;
-        let cols: Vec<u32> = fields
+        let cols: Vec<FieldOf> = fields
             .iter()
             .filter_map(|f| p.fields.iter().position(|x| x == f))
-            .map(|i| r.c1 + i as u32)
+            .map(|i| FieldOf::new(&p.source, &p.groups, i))
             .collect();
-        let mut labels: Vec<Vec<(Label, Option<CellRef>)>> = Vec::new();
+        let mut labels: Vec<Vec<(Label, From)>> = Vec::new();
         // For each field, the index of the label of each record.
         let mut of: Vec<Vec<u32>> = Vec::new();
-        for &col in &cols {
+        for c in &cols {
+            if let Some(g) = c.group {
+                // All of them are there, with or without values.
+                let mut mine: Vec<u32> = Vec::new();
+                for row in r.r1 + 1..=last {
+                    let Label::Group(i) = self.field_label(p.source.sheet, row, c)? else {
+                        return None;
+                    };
+                    mine.push(i);
+                }
+                if r.r2 > last {
+                    mine.push(0);
+                }
+                let at = p.groups.iter().position(|o| o.field == g.field)?;
+                let all = 0..g.labels.len() as u32;
+                labels.push(all.map(|i| (Label::Group(i), From::Group(at))).collect());
+                of.push(mine);
+                continue;
+            }
+            let col = c.col;
             let mut seen: HashMap<Label, u32> = HashMap::new();
-            let mut list: Vec<(Label, Option<CellRef>)> = Vec::new();
+            let mut list: Vec<(Label, From)> = Vec::new();
             let mut mine: Vec<u32> = Vec::new();
             for row in r.r1 + 1..=last {
                 let l = self.label(p.source.sheet, row, col)?;
                 let i = *seen.entry(l.clone()).or_insert_with(|| {
-                    list.push((l, Some(CellRef::new(row, col))));
+                    list.push((l, From::Cell(CellRef::new(row, col))));
                     list.len() as u32 - 1
                 });
                 mine.push(i);
@@ -573,7 +604,7 @@ impl Builder<'_> {
             if r.r2 > last {
                 // The empty rows of the source are one record.
                 let i = *seen.entry(Label::Blank).or_insert_with(|| {
-                    list.push((Label::Blank, None));
+                    list.push((Label::Blank, From::Nowhere));
                     list.len() as u32 - 1
                 });
                 mine.push(i);
@@ -623,11 +654,20 @@ impl Builder<'_> {
     }
 
     /// The text and the look of a label of the source.
-    fn label_cell(&self, p: &PlanPivot, l: &(Label, Option<CellRef>)) -> (Content, Option<String>) {
+    fn label_cell(&self, p: &PlanPivot, l: &(Label, From)) -> (Content, Option<String>) {
+        if let (Label::Group(i), From::Group(at)) = l {
+            return (
+                Content::Text(p.groups[*at].labels[*i as usize].clone()),
+                None,
+            );
+        }
         let blank = || Content::Text(words(self.fmt.locale.lang).blank.into());
-        let Some(at) = l.1.filter(|_| l.0 != Label::Blank) else {
+        let From::Cell(at) = l.1 else {
             return (blank(), None);
         };
+        if l.0 == Label::Blank {
+            return (blank(), None);
+        }
         let format = self.sheets[p.source.sheet]
             .cells
             .get(&(at.row, at.col))
@@ -663,8 +703,10 @@ impl Builder<'_> {
         let fields = p.rows.iter().chain(&p.columns).chain(&p.filters);
         let fields = fields.chain(&aside);
         let fields = fields.filter_map(|f| p.fields.iter().position(|x| x == f));
+        let fields = fields.map(|f| p.column(f));
         let long = self.label_bytes(&p.source, fields, last) / 8;
-        let work = work.saturating_add(long);
+        let labels: usize = p.groups.iter().map(|g| g.labels.len()).sum();
+        let work = work.saturating_add(long).saturating_add(labels as u64);
         self.add_up(work)?;
         let counted = self.counted(p, last).ok_or_else(unknown)?;
         let axis = |fields: &[String]| self.axis(p, fields, last, &counted).ok_or_else(unknown);
@@ -681,14 +723,14 @@ impl Builder<'_> {
         let (nr, nc) = (p.rows.len(), p.columns.len());
         let label_cols = match (nr, nc) {
             (0, 0) => 0,
+            // Without fields down the side the column names the only value.
+            (0, _) if n > 1 => 0,
             _ if compact => 1,
             _ => nr.max(1),
         } as u32;
-        let heads = if nc == 0 {
-            1
-        } else {
-            1 + nc as u32 + u32::from(n > 1)
-        };
+        // Several values have a line of their own above, with or without
+        // fields across the top.
+        let heads = 1 + nc as u32 + u32::from(n > 1);
         let lines = rows.lines(p.layout != PivotLayout::Tabular, p.column_totals && nr > 0);
         let columns = cols.lines(false, p.row_totals && nc > 0);
         let column_groups: Vec<u32> = columns.iter().map(|l| cols.group(l)).collect();
@@ -782,6 +824,10 @@ impl Builder<'_> {
             }
         }
         if nc == 0 {
+            if n > 1 {
+                // The caption of the values, which the file names.
+                out.push((top, first, text(VALUES), None, 0));
+            }
             for (k, c) in captions.iter().enumerate() {
                 out.push((head, first + k as u32, text(c), None, 0));
             }
@@ -794,7 +840,7 @@ impl Builder<'_> {
             let names: Vec<&str> = if compact {
                 vec![words.column_labels]
             } else {
-                let more = (n > 1).then_some(words.values);
+                let more = (n > 1).then_some(VALUES);
                 p.columns.iter().map(String::as_str).chain(more).collect()
             };
             for (k, f) in names.into_iter().enumerate() {
@@ -904,6 +950,7 @@ impl Builder<'_> {
             labels: Vec::new(),
             rows: rows.shape(&lines),
             columns: cols.shape(&columns),
+            raws: Vec::new(),
         };
         let names = p.rows.iter().chain(&p.columns).chain(&p.filters);
         let names = names.chain(&aside);
@@ -915,6 +962,32 @@ impl Builder<'_> {
                     out.fits(&l.content);
                 }
                 shape.labels.push((field, labels));
+            }
+        }
+        // What was put together is in the file as well.
+        let mut bases: Vec<usize> = p.groups.iter().map(|g| g.base).collect();
+        bases.sort_unstable();
+        bases.dedup();
+        for base in bases {
+            let numbers = p.groups.iter().any(|g| g.field == base);
+            if !numbers && shape.labels.iter().any(|l| l.0 == base) {
+                continue;
+            }
+            self.add_up(u64::from(last - r.r1 + 1))?;
+            let plain = PlanPivot {
+                groups: Vec::new(),
+                ..p.clone()
+            };
+            let name = &p.fields[base..=base];
+            let list = self.axis(&plain, name, last, &counted);
+            let list = list.ok_or_else(unknown)?;
+            let labels = self.pivot_labels(&plain, base, &list.labels[0]);
+            for l in &labels {
+                out.fits(&l.content);
+            }
+            match numbers {
+                true => shape.raws.push((base, labels)),
+                false => shape.labels.push((base, labels)),
             }
         }
         if out.full {
@@ -954,14 +1027,13 @@ impl Builder<'_> {
     }
 
     /// The labels of a field as the file describes them.
-    fn pivot_labels(
-        &self,
-        p: &PlanPivot,
-        field: usize,
-        list: &[(Label, Option<CellRef>)],
-    ) -> Vec<PivotLabel> {
+    fn pivot_labels(&self, p: &PlanPivot, field: usize, list: &[(Label, From)]) -> Vec<PivotLabel> {
         let chosen = p.chosen.iter().find(|c| c.0 == field);
-        let row = |i: &u32| list[*i as usize].1.map_or(u32::MAX, |c| c.row);
+        let row = |i: &u32| match list[*i as usize].1 {
+            From::Cell(c) => c.row,
+            From::Group(_) => *i,
+            From::Nowhere => u32::MAX,
+        };
         let mut order: Vec<u32> = (0..list.len() as u32).collect();
         order.sort_by_key(row);
         let mut found = vec![0u32; list.len()];
@@ -988,9 +1060,13 @@ impl Builder<'_> {
     }
 
     /// A label as text, for the total of its group.
-    fn label_text(&self, p: &PlanPivot, l: &(Label, Option<CellRef>)) -> String {
+    fn label_text(&self, p: &PlanPivot, l: &(Label, From)) -> String {
         match l.1 {
-            Some(at) if l.0 != Label::Blank => self.shown(p.source.sheet, at.row, at.col),
+            From::Group(_) => match self.label_cell(p, l).0 {
+                Content::Text(t) => t,
+                _ => String::new(),
+            },
+            From::Cell(at) if l.0 != Label::Blank => self.shown(p.source.sheet, at.row, at.col),
             _ => words(self.fmt.locale.lang).blank.to_owned(),
         }
     }

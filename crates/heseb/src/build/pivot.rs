@@ -6,6 +6,7 @@
 //! free.
 
 use super::pivot_fill::Label;
+use super::pivot_group::{FieldOf, PlanGroup};
 use super::*;
 use crate::formula::functions::pivot::{PivotInfo, Tally};
 use crate::formula::value::AreaRef;
@@ -58,8 +59,15 @@ pub struct PlanPivot {
     pub at: CellRef,
     /// The cells it sums up, with the header row.
     pub source: ChartRange,
-    /// The headers of the source, in the order of its columns.
+    /// The headers of the source, in the order of its columns, and behind
+    /// them the fields made from dates.
     pub fields: Vec<String>,
+    /// The fields whose values are put together.
+    pub groups: Vec<PlanGroup>,
+    /// The fields by all the names they go by, in lower case: the headers,
+    /// and the names of fields made from dates in English and in the
+    /// language of the workbook.
+    pub names: BTreeMap<String, usize>,
     /// The fields down the side.
     pub rows: Vec<String>,
     /// The fields across the top.
@@ -101,6 +109,8 @@ pub struct PivotShape {
     pub rows: Vec<PivotLine>,
     /// The columns, each for all the values summed up.
     pub columns: Vec<PivotLine>,
+    /// The values of the columns that are put together, as `labels`.
+    pub raws: Vec<(usize, Vec<PivotLabel>)>,
 }
 
 /// A label of a field.
@@ -157,19 +167,23 @@ fn pivot_style(s: &str) -> Option<Option<(char, u8)>> {
 }
 
 impl PlanPivot {
+    /// The column of the source a field comes from.
+    pub(super) fn column(&self, field: usize) -> usize {
+        let group = self.groups.iter().find(|g| g.field == field);
+        group.map_or(field, |g| g.base)
+    }
+
     /// The first cell that holds a number summed up.
     pub(crate) fn first_number(&self) -> Option<CellRef> {
         let body = self.body?;
         let across = self.columns.len() as u32;
         let down = match (self.rows.len() as u32, across) {
             (0, 0) => 0,
+            (0, _) if self.values.len() > 1 => 0,
             _ if self.layout == PivotLayout::Compact => 1,
             (n, _) => n.max(1),
         };
-        let heads = match across {
-            0 => 1,
-            n => 1 + n + u32::from(self.values.len() > 1),
-        };
+        let heads = 1 + across + u32::from(self.values.len() > 1);
         Some(CellRef::new(body.r1 + heads, body.c1 + down))
     }
 }
@@ -301,6 +315,11 @@ impl Builder<'_> {
             );
             return None;
         }
+        // Those whose values are put together.
+        let sources = fields.len();
+        let last = r.r2.min(self.filled_rows(source.sheet) - 1);
+        let mut names = headers.clone();
+        let (groups, unfit) = self.pivot_groups(p, &source, last, &mut fields, &mut names, path)?;
         // A field stands in one place only.
         let mut used: HashMap<usize, &str> = HashMap::new();
         let mut placed: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -313,12 +332,15 @@ impl Builder<'_> {
         .into_iter()
         .enumerate()
         {
-            for (i, name) in list.iter().enumerate() {
+            for (i, spec) in list.iter().enumerate() {
                 let fp = format!("{path}/{key}/{i}");
-                let Some(f) = self.pivot_field(name, &fields, &headers, &fp) else {
+                let spec = &spec.0;
+                let Some(f) = self.pivot_field(&spec.field, &fields, &names, &fp) else {
                     ok = false;
                     continue;
                 };
+                let made = |g: &&PlanGroup| g.base == f && spec.by.is_some_and(|by| g.is(by));
+                let f = groups.iter().find(made).map_or(f, |g| g.field);
                 if let Some(other) = used.insert(f, key) {
                     self.err(
                         &fp,
@@ -335,14 +357,14 @@ impl Builder<'_> {
             }
         }
         let mut values: Vec<PlanPivotValue> = Vec::new();
-        let mut lacking: Vec<Missing> = Vec::new();
+        let mut lacking: Vec<Missing> = unfit;
         let mut captions: HashSet<String> = HashSet::new();
         let lang = self.fmt.locale.lang;
         for (i, v) in p.values.iter().enumerate() {
             let v = &v.0;
             let vp = format!("{path}/values/{i}");
-            let Some(f) = self.pivot_field(&v.field, &fields, &headers, &format!("{vp}/field"))
-            else {
+            let vf = format!("{vp}/field");
+            let Some(f) = self.pivot_field(&v.field, &fields[..sources], &headers, &vf) else {
                 ok = false;
                 continue;
             };
@@ -355,7 +377,7 @@ impl Builder<'_> {
                         ok = false;
                         continue;
                     }
-                    if headers.contains_key(&n.trim().to_lowercase()) {
+                    if names.contains_key(&n.trim().to_lowercase()) {
                         self.err(
                             &np,
                             format!("\"{n}\" is already the header of a column of the source"),
@@ -376,7 +398,7 @@ impl Builder<'_> {
                     // A heading cannot be that of a column of the source:
                     // then it is numbered.
                     let plain = pivot_fill::caption(lang, v.function, &fields[f]);
-                    let taken = |c: &str| headers.contains_key(&c.to_lowercase());
+                    let taken = |c: &str| names.contains_key(&c.to_lowercase());
                     let mut caption = plain.clone();
                     let mut n = 2;
                     while taken(&caption) {
@@ -423,7 +445,8 @@ impl Builder<'_> {
                 }
                 None => None,
             };
-            let Some((show, lacks)) = self.pivot_show(v, &source, &fields, &headers, &placed, &vp)
+            let Some((show, lacks)) =
+                self.pivot_show(v, &source, (&fields, &groups), &names, &placed, &vp)
             else {
                 ok = false;
                 continue;
@@ -481,11 +504,11 @@ impl Builder<'_> {
             }
         };
         let asked = asked.get(&name_key(&name)).into_iter().flatten();
-        let slicers: BTreeSet<usize> = asked.filter_map(|c| headers.get(c).copied()).collect();
+        let slicers: BTreeSet<usize> = asked.filter_map(|c| names.get(c).copied()).collect();
         let mut filtered: Vec<(usize, &FilterColumn, String)> = Vec::new();
         for (name, rule) in &p.filter {
             let fp = format!("{path}/filter/{}", crate::decode::segment(name));
-            let Some(f) = self.pivot_field(name, &fields, &headers, &fp) else {
+            let Some(f) = self.pivot_field(name, &fields, &names, &fp) else {
                 ok = false;
                 continue;
             };
@@ -506,7 +529,6 @@ impl Builder<'_> {
 
         // How much room the table can come to need. The labels of the
         // source say how many lines and columns there are at the most.
-        let last = r.r2.min(self.filled_rows(source.sheet) - 1);
         let data_rows = u64::from(last).saturating_sub(u64::from(r.r1));
         let keyed = (placed[0].len() + placed[1].len() + filtered.len()) as u64;
         if !self.spend_rows(data_rows.saturating_mul(keyed.max(1)), &sp) {
@@ -515,6 +537,7 @@ impl Builder<'_> {
         // Many pivot tables may read the same long texts.
         let read = placed[0].iter().chain(&placed[1]).copied();
         let read = read.chain(filtered.iter().map(|x| x.0));
+        let read = read.map(|f| groups.iter().find(|g| g.field == f).map_or(f, |g| g.base));
         let read = self.label_bytes(&source, read, last);
         self.pivot_text = self.pivot_text.saturating_add(read);
         if self.pivot_text > self.limits.text_bytes {
@@ -540,9 +563,19 @@ impl Builder<'_> {
                         .iter()
                         .filter_map(|v| Some((v, *headers.get(&v.field.trim().to_lowercase())?)))
                         .collect::<Vec<_>>();
-                    self.pivot_by_number(&source, field, rule, &values, &chosen, last, &fp)?
+                    self.pivot_by_number(
+                        &source, &groups, field, rule, &values, &chosen, last, &fp,
+                    )?
                 }
-                (Some(_), false) => self.pivot_choice(&source, field, rule, last, &fp)?,
+                (Some(_), false) => self.pivot_choice(&source, &groups, field, rule, last, &fp)?,
+                (None, false) if groups.iter().any(|g| g.field == f) => {
+                    self.err(
+                        &fp,
+                        "groups are filtered by \"only\", by the number of a value (\"by\"), or by \"top\" and \"bottom\"",
+                        Some("\"from\" and \"to\" at the field say which values are put together".into()),
+                    );
+                    return None;
+                }
                 (None, false) => self.pivot_condition(&source, field, rule, last, &fp)?,
             };
             chosen.push((f, choice.labels));
@@ -554,6 +587,8 @@ impl Builder<'_> {
             at,
             source,
             fields: fields.clone(),
+            groups,
+            names: names.into_iter().collect(),
             rows: placed[0].iter().map(|&f| fields[f].clone()).collect(),
             columns: placed[1].iter().map(|&f| fields[f].clone()).collect(),
             filters: placed[2].iter().map(|&f| fields[f].clone()).collect(),
@@ -582,7 +617,7 @@ impl Builder<'_> {
         &mut self,
         v: &PivotValue,
         source: &ChartRange,
-        fields: &[String],
+        (fields, groups): (&[String], &[PlanGroup]),
         headers: &HashMap<String, usize>,
         placed: &[Vec<usize>; 3],
         path: &str,
@@ -670,7 +705,7 @@ impl Builder<'_> {
                 let last = source.range.r2.min(self.filled_rows(source.sheet) - 1);
                 let field = (along, fields[along].as_str());
                 let fp = format!("{path}/from");
-                let choice = self.pivot_choice(source, field, &rule, last, &fp)?;
+                let choice = self.pivot_choice(source, groups, field, &rule, last, &fp)?;
                 missing = choice.missing.map(|(_, message, hint)| (fp, message, hint));
                 show.against = Against::Labels(choice.labels);
             }
@@ -708,6 +743,7 @@ impl Builder<'_> {
     fn pivot_by_number(
         &mut self,
         source: &ChartRange,
+        groups: &[PlanGroup],
         (field, name): (usize, &str),
         rule: &FilterColumn,
         values: &[(&PlanPivotValue, usize)],
@@ -786,13 +822,16 @@ impl Builder<'_> {
             return None;
         }
         let mut all: HashMap<Label, Tally> = HashMap::new();
+        let of = |f| FieldOf::new(source, groups, f);
+        let chosen: Vec<_> = chosen.iter().map(|c| (of(c.0), &c.1)).collect();
+        let own = of(field);
         let mut known = true;
         for row in r.r1 + 1..=last {
-            let label = |f: usize| self.label(source.sheet, row, r.c1 + f as u32);
+            let label = |f: &FieldOf| self.field_label(source.sheet, row, f);
             let counts =
-                (chosen.iter()).all(|(f, labels)| label(*f).is_none_or(|l| labels.contains(&l)));
+                (chosen.iter()).all(|(f, labels)| label(f).is_none_or(|l| labels.contains(&l)));
             let (Some(l), Some(v)) = (
-                label(field),
+                label(&own),
                 self.plan_value(source.sheet, row, r.c1 + at as u32),
             ) else {
                 known = false;
@@ -842,6 +881,7 @@ impl Builder<'_> {
     fn pivot_choice(
         &mut self,
         source: &ChartRange,
+        groups: &[PlanGroup],
         (field, name): (usize, &str),
         rule: &FilterColumn,
         last: u32,
@@ -867,6 +907,9 @@ impl Builder<'_> {
                 None,
             );
             return None;
+        }
+        if let Some(g) = groups.iter().find(|g| g.field == field) {
+            return self.group_choice(source, g, name, only, last, path);
         }
         // The labels there are, and what their cells show.
         let col = source.range.c1 + field as u32;
@@ -963,6 +1006,57 @@ impl Builder<'_> {
     }
 }
 
+impl Builder<'_> {
+    /// The groups a filter lets through.
+    fn group_choice(
+        &mut self,
+        source: &ChartRange,
+        g: &PlanGroup,
+        name: &str,
+        only: &[Json],
+        last: u32,
+        path: &str,
+    ) -> Option<Choice> {
+        let of = FieldOf {
+            col: source.range.c1 + g.base as u32,
+            group: Some(g),
+        };
+        let rows = source.range.r1 + 1..=last;
+        let mut there: BTreeSet<u32> = rows
+            .filter_map(|row| match self.field_label(source.sheet, row, &of) {
+                Some(Label::Group(i)) => Some(i),
+                _ => None,
+            })
+            .collect();
+        if source.range.r2 > last {
+            there.insert(0);
+        }
+        let mut choice = Choice::default();
+        for (i, v) in only.iter().enumerate() {
+            let vp = format!("{path}/only/{i}");
+            let found = match v {
+                Json::Null => Some(0),
+                Json::String(s) if s.is_empty() => Some(0),
+                Json::String(s) => g.find(s),
+                // Such as a year, or a number on its own.
+                Json::Number(n) => g.find(&n.to_string()),
+                _ => None,
+            };
+            if !found.is_some_and(|i| there.contains(&i)) && choice.missing.is_none() {
+                let list = there
+                    .iter()
+                    .take(12)
+                    .map(|i| g.labels[*i as usize].as_str());
+                let hint = format!("it has {}", list.collect::<Vec<_>>().join(", "));
+                let message = format!("no value of \"{name}\" is in a group {v}");
+                choice.missing = Some((vp, message, hint));
+            }
+            choice.labels.extend(found.map(Label::Group));
+        }
+        Some(choice)
+    }
+}
+
 /// Whether what is shown is a part of a whole.
 const fn in_percent(kind: PivotShow) -> bool {
     use PivotShow as S;
@@ -1031,6 +1125,7 @@ pub(super) fn pivot_info(si: usize, p: &PlanPivot, waits: bool) -> PivotInfo {
             range: p.source.range,
         },
         fields: p.fields.iter().map(|f| f.trim().to_lowercase()).collect(),
+        grouped: p.groups.iter().map(|g| g.field).collect(),
         above: places(&p.filters),
         rows: places(&p.rows),
         columns: places(&p.columns),
@@ -1059,11 +1154,14 @@ impl Builder<'_> {
             // known by the one around it and its own label.
             let mut labels: HashMap<Option<pivot_fill::Label>, u32> = HashMap::new();
             let mut seen: HashMap<(u32, u32), u32> = HashMap::new();
+            let cols: Vec<FieldOf> = (cols.iter())
+                .map(|f| FieldOf::new(&p.source, &p.groups, *f))
+                .collect();
             for row in p.source.range.r1 + 1..=last {
                 let mut group = 0;
-                for &c in cols {
+                for c in &cols {
                     let n = labels.len() as u32;
-                    let label = b.label(p.source.sheet, row, p.source.range.c1 + c as u32);
+                    let label = b.field_label(p.source.sheet, row, c);
                     let label = *labels.entry(label).or_insert(n);
                     let n = seen.len() as u32 + 1;
                     group = *seen.entry((group, label)).or_insert(n);

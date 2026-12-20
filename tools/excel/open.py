@@ -3,6 +3,8 @@ cells hold something else afterwards.
 
     open.py FILE.xlsx...
 
+With PIVOTS=1 all pivot tables are filled again first.
+
 A file that Excel wants to repair shows a message and is never opened; the
 script says so after a minute and a half."""
 import os
@@ -61,6 +63,11 @@ def main():
         else:
             sys.exit(f"{source}: NOT OPEN, Excel may show a message")
         before = os.path.getmtime(path)
+        if os.environ.get("PIVOTS"):
+            # Excel does not always fill pivot tables when it opens a file.
+            excel(f'set w to workbook "{name}"\nrepeat with i from 1 to count of worksheets of w\n'
+                  'set s to worksheet i of w\nrepeat with k from 1 to count of pivot tables of s\n'
+                  'refresh table (pivot table k of s)\nend repeat\nend repeat')
         saved = excel(f'set w to workbook "{name}"\ncalculate full rebuild\nsave w')
         excel(f'close workbook "{name}" saving no')
         if os.path.getmtime(path) == before:

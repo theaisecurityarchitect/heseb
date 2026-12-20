@@ -2,14 +2,19 @@
   "sheets": [
     { "name": "Data",
       "tables": [{ "name": "Sales", "at": "A1",
-        "columns": ["Region", "Product", "Amount"],
+        "columns": ["Region", "Product", { "name": "Day", "format": "date" }, "Amount"],
         "rows": [
-          ["North", "Desk", 640], ["North", "Chair", 720],
-          ["South", "Desk", 320], ["South", "Lamp", 180], ["North", "Lamp", 90]
+          ["North", "Desk", { "date": "2026-01-12" }, 640], ["North", "Chair", { "date": "2026-02-03" }, 720],
+          ["South", "Desk", { "date": "2026-02-20" }, 320], ["South", "Lamp", { "date": "2026-04-08" }, 180],
+          ["North", "Lamp", { "date": "2026-05-15" }, 90]
         ] }],
-      "slicers": [{ "table": "Sales", "column": "Region", "at": "E2" }] },
+      "slicers": [{ "table": "Sales", "column": "Region", "at": "F2" }] },
     { "name": "Summary",
       "pivots": [{ "name": "Revenue by region", "source": "Sales", "at": "A3", "rows": ["Region"], "columns": ["Product"],
-        "values": [{ "field": "Amount", "function": "sum", "name": "Revenue", "format": "#,##0" }] }],
-      "slicers": [{ "pivot": "Revenue by region", "column": "Product", "at": "H3" }] }
+        "values": [{ "field": "Amount", "function": "sum", "name": "Revenue", "format": "#,##0" },
+          { "field": "Amount", "name": "Part", "show_as": "percent-of-column" }] },
+        { "name": "By month", "source": "Sales", "at": "A14",
+          "rows": [{ "field": "Day", "by": "quarters" }, { "field": "Day", "by": "months" }],
+          "values": [{ "field": "Amount", "name": "Revenue" }] }],
+      "slicers": [{ "pivot": "Revenue by region", "column": "Product", "at": "K3" }] }
   ] }

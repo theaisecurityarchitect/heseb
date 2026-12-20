@@ -206,11 +206,7 @@ impl Builder<'_> {
         let (a, b) = *pivots.first()?;
         let first = &self.sheets[a].pivots[b];
         let want = s.column.trim().to_lowercase();
-        let Some(field) = first
-            .fields
-            .iter()
-            .position(|f| f.trim().to_lowercase() == want)
-        else {
+        let Some(&field) = first.names.get(&want) else {
             let names: Vec<&str> = first.fields.iter().map(String::as_str).collect();
             let hint = suggest(&s.column, &names);
             let message = format!(
@@ -232,13 +228,13 @@ impl Builder<'_> {
         };
         let wanted = choice(first).map(|i| &first.chosen[i].1);
         let problem = all().find_map(|p| {
-            if p.source != first.source {
+            if p.source != first.source || p.groups != first.groups {
                 return Some((
                     format!(
-                        "the pivot tables \"{}\" and \"{}\" do not sum up the same cells",
+                        "the pivot tables \"{}\" and \"{}\" do not sum up the same cells in the same groups",
                         first.name, p.name
                     ),
-                    "one slicer filters only pivot tables with the same source",
+                    "one slicer filters only pivot tables with the same source and the same groups",
                 ));
             }
             (choice(p).map(|i| &p.chosen[i].1) != wanted).then(|| {

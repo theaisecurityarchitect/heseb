@@ -1112,6 +1112,76 @@ keyword! {
 }
 
 keyword! {
+    /// The parts of a date by which a pivot table puts days together.
+    pub enum PivotUnit { Years = "years", Quarters = "quarters", Months = "months", Days = "days", Hours = "hours", Minutes = "minutes", Seconds = "seconds" }
+}
+
+/// How a pivot table puts the values of a field together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PivotBy {
+    /// By a part of their date.
+    Unit(PivotUnit),
+    /// By steps: so many numbers, or so many days.
+    Steps(f64),
+}
+
+impl Decode for PivotBy {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::Number(n) => n.as_f64().map(Self::Steps),
+            Value::String(_) => PivotUnit::decode(v, cx).map(Self::Unit),
+            _ => {
+                cx.expected("\"years\", \"months\" and so on, or a number", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [PivotUnit::schema(defs), { "type": "number" }] })
+    }
+}
+
+object! {
+    /// A field of a pivot table whose values are put together.
+    pub struct PivotField {
+        /// The header of the column in the source.
+        pub field: String,
+        /// How its values are put together: dates by "years", "quarters", "months", "days", "hours", "minutes", "seconds" or by so many days, numbers by steps such as 10.
+        pub by: Option<PivotBy>,
+        /// Where the groups begin: a number, or { "date": "2026-01-01" }. By default at the lowest value.
+        pub from: Option<Value>,
+        /// Where the groups end. By default at the highest value.
+        pub to: Option<Value>,
+    }
+    required(field)
+}
+
+/// A field of a pivot table: the header alone, or an object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PivotFieldSpec(pub PivotField);
+
+impl Decode for PivotFieldSpec {
+    fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self(PivotField {
+                field: s.clone(),
+                ..PivotField::default()
+            })),
+            Value::Object(_) => PivotField::decode(v, cx).map(Self),
+            _ => {
+                cx.expected("the header of a column or an object", v);
+                None
+            }
+        }
+    }
+
+    fn schema(defs: &mut Defs) -> Value {
+        json!({ "anyOf": [{ "type": "string" }, PivotField::schema(defs)] })
+    }
+}
+
+keyword! {
     /// How a pivot table lays out its row fields.
     pub enum PivotLayout { Compact = "compact", Outline = "outline", Tabular = "tabular" }
 }
@@ -1170,12 +1240,12 @@ object! {
         pub source: String,
         /// The cell of its top left corner. By default A1.
         pub at: Option<String>,
-        /// The fields down the side, by their headers.
-        pub rows: Vec<String>,
+        /// The fields down the side: headers, or objects such as { "field": "Date", "by": "months" }, which put values together.
+        pub rows: Vec<PivotFieldSpec>,
         /// The fields across the top.
-        pub columns: Vec<String>,
+        pub columns: Vec<PivotFieldSpec>,
         /// The fields that filter the whole table, shown above it.
-        pub filters: Vec<String>,
+        pub filters: Vec<PivotFieldSpec>,
         /// The labels that count, by field, such as { "Region": { "only": ["East"] } } or { "Region": { "when": "top", "value": 5 } }. The field stands in the table or has a slicer.
         pub filter: BTreeMap<String, FilterColumn>,
         /// The fields summed up: headers, or objects with "field", "function", "name" and "format".
