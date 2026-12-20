@@ -69,7 +69,7 @@ fn extend(xml: &str, ext: &str) -> Result<String, String> {
 /// Whether a slicer filters pivot tables. These came to Excel earlier than
 /// those of tables, and stand in other places of the file.
 fn of_pivots(s: &PlanSlicer) -> bool {
-    matches!(s.of, SlicerOf::Pivots { .. })
+    matches!(s.of, SlicerOf::Pivots { .. } | SlicerOf::Old { .. })
 }
 
 /// The labels of a field of pivot tables, in the order shown, and which of
@@ -223,6 +223,31 @@ pub(super) fn put(plan: &Plan, pkg: &mut Package<'_>) -> Result<(), String> {
                     before + table + 1,
                     column + 1
                 ),
+                SlicerOf::Old {
+                    pivots,
+                    source,
+                    items,
+                    ..
+                } => {
+                    let mut content = String::from("<pivotTables>");
+                    for (tab, name) in pivots {
+                        content.push_str(&format!(
+                            "<pivotTable tabId=\"{tab}\" name=\"{}\"/>",
+                            attr_text(name)
+                        ));
+                    }
+                    content.push_str(&format!(
+                        "</pivotTables><data><tabular pivotCacheId=\"{source}\"><items count=\"{}\">",
+                        items.len()
+                    ));
+                    for (x, chosen, there) in items {
+                        let chosen = if *chosen { " s=\"1\"" } else { "" };
+                        let there = if *there { "" } else { " nd=\"1\"" };
+                        content.push_str(&format!("<i x=\"{x}\"{chosen}{there}/>"));
+                    }
+                    content.push_str("</items></tabular></data>");
+                    content
+                }
                 SlicerOf::Pivots { pivots, field } => {
                     let mut content = String::from("<pivotTables>");
                     for (sheet, pivot) in pivots {

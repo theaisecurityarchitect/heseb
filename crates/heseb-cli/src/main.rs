@@ -35,16 +35,17 @@ open whether 1.234 is a little more than one or more than a thousand.
 under the name in front of \"=\". Heseb reads no other files and never uses
 the network.
 edit changes an existing workbook or template: the cells the changes name
-get new content, sheets get or lose charts, pictures, rules, notes and links,
+get new content, sheets get or lose charts, pivot tables, pictures, rules, notes and links,
 formulas are calculated again, and everything else stays as it is. inspect
 prints what a workbook holds: sheets, names, tables and what lies on them.
 schema prints the JSON Schema of the format. It is long; with the name of a
 part only what belongs to it: cells, style, table, chart, pivot, conditional,
 validation, shape, print. schema edit prints that of the changes, schema add
 that of the charts, pictures, rules, notes and links a workbook gets or loses,
+schema add-pivot that of pivot tables and slicers,
 schema layout that of merged cells, tables over cells, view, protection and print.
 example prints a short workbook that shows a part and can be rendered;
-example edit, add and layout print changes for the workbook of example table.
+example edit, add, add-pivot and layout print changes for the workbook of example table.
 --password-file names a file with a password. render and edit encrypt the
 workbook they write with it; edit and inspect open one that is encrypted
 with it.

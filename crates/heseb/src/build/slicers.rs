@@ -23,6 +23,18 @@ pub enum SlicerOf {
         /// The field, as a place in those of the source.
         field: usize,
     },
+    /// Pivot tables an existing workbook has, as its file counts them.
+    Old {
+        /// The number of the sheet and the name of each.
+        pivots: Vec<(u32, String)>,
+        /// The number by which slicers know the source.
+        source: u32,
+        /// The header of the column.
+        field: String,
+        /// The labels by their number, whether each is chosen, and whether
+        /// the source still holds it.
+        items: Vec<(u32, bool, bool)>,
+    },
 }
 
 /// A checked slicer.
@@ -109,6 +121,12 @@ impl Builder<'_> {
                     continue;
                 }
                 let path = format!("/sheets/{si}/slicers/{i}");
+                if let Some((of, column)) = self.ready.remove(&(si, i)) {
+                    if let Some(p) = self.slicer(si, s, of, column, &path) {
+                        self.sheets[si].slicers.push(p);
+                    }
+                    continue;
+                }
                 let Some((pivots, field)) = self.slicer_pivots(s, &places, &path) else {
                     continue;
                 };
@@ -171,7 +189,8 @@ impl Builder<'_> {
         for want in &s.pivot.0 {
             let Some(at) = places.get(&super::pivot::name_key(want)) else {
                 let names = self.sheets.iter().flat_map(|s| &s.pivots);
-                let names: Vec<&str> = names.map(|p| p.name.as_str()).collect();
+                let mut names: Vec<&str> = names.map(|p| p.name.as_str()).collect();
+                names.extend(self.host_pivots.values().map(String::as_str));
                 let hint = suggest(want, &names)
                     .or_else(|| Some("the \"name\" of a pivot table of this workbook".into()));
                 self.err(
@@ -272,10 +291,14 @@ impl Builder<'_> {
             return None;
         };
         if !t.header || !t.filter {
+            let hint = match self.joins {
+                true => "turn the header row and the filter buttons of the table on in Excel",
+                false => "leave out \"header\": false and \"filter\": false at the table",
+            };
             self.err(
                 path,
                 "a slicer needs a table with a header row and filter buttons",
-                Some("leave out \"header\": false and \"filter\": false at the table".into()),
+                Some(hint.into()),
             );
             return None;
         }
@@ -390,7 +413,7 @@ impl Builder<'_> {
         // A table is known by its place on its sheet.
         let key = match of {
             SlicerOf::Table { .. } => (si, of.clone()),
-            SlicerOf::Pivots { .. } => (0, of.clone()),
+            SlicerOf::Pivots { .. } | SlicerOf::Old { .. } => (0, of.clone()),
         };
         let together = self.slicer_caches.get(&key).cloned();
         let mut n = 0;

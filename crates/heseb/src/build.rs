@@ -631,6 +631,14 @@ struct Builder<'a> {
     /// The labels filters of pivot tables ask for in vain.
     pivot_lacks: Vec<pivot::Missing>,
     pivots: usize,
+    /// The names of pivot tables an existing workbook has.
+    host_pivots: BTreeMap<String, String>,
+    /// Whether what is described joins an existing workbook.
+    joins: bool,
+    /// The slicers that filter pivot tables of an existing workbook.
+    ready: HashMap<(usize, usize), (SlicerOf, String)>,
+    /// Cells of an existing workbook whose values nobody knows.
+    unknown: HashSet<(usize, u32, u32)>,
     files: &'a crate::files::Files,
     /// Pictures without what does not belong to their pixels, by name.
     bare: HashMap<String, crate::files::FileBytes>,
@@ -640,6 +648,7 @@ struct Builder<'a> {
 
 /// An existing workbook, as what joins it sees it. Its sheets are those of
 /// the description, in the same order.
+#[derive(Default)]
 pub(crate) struct Host {
     pub(crate) tables: Vec<crate::formula::engine::TableInfo>,
     /// Names with the sheet they belong to; one without a formula that can be
@@ -647,6 +656,24 @@ pub(crate) struct Host {
     pub(crate) names: Vec<(String, Option<u32>, Option<Arc<Expr>>)>,
     pub(crate) sheets: Vec<HostSheet>,
     pub(crate) from_1904: bool,
+    /// The names of its pivot tables by their small letters, and those of its
+    /// slicers in small letters.
+    pub(crate) pivots: BTreeMap<String, String>,
+    pub(crate) slicers: HashSet<String>,
+    /// What its slicers of tables remember, by the sheet and the column.
+    pub(crate) caches: Vec<((usize, SlicerOf), String)>,
+    /// The slicers that filter pivot tables it has, by their sheet and place,
+    /// with the header of the column.
+    pub(crate) ready: HashMap<(usize, usize), (SlicerOf, String)>,
+}
+
+/// A cell of an existing workbook that is read.
+pub(crate) struct HostCell {
+    pub(crate) row: u32,
+    pub(crate) col: u32,
+    /// `None` if nobody knows it.
+    pub(crate) value: Option<Value>,
+    pub(crate) format: Option<String>,
 }
 
 /// A sheet of an existing workbook.
@@ -656,6 +683,10 @@ pub(crate) struct HostSheet {
     pub(crate) used: (u32, u32),
     pub(crate) columns: BTreeMap<u32, PlanColumn>,
     pub(crate) rows: BTreeMap<u32, PlanRow>,
+    /// The cells pivot tables sum up.
+    pub(crate) cells: Vec<HostCell>,
+    /// The tables slicers may filter.
+    pub(crate) tables: Vec<PlanTable>,
 }
 
 /// Builds the plan of a workbook. Problems go to `cx`; with any problem
@@ -732,6 +763,10 @@ pub(crate) fn build_on(
         pivot_readers: HashSet::new(),
         pivot_lacks: Vec::new(),
         pivots: 0,
+        host_pivots: BTreeMap::new(),
+        joins: host.is_some(),
+        unknown: HashSet::new(),
+        ready: HashMap::new(),
         files,
         bare: HashMap::new(),
         stripped: false,
@@ -1951,19 +1986,55 @@ impl Builder<'_> {
     /// Takes over what an existing workbook has.
     fn join(&mut self, host: Host) {
         self.eng.from_1904 = host.from_1904;
+        self.host_pivots = host.pivots;
+        self.ready = host.ready;
+        self.taken_slicers = host.slicers;
+        self.slicer_caches = host.caches.into_iter().collect();
         for t in host.tables {
+            self.taken_names.insert(t.name.to_lowercase());
             self.eng.add_table(t);
         }
         for (name, scope, e) in host.names {
+            self.taken_names.insert(name.to_lowercase());
             match e {
                 Some(e) => self.eng.define_name(&name, scope, e),
                 None => self.eng.forget_name(&name, scope),
             }
         }
-        for (s, h) in self.sheets.iter_mut().zip(host.sheets) {
+        for (si, h) in host.sheets.into_iter().enumerate().take(self.sheets.len()) {
+            let s = &mut self.sheets[si];
             (s.used_rows, s.used_cols) = h.used;
             s.columns = h.columns;
             s.rows = h.rows;
+            s.tables = h.tables;
+            self.cells = self.cells.saturating_add(h.cells.len() as u64);
+            for c in h.cells {
+                let content = match c.value {
+                    None => {
+                        self.unknown.insert((si, c.row, c.col));
+                        Content::Blank
+                    }
+                    Some(Value::Empty) => Content::Blank,
+                    Some(Value::Num(n)) => Content::Number(n),
+                    Some(v) => Content::Spilled(v),
+                };
+                let style = match c.format {
+                    Some(format) => self.intern(
+                        StyleProps {
+                            format: Some(format),
+                            ..StyleProps::default()
+                        },
+                        "",
+                    ),
+                    None => 0,
+                };
+                let cell = PlanCell {
+                    content,
+                    style,
+                    extra: None,
+                };
+                self.sheets[si].cells.insert((c.row, c.col), cell);
+            }
         }
     }
 
@@ -4600,6 +4671,12 @@ impl Builder<'_> {
 }
 
 /// Orders two values as sorting does: numbers, texts, false and true, errors.
+/// The order of the labels of pivot tables and slicers.
+pub(crate) fn label_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let empty = |v: &Value| matches!(v, Value::Empty);
+    empty(a).cmp(&empty(b)).then_with(|| sort_cmp(a, b))
+}
+
 fn sort_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     let rank = |v: &Value| match v {
         Value::Num(_) => 0,

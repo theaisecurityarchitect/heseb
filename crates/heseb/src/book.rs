@@ -132,7 +132,11 @@ impl BookPivot {
             (_, None, Some(name)) => {
                 let name = name.to_lowercase();
                 let t = book.tables.iter().find(|t| t.name.to_lowercase() == name)?;
-                Some((t.sheet, t.range))
+                let mut range = t.range;
+                if t.totals && range.r2 > range.r1 {
+                    range.r2 -= 1;
+                }
+                Some((t.sheet, range))
             }
             _ => None,
         }

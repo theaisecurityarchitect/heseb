@@ -854,7 +854,7 @@ fn moment(serial: f64) -> String {
 
 /// The labels of a field in the order of the source, and what kinds of
 /// values are among them.
-fn shared_items(labels: &[PivotLabel]) -> String {
+pub(crate) fn shared_items(labels: &[PivotLabel]) -> String {
     let dates = all_dates(labels);
     let mut order: Vec<&PivotLabel> = labels.iter().collect();
     order.sort_by_key(|l| l.found);

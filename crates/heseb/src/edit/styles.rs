@@ -847,6 +847,15 @@ impl StyleBook {
         Ok(out)
     }
 
+    /// The number of a format; `None` if the workbook has no list of looks.
+    pub(crate) fn format_id(
+        &mut self,
+        book: &mut Book<'_>,
+        code: &str,
+    ) -> Result<Option<u32>, String> {
+        self.open(book)?.map(|s| s.format(code)).transpose()
+    }
+
     /// The index of a look with changes.
     pub(crate) fn changed(
         &mut self,

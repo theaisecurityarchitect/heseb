@@ -1,0 +1,398 @@
+//! Pivot tables and slicers taken out of an existing workbook.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use super::add::Which;
+use super::fill::replace;
+use super::graft::{Graft, drawing_of, live, rels, tops};
+use super::patch::{self, Change};
+use super::pivots::{listed, number};
+use super::shape::without_hollow;
+use super::{Edit, Key, Work, esc};
+use crate::decode::suggest;
+use crate::xml::{XmlError, attr, attr_local, unescape};
+
+/// What goes: the parts of pivot tables by their sheet, and slicers by their
+/// names in small letters.
+#[derive(Default)]
+struct Gone {
+    pivots: BTreeMap<usize, BTreeSet<String>>,
+    slicers: HashSet<String>,
+}
+
+/// A slicer of a sheet.
+struct Shown {
+    sheet: usize,
+    name: String,
+    cache: String,
+}
+
+/// A cache of slicers: its name and its part, and the pivot tables it
+/// filters, as the sheet's number and the name.
+struct Cache {
+    name: String,
+    part: String,
+    pivots: Vec<(u32, String)>,
+}
+
+fn low(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+impl Work<'_, '_> {
+    /// Takes out the pivot tables and slicers the instructions name, with
+    /// the cells the pivot tables fill. Gives these cells, which are emptied
+    /// where nothing new goes into them.
+    pub(super) fn unpivot(&mut self, edit: &Edit) -> Result<Vec<Key>, String> {
+        let mut cleared = Vec::new();
+        let wanted = |w: &Which| *w != Which::None;
+        if !(edit.remove.values()).any(|r| wanted(&r.pivots) || wanted(&r.slicers)) {
+            return Ok(cleared);
+        }
+        let shown = self.slicers_shown()?;
+        let mut gone = Gone::default();
+        let mut names: BTreeSet<(usize, String)> = BTreeSet::new();
+        for (name, ask) in &edit.remove {
+            let path = format!("/remove/{}", esc(name));
+            let Some(si) = self.sheet_named(name, &path) else {
+                continue;
+            };
+            let part = self.book.sheets[si].part.clone();
+            let pivots = listed(&mut self.book.pkg, &part, "/pivotTable")?;
+            let all: Vec<&str> = pivots.iter().map(|p| p.1.as_str()).collect();
+            let picked = self.named_things(&ask.pivots, &all, &format!("{path}/pivots"));
+            let cells = self.pivots_on(si)?;
+            for i in picked {
+                names.insert((si, pivots[i].1.clone()));
+                (gone.pivots.entry(si).or_default()).insert(pivots[i].0.clone());
+                let (Some(sheet), Some(r)) = (self.sheets[si].as_ref(), cells.get(i)) else {
+                    continue;
+                };
+                let filled = (sheet.rows_in(*r).iter())
+                    .flat_map(|x| sheet.cells_in(x, r.c1, r.c2))
+                    .filter(|c| c.formula.is_none() && super::grow::filled(c));
+                cleared.extend(filled.map(|c| (si, c.row, c.col)));
+            }
+            let mine: Vec<&str> = (shown.iter())
+                .filter(|s| s.sheet == si)
+                .map(|s| s.name.as_str())
+                .collect();
+            let picked = self.named_things(&ask.slicers, &mine, &format!("{path}/slicers"));
+            gone.slicers
+                .extend(picked.into_iter().map(|i| low(mine[i])));
+        }
+        if !self.problems.is_empty() {
+            return Ok(cleared);
+        }
+        // Slicers that filtered nothing but what goes.
+        let tabs = self.tabs()?;
+        let lost: HashSet<(u32, String)> = (names.iter())
+            .map(|(si, n)| (tabs.get(*si).copied().unwrap_or(0), n.clone()))
+            .collect();
+        let caches = self.slicer_caches()?;
+        for c in &caches {
+            let left = c.pivots.iter().any(|p| !lost.contains(p));
+            if c.pivots.is_empty() || left {
+                continue;
+            }
+            for s in shown.iter().filter(|s| s.cache == c.name) {
+                if gone.slicers.insert(low(&s.name)) {
+                    let message = format!(
+                        "the slicer \"{}\" goes with the pivot table it filtered",
+                        s.name
+                    );
+                    self.warn("/remove", message, None);
+                }
+            }
+        }
+        if gone.pivots.is_empty() && gone.slicers.is_empty() {
+            return Ok(cleared);
+        }
+        let mut graft = Graft::new(self, None)?;
+        graft.take_pivots(&gone, &lost, &shown, &caches)?;
+        graft.finish()?;
+        for si in 0..self.book.sheets.len() {
+            let changed = gone.pivots.contains_key(&si)
+                || (shown.iter()).any(|s| s.sheet == si && gone.slicers.contains(&low(&s.name)));
+            if let Some(n) = self.sheets[si].as_ref().map(|s| s.cells.len())
+                && changed
+            {
+                self.sheets[si] = Some(self.book.sheet_again(si, n)?);
+            }
+        }
+        Ok(cleared)
+    }
+
+    /// Those of some things that are named.
+    fn named_things(&mut self, which: &Which, all: &[&str], path: &str) -> Vec<usize> {
+        let Which::These(list) = which else {
+            return match which {
+                Which::All => (0..all.len()).collect(),
+                _ => Vec::new(),
+            };
+        };
+        let mut out = Vec::new();
+        for (i, want) in list.iter().enumerate() {
+            match all.iter().position(|n| low(n) == low(want)) {
+                Some(at) => out.push(at),
+                None => {
+                    let hint = suggest(want, all).or_else(|| {
+                        let list = crate::build::ellipsis(&all.join(", "), 300);
+                        (!all.is_empty()).then(|| format!("there are {list}"))
+                    });
+                    let message = format!("nothing of this kind is called \"{want}\" on the sheet");
+                    self.err(&format!("{path}/{i}"), message, hint);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn slicers_shown(&mut self) -> Result<Vec<Shown>, String> {
+        let mut out = Vec::new();
+        for sheet in 0..self.book.sheets.len() {
+            let part = self.book.sheets[sheet].part.clone();
+            for r in rels(&mut self.book.pkg, &part)? {
+                if r.external || !r.kind.ends_with("/slicer") || !self.book.pkg.has(&r.target) {
+                    continue;
+                }
+                let text = self.book.pkg.read_text(&r.target)?;
+                patch::map_elements(&text, &mut |at| {
+                    if at.name == "slicer" {
+                        let get = |k: &str| attr(at.attrs, k).unwrap_or_default().into_owned();
+                        out.push(Shown {
+                            sheet,
+                            name: get("name"),
+                            cache: get("cache"),
+                        });
+                    }
+                    Change::default()
+                })
+                .map_err(|e| format!("the part {} cannot be read: {e}", r.target))?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn slicer_caches(&mut self) -> Result<Vec<Cache>, String> {
+        let book = self.book.workbook_part.clone();
+        let mut out = Vec::new();
+        for r in rels(&mut self.book.pkg, &book)? {
+            if r.external || !r.kind.ends_with("/slicerCache") || !self.book.pkg.has(&r.target) {
+                continue;
+            }
+            let text = self.book.pkg.read_text(&r.target)?;
+            let mut one = Cache {
+                name: String::new(),
+                part: r.target.clone(),
+                pivots: Vec::new(),
+            };
+            patch::map_elements(&text, &mut |at| {
+                let name = attr(at.attrs, "name").unwrap_or_default().into_owned();
+                if at.depth == 0 {
+                    one.name = name;
+                } else if at.name == "pivotTable" {
+                    one.pivots
+                        .push((number(at.attrs, "tabId").unwrap_or(0), name));
+                }
+                Change::default()
+            })
+            .map_err(|e| format!("the part {} cannot be read: {e}", r.target))?;
+            out.push(one);
+        }
+        Ok(out)
+    }
+}
+
+impl Graft<'_, '_, '_, '_> {
+    fn take_pivots(
+        &mut self,
+        gone: &Gone,
+        lost: &HashSet<(u32, String)>,
+        shown: &[Shown],
+        caches: &[Cache],
+    ) -> Result<(), String> {
+        self.before = Some(live(&mut self.w.book.pkg)?);
+        let sheets: BTreeSet<usize> = (shown.iter())
+            .filter(|s| gone.slicers.contains(&low(&s.name)))
+            .map(|s| s.sheet)
+            .collect();
+        for si in sheets {
+            self.take_slicers(si, &gone.slicers)?;
+        }
+        for (si, parts) in &gone.pivots {
+            let sheet = self.w.book.sheets[*si].part.clone();
+            self.unrelate(&sheet, &|r| {
+                r.kind.ends_with("/pivotTable") && parts.contains(&r.target)
+            })?;
+        }
+
+        // ----- what nothing uses any more -----
+        let mut used: HashSet<String> = HashSet::new();
+        for si in 0..self.w.book.sheets.len() {
+            let part = self.w.book.sheets[si].part.clone();
+            for r in rels(&mut self.w.book.pkg, &part)? {
+                if r.kind.ends_with("/pivotTable") && !r.external {
+                    let all = rels(&mut self.w.book.pkg, &r.target)?;
+                    used.extend(all.into_iter().map(|r| r.target.to_lowercase()));
+                }
+            }
+        }
+        let mut dead: HashSet<&str> = HashSet::new();
+        for c in caches {
+            let mut mine = shown.iter().filter(|s| s.cache == c.name);
+            if mine.any(|s| !gone.slicers.contains(&low(&s.name))) {
+                // It goes on without the pivot tables that went.
+                if c.pivots.iter().any(|p| lost.contains(p)) {
+                    let text = self.w.book.pkg.read_text(&c.part)?;
+                    let new = patch::map_elements(&text, &mut |at| {
+                        let name = attr(at.attrs, "name").unwrap_or_default().into_owned();
+                        let key = (number(at.attrs, "tabId").unwrap_or(0), name);
+                        match at.name == "pivotTable" && lost.contains(&key) {
+                            true => Change::gone(),
+                            false => Change::default(),
+                        }
+                    });
+                    let new =
+                        new.map_err(|e| format!("the part {} cannot be read: {e}", c.part))?;
+                    if let Some(new) = new {
+                        self.w.book.pkg.write(&c.part, new.into_bytes());
+                    }
+                }
+            } else {
+                dead.insert(&c.part);
+            }
+        }
+        let home = self.w.book.workbook_part.clone();
+        let mut ids: HashSet<String> = HashSet::new();
+        for r in rels(&mut self.w.book.pkg, &home)? {
+            let cache = r.kind.ends_with("/pivotCacheDefinition")
+                && !used.contains(&r.target.to_lowercase())
+                && !gone.pivots.is_empty();
+            if !r.external && (cache || dead.contains(&*r.target)) {
+                ids.insert(r.id);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let names: HashSet<&str> = (caches.iter())
+            .filter(|c| dead.contains(&*c.part))
+            .map(|c| c.name.as_str())
+            .collect();
+        let bad = |e: XmlError| format!("the part {home} cannot be read: {e}");
+        let text = self.w.book.pkg.read_text(&home)?;
+        let new = patch::map_elements(&text, &mut |at| {
+            let cut = match at.name {
+                "pivotCache" | "slicerCache" => {
+                    attr_local(at.attrs, "id").is_some_and(|id| ids.contains(&*id))
+                }
+                "definedName" => {
+                    let name = attr(at.attrs, "name").unwrap_or_default();
+                    names.contains(&*name)
+                }
+                _ => false,
+            };
+            if cut {
+                Change::gone()
+            } else {
+                Change::default()
+            }
+        });
+        let text = new.map_err(bad)?.unwrap_or(text);
+        let lists = [
+            "pivotCaches",
+            "slicerCaches",
+            "definedNames",
+            "ext",
+            "extLst",
+        ];
+        let text = without_hollow(text, &lists).map_err(bad)?;
+        self.w.book.pkg.write(&home, text.into_bytes());
+        self.unrelate(&home, &|r| ids.contains(&r.id))
+    }
+
+    /// Takes slicers out of a sheet, and their places above its cells.
+    fn take_slicers(&mut self, si: usize, gone: &HashSet<String>) -> Result<(), String> {
+        let sheet = self.w.book.sheets[si].part.clone();
+        let pkg = &mut self.w.book.pkg;
+        let mut ids: HashSet<String> = HashSet::new();
+        for r in rels(pkg, &sheet)? {
+            if r.external || !r.kind.ends_with("/slicer") || !pkg.has(&r.target) {
+                continue;
+            }
+            let bad = |e: XmlError| format!("the part {} cannot be read: {e}", r.target);
+            let text = pkg.read_text(&r.target)?;
+            let mut left = false;
+            let new = patch::map_elements(&text, &mut |at| {
+                if at.name != "slicer" {
+                    return Change::default();
+                }
+                if gone.contains(&low(&attr(at.attrs, "name").unwrap_or_default())) {
+                    return Change::gone();
+                }
+                left = true;
+                Change::default()
+            });
+            let new = new.map_err(bad)?;
+            if !left {
+                ids.insert(r.id);
+            } else if let Some(new) = new {
+                pkg.write(&r.target, new.into_bytes());
+            }
+        }
+        if let Some(part) = drawing_of(pkg, &sheet)? {
+            let bad = |e: XmlError| format!("the part {part} cannot be read: {e}");
+            let text = pkg.read_text(&part)?;
+            let t = tops(&text).map_err(bad)?;
+            let mut cuts = Vec::new();
+            let mut left = 0;
+            for one in &t.all {
+                let mut hit = false;
+                patch::map_elements(&text[one.all.clone()], &mut |at| {
+                    let name = attr(at.attrs, "name").unwrap_or_default();
+                    hit |= at.name == "slicer" && gone.contains(&low(&name));
+                    Change::default()
+                })
+                .map_err(bad)?;
+                if hit {
+                    cuts.push((one.all.clone(), String::new()));
+                } else {
+                    left += 1;
+                }
+            }
+            if !cuts.is_empty() {
+                let out = replace(&text, 0..text.len(), &cuts);
+                pkg.write(&part, out.into_bytes());
+                if left == 0 {
+                    let all = rels(pkg, &sheet)?.into_iter();
+                    ids.extend(all.filter(|r| r.kind.ends_with("/drawing")).map(|r| r.id));
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let bad = |e: XmlError| format!("the part {sheet} cannot be read: {e}");
+        let text = pkg.read_text(&sheet)?;
+        let new = patch::map_elements(&text, &mut |at| {
+            if at.name == "sheetData" {
+                return Change::skip();
+            }
+            let mut all = crate::xml::Attrs::new(at.attrs).flatten();
+            let hit = matches!(at.name, "slicer" | "drawing")
+                && all.any(|a| a.name.ends_with(":id") && ids.contains(&*unescape(a.raw)));
+            if hit {
+                Change::gone()
+            } else {
+                Change::default()
+            }
+        });
+        let text = new.map_err(bad)?.unwrap_or(text);
+        let text = without_hollow(text, &["slicerList", "ext", "extLst"]).map_err(bad)?;
+        pkg.write(&sheet, text.into_bytes());
+        self.unrelate(&sheet, &|r| ids.contains(&r.id))
+    }
+}

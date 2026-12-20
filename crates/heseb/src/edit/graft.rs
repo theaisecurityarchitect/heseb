@@ -571,14 +571,14 @@ fn blocks(vml: &str) -> Vec<u32> {
 
 /// One relationship of a part.
 #[derive(Debug, Clone)]
-struct Rel {
-    id: String,
-    kind: String,
-    target: String,
-    external: bool,
+pub(super) struct Rel {
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) target: String,
+    pub(super) external: bool,
 }
 
-fn rels(pkg: &mut Package<'_>, part: &str) -> Result<Vec<Rel>, String> {
+pub(super) fn rels(pkg: &mut Package<'_>, part: &str) -> Result<Vec<Rel>, String> {
     let name = rels_of(part);
     if !pkg.has(&name) {
         return Ok(Vec::new());
@@ -656,7 +656,7 @@ pub(super) fn relate(
 }
 
 /// The parts something leads to.
-fn live(pkg: &mut Package<'_>) -> Result<HashSet<String>, String> {
+pub(super) fn live(pkg: &mut Package<'_>) -> Result<HashSet<String>, String> {
     let mut out: HashSet<String> = HashSet::new();
     let mut todo: Vec<String> = vec![String::new()];
     while let Some(p) = todo.pop() {
@@ -817,6 +817,16 @@ pub(super) fn listed(
         })
         .map_err(|e| format!("the part {} cannot be read: {e}", r.target))?;
     }
+    for (kind, word) in [("/pivotTable", "pivots"), ("/slicer", "slicers")] {
+        for (_, name, at) in super::pivots::listed(pkg, part, kind)? {
+            let mut one = serde_json::Map::new();
+            one.insert("name".into(), name.into());
+            if let Some(at) = at {
+                one.insert("at".into(), at.into());
+            }
+            put(word, Json::Object(one));
+        }
+    }
     let mut says = serde_json::Map::new();
     patch::map_elements(sheet, &mut |at| {
         let kind = match at.name {
@@ -869,7 +879,7 @@ pub(super) fn listed(
 
 /// One workbook put into another.
 pub(super) struct Graft<'w, 'a, 'l, 'm> {
-    w: &'w mut Work<'a, 'l>,
+    pub(super) w: &'w mut Work<'a, 'l>,
     from: Option<Package<'m>>,
     free: Free,
     /// The kinds of the parts of the workbook that is put in, and of the
@@ -879,7 +889,7 @@ pub(super) struct Graft<'w, 'a, 'l, 'm> {
     types: BTreeMap<String, String>,
     endings: BTreeMap<String, String>,
     /// The parts brought over, by their old names.
-    made: HashMap<String, String>,
+    pub(super) made: HashMap<String, String>,
     brought: usize,
     /// The looks of rules, and how many the workbook has.
     looks: Vec<String>,
@@ -888,7 +898,7 @@ pub(super) struct Graft<'w, 'a, 'l, 'm> {
     /// The charts that were added.
     pub(super) charts: Vec<String>,
     /// The parts there were, if something may be left without use.
-    before: Option<HashSet<String>>,
+    pub(super) before: Option<HashSet<String>>,
     block: u32,
 }
 
@@ -952,7 +962,7 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
         })
     }
 
-    fn from(&mut self) -> Result<&mut Package<'m>, String> {
+    pub(super) fn from(&mut self) -> Result<&mut Package<'m>, String> {
         self.from
             .as_mut()
             .ok_or_else(|| "there is nothing to add".to_owned())
@@ -976,7 +986,7 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
     }
 
     /// Brings a part over with the parts it leads to.
-    fn bring(&mut self, old: &str) -> Result<String, String> {
+    pub(super) fn bring(&mut self, old: &str) -> Result<String, String> {
         if let Some(new) = self.made.get(old) {
             return Ok(new.clone());
         }
@@ -1041,7 +1051,11 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
     }
 
     /// Takes relationships of a part away.
-    fn unrelate(&mut self, part: &str, gone: &dyn Fn(&Rel) -> bool) -> Result<(), String> {
+    pub(super) fn unrelate(
+        &mut self,
+        part: &str,
+        gone: &dyn Fn(&Rel) -> bool,
+    ) -> Result<(), String> {
         let pkg = &mut self.w.book.pkg;
         let cut: HashSet<String> = (rels(pkg, part)?.into_iter())
             .filter(|r| gone(r))
@@ -1395,7 +1409,25 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
         if let Some(list) = t.find("extLst") {
             let inner = &new[list.all.clone()];
             for e in tops(inner).map_err(bad)?.all {
-                text = join_ext(&text, &marked(&inner[e.all])).map_err(bad)?;
+                let mut piece = marked(&inner[e.all]);
+                if piece.contains("slicerList") {
+                    let mut ids: HashMap<String, String> = HashMap::new();
+                    for l in links.iter().filter(|l| l.kind.ends_with("/slicer")) {
+                        if !piece.contains(&format!("\"{}\"", l.id)) {
+                            continue;
+                        }
+                        let to = self.bring(&l.target)?;
+                        let new = [(l.kind.clone(), to, false)];
+                        let new = relate(&mut self.w.book.pkg, &part, &new)?;
+                        ids.extend(new.into_iter().map(|n| (l.id.clone(), n)));
+                    }
+                    let moved = patch::map_elements(&piece, &mut |at| {
+                        let new = attr(at.attrs, "r:id").and_then(|v| ids.get(&*v));
+                        new.map_or_else(Change::default, |v| Change::attr("r:id", v.clone()))
+                    });
+                    piece = moved.map_err(bad)?.unwrap_or(piece);
+                }
+                text = join_ext(&text, &piece).map_err(bad)?;
             }
         }
 
@@ -1486,12 +1518,17 @@ impl<'w, 'a, 'l, 'm> Graft<'w, 'a, 'l, 'm> {
         let mut all = String::new();
         for a in &t.all {
             let piece = &new[a.all.clone()];
+            let slicer = piece.contains("drawing/2010/slicer");
             let moved = patch::map_elements(piece, &mut |at| {
                 let mut c = Change::default();
                 if at.name == "cNvPr" {
                     next = next.saturating_add(1);
                     c.attrs.push(("id", next.to_string()));
                     let name = attr(at.attrs, "name").unwrap_or_default();
+                    if slicer && at.parent == "nvGraphicFramePr" {
+                        // It is called as the slicer, whose name is its own.
+                        return c;
+                    }
                     let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
                     c.attrs.push(("name", format!("{stem}{}", next - 1)));
                 }
@@ -1847,7 +1884,7 @@ fn ids_in(xml: &str) -> HashSet<String> {
 }
 
 /// Puts one of the lists only newer Excels know into a sheet.
-fn join_ext(xml: &str, ext: &str) -> Result<String, XmlError> {
+pub(super) fn join_ext(xml: &str, ext: &str) -> Result<String, XmlError> {
     let own = tops(ext)?;
     let uri = attr(own.attrs, "uri").unwrap_or_default().to_lowercase();
     let t = tops(xml)?;

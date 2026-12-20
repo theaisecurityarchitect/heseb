@@ -21,8 +21,8 @@ use crate::files::Files;
 use crate::formula::engine::TableInfo;
 use crate::formula::parse::parse_stored;
 use crate::model::{
-    Cell, CellSpec, Chart, Conditional, Image, Shape, Sheet, Sparkline, TextBox, Validation,
-    Workbook,
+    Cell, CellSpec, Chart, Conditional, Image, Pivot, Shape, Sheet, Slicer, Sparkline, TextBox,
+    Validation, Workbook,
 };
 use crate::object;
 use crate::package::{Package, PackageLimits};
@@ -48,6 +48,10 @@ object! {
         pub conditional: Vec<Conditional>,
         /// Small charts inside cells.
         pub sparklines: Vec<Sparkline>,
+        /// Pivot tables over tables and ranges of the workbook. They see the workbook as all other changes leave it.
+        pub pivots: Vec<Pivot>,
+        /// Buttons that filter a table of the sheet, or pivot tables that are added with them.
+        pub slicers: Vec<Slicer>,
     }
 }
 
@@ -72,6 +76,10 @@ object! {
         pub conditional: Which,
         /// Small charts, by their cells.
         pub sparklines: Which,
+        /// Pivot tables, by their names, with the cells they fill. Slicers that filter nothing else go with them.
+        pub pivots: Which,
+        /// Slicers, by the names "inspect" gives. What they let through stays as it is.
+        pub slicers: Which,
     }
 }
 
@@ -445,6 +453,7 @@ impl Work<'_, '_> {
             names: names.collect(),
             sheets,
             from_1904: self.book.date1904,
+            ..Host::default()
         })
     }
 

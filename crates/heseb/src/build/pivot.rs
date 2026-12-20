@@ -131,6 +131,24 @@ fn pivot_style(s: &str) -> Option<Option<(char, u8)>> {
     None
 }
 
+impl PlanPivot {
+    /// The first cell that holds a number summed up.
+    pub(crate) fn first_number(&self) -> Option<CellRef> {
+        let body = self.body?;
+        let across = self.columns.len() as u32;
+        let down = match (self.rows.len() as u32, across) {
+            (0, 0) => 0,
+            _ if self.layout == PivotLayout::Compact => 1,
+            (n, _) => n.max(1),
+        };
+        let heads = match across {
+            0 => 1,
+            n => 1 + n + u32::from(self.values.len() > 1),
+        };
+        Some(CellRef::new(body.r1 + heads, body.c1 + down))
+    }
+}
+
 impl Builder<'_> {
     /// The text a cell shows, for a header or a label.
     pub(super) fn shown(&self, sheet: usize, row: u32, col: u32) -> String {
@@ -411,12 +429,23 @@ impl Builder<'_> {
         };
         // Excel numbers pivot tables in the order they are written.
         let name = match &p.name {
-            None => format!("PivotTable{number}"),
+            None => {
+                // Not as one the workbook has already.
+                let names = self.host_pivots.keys();
+                let taken = names.filter_map(|n| n.strip_prefix("pivottable")?.parse::<u32>().ok());
+                let n = u64::from(taken.max().unwrap_or(0)) + number as u64;
+                format!("PivotTable{n}")
+            }
             Some(n) => {
                 let np = format!("{path}/name");
                 let n = self.clean(n, &np)?.trim().to_owned();
                 if n.is_empty() || utf16_len(&n) > 255 || n.contains(['\n', '\t']) {
                     self.err(&np, "a name has 1 to 255 characters on one line", None);
+                    ok = false;
+                }
+                if self.host_pivots.contains_key(&name_key(&n)) {
+                    let message = format!("the workbook has a pivot table named \"{n}\" already");
+                    self.err(&np, message, None);
                     ok = false;
                 }
                 n

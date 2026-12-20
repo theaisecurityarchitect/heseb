@@ -10,6 +10,7 @@ heseb inspect invoice.xltx
 heseb edit invoice.xltx changes.json -o invoice-0042.xlsx
 heseb schema edit          # the words of the changes
 heseb schema add           # those of charts, pictures, rules, notes and links
+heseb schema add-pivot     # those of pivot tables and slicers
 heseb schema layout        # those of merged cells, tables over cells, view and print
 ```
 
@@ -24,7 +25,8 @@ read no other files and never use the network.
 sheet with the range in use and the number of cells and formulas, the
 defined names with what they stand for, and the tables with their columns.
 For every sheet it also lists what lies on it: `charts`, `images`,
-`text_boxes` and `shapes` with their name, title and place, and the places of
+`text_boxes`, `shapes` and `pivots` with their name, title and place, the names
+of `slicers`, and the places of
 `notes`, `links`, `validations`, `conditional`, `sparklines` and `merged` cells,
 and says what is in `freeze` and whether it is `protected`. It names up
 to 200 of a kind; `not_listed` counts the others. A program reads this before it writes its changes.
@@ -381,6 +383,28 @@ have come in or gone, and charts show what the cells then are.
 - New looks that depend on values count before those the sheet has.
 - A file in the strict form of the standard gets none of it.
 
+### `add`: pivot tables and slicers
+
+```json
+{ "heseb": 1, "add": { "Summary": {
+  "pivots": [{ "name": "Revenue", "source": "Orders", "at": "A3", "rows": ["Region"],
+    "values": [{ "field": "Amount", "function": "sum" }] }],
+  "slicers": [{ "pivot": "Revenue", "column": "Region", "at": "E3" }]
+} } }
+```
+
+With every word [FORMAT.md](FORMAT.md) has for `pivots` and `slicers`. A pivot
+table sums up a table or a range of the finished workbook, with the rows this
+change adds, and its numbers are in the file. The cells it fills have to be
+free. Where the source holds a formula Heseb has no result for, the numbers
+that need it stay empty until Excel opens the file, with a warning.
+
+A slicer filters a table of its sheet, a pivot table that comes in with it, or
+one the workbook already has. For one that is there, it has to list its values
+in the file and read them from this workbook: for grouped fields, calculated
+ones and data from outside, insert the slicer in Excel. A sheet has to be
+there already; `sheets` can add one in the same change.
+
 ### `layout`: merged cells, tables, view, protection, print
 
 ```json
@@ -422,8 +446,9 @@ Formulas can name a new table from the next change on.
 `true` means all of a kind. `charts`, `images`, `text_boxes` and `shapes` go
 by the title or the name `inspect` gives; a name that is not there, or is
 there twice, is an error. `notes` (and comments), `links`, `validations`,
-`conditional` and `sparklines` go by their cells; of a rule for more cells
-the rest stays. The places are those of the finished sheet. What is taken
+`conditional` and `sparklines` go by their cells. `pivots` and `slicers` go by
+their names; a pivot table takes its cells along, and the slicers that filter
+nothing else, with a warning. Of a rule for more cells the rest stays. The places are those of the finished sheet. What is taken
 out goes before anything is added, so a chart can be replaced in one change,
 and nothing of it is left in the file.
 
@@ -625,8 +650,8 @@ call themselves, before or after Heseb.
 
 ## What is not done yet
 
-- Pivot tables and slicers cannot be added to a sheet that exists; those there
-  are follow what is done to the cells.
+- Slicers for pivot tables that are already there, where the field is grouped or
+  calculated or the data come from outside the workbook.
 - Charts whose cells a formula works out, such as `OFFSET` in a name, keep their
   copy of the numbers until Excel opens the file and reads the cells again.
 

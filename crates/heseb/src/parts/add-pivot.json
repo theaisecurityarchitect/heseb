@@ -1,0 +1,8 @@
+{ "heseb": 1,
+  "add": { "Orders": {
+    "pivots": [{ "name": "Revenue by item", "source": "Orders", "at": "G3", "rows": ["Item"],
+      "values": [{ "field": "Amount", "function": "sum", "name": "Revenue", "format": "#,##0.00" }] }],
+    "slicers": [
+      { "pivot": "Revenue by item", "column": "Item", "at": "J3" },
+      { "table": "Orders", "column": "Item", "at": "M3" }
+    ] } } }

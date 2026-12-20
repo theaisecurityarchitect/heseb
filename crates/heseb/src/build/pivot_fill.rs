@@ -226,6 +226,9 @@ impl Cells {
 impl Builder<'_> {
     /// The value of a cell of the plan. `None` if it is not known.
     pub(super) fn plan_value(&self, sheet: usize, row: u32, col: u32) -> Option<Value> {
+        if !self.unknown.is_empty() && self.unknown.contains(&(sheet, row, col)) {
+            return None;
+        }
         // The results are put into the plan after the first look at it.
         let calculated = || self.eng.result(sheet as u32, row, col);
         let Some(cell) = self.sheets[sheet].cells.get(&(row, col)) else {

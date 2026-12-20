@@ -52,10 +52,13 @@ mod insert;
 mod layout;
 mod looks;
 pub mod patch;
+mod pivots;
 mod repeat;
 mod rows;
 mod shape;
+mod slicers;
 mod styles;
+mod unpivot;
 
 pub use add::{EditAdd, EditRemove, Which};
 pub use layout::{EditLayout, EditPrint, EditTableOver, OrNot};
@@ -1881,12 +1884,74 @@ pub fn edit_with_files(
     limits: &Limits,
 ) -> Result<Edited, Error> {
     let (mut edit, words, named) = read_edit(json, data, limits)?;
+    let pivots = pivots::Asked::of(&mut edit);
+    let last = pivots.is_empty();
+    let first = run(
+        xlsx,
+        (edit, words, named),
+        files,
+        limits,
+        &Step::First { last },
+    )?;
+    let Ran { mut edited, tail } = first;
+    if last {
+        edited.warnings.extend(tail);
+        return Ok(edited);
+    }
+    // Pivot tables and slicers come last, over the finished cells.
+    let rest = (pivots.rest(), None, StyleSheet::default());
+    let then = run(&edited.xlsx, rest, files, limits, &Step::Pivots(pivots))?;
+    edited.xlsx = then.edited.xlsx;
+    edited.changed += then.edited.changed;
+    edited.recalculated += then.edited.recalculated;
+    edited.kept = then.edited.kept;
+    edited.left_to_excel = then.edited.left_to_excel;
+    edited.warnings.extend(then.edited.warnings);
+    edited.warnings.extend(then.tail);
+    Ok(edited)
+}
+
+/// What is done at a time.
+enum Step {
+    /// Everything but pivot tables and slicers, and whether that is all.
+    First { last: bool },
+    /// Those.
+    Pivots(pivots::Asked),
+}
+
+/// A changed workbook, and what is to be said last.
+struct Ran {
+    edited: Edited,
+    tail: Vec<Problem>,
+}
+
+fn run(
+    xlsx: &[u8],
+    (mut edit, words, named): (Edit, Option<Json>, StyleSheet),
+    files: &Files,
+    limits: &Limits,
+    step: &Step,
+) -> Result<Ran, Error> {
     let fmt = FormatContext::new(
         edit.lang.as_deref(),
         edit.region.as_deref(),
         edit.currency.as_deref(),
     );
-    let book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
+    let mut bounds = read_limits(limits);
+    if matches!(step, Step::Pivots(_)) {
+        // The changes may have made it larger than a file that is given.
+        let p = &mut bounds.package;
+        p.file_bytes = p.file_bytes.max(xlsx.len());
+        p.part_bytes = p.part_bytes.saturating_mul(2);
+        p.total_bytes = p.total_bytes.saturating_mul(2);
+        p.parts = p.parts.saturating_mul(2);
+        bounds.sheets = usize::MAX;
+        bounds.cells = bounds.cells.saturating_mul(2);
+        bounds.tables = usize::MAX;
+        bounds.names = usize::MAX;
+        bounds.strings = usize::MAX;
+    }
+    let book = Book::open(xlsx, &bounds).map_err(Error::Input)?;
     let mut w = Work {
         sheets: Vec::new(),
         book,
@@ -1938,6 +2003,19 @@ pub fn edit_with_files(
     }
     w.index_arrays().map_err(Error::Input)?;
 
+    let mut style_book = styles::StyleBook::new();
+    let made = match step {
+        Step::Pivots(asked) => {
+            let made = w.pivot_tables(asked, files, &mut style_book);
+            let made = made.map_err(Error::Input)?;
+            if !w.problems.is_empty() {
+                return Err(Error::Invalid(w.problems));
+            }
+            made
+        }
+        Step::First { .. } => None,
+    };
+
     let mut filler = None;
     if let Some(words) = &words {
         match medu_template::Filler::new(words, None, &crate::filling::bounds(limits)) {
@@ -1961,6 +2039,11 @@ pub fn edit_with_files(
         None => (None, HashSet::new(), Vec::new()),
     };
 
+    let cleared = w.unpivot(&edit).map_err(Error::Input)?;
+    if !w.problems.is_empty() {
+        return Err(Error::Invalid(w.problems));
+    }
+
     // ----- names -----
     let mut in_names = 0usize;
     if let Some(f) = filler.as_mut().filter(|_| edit.fill) {
@@ -1974,7 +2057,6 @@ pub fn edit_with_files(
 
     // ----- looks -----
     w.dress_links(&mut edit);
-    let mut style_book = styles::StyleBook::new();
     let dressed = (w.dress(&edit, &mut style_book, &mut earlier)).map_err(Error::Input)?;
     stirred.extend(dressed.stirred.iter().copied());
     if !w.problems.is_empty() {
@@ -2287,6 +2369,25 @@ pub fn edit_with_files(
         let path = if tables { "/tables" } else { "/rows" };
         w.tell_lost(path, &lost, &|k| moves.after(k));
     }
+    if !cleared.is_empty() {
+        let moves = grow::Moves::new(&growths);
+        for k in cleared {
+            let now = match &w.inserted {
+                Some(i) if i.gone(k.0, k.1).is_some() => continue,
+                Some(i) => i.key(k),
+                None => k,
+            };
+            let op = SetOp {
+                body: Body::Blank,
+                date: None,
+                path: Arc::from("/remove"),
+                look: None,
+                props: None,
+                from: None,
+            };
+            w.ops.entry(moves.after(now)).or_insert(op);
+        }
+    }
     if !broken.is_empty() {
         let moves = grow::Moves::new(&growths);
         let inserted = w.inserted.take();
@@ -2305,7 +2406,8 @@ pub fn edit_with_files(
     }
     let joins = !(marks.is_empty() && edit.add.is_empty() && edit.remove.is_empty());
     let joins = joins || !edit.layout.is_empty();
-    if w.ops.is_empty() && !w.book.pkg.changed() && !joins {
+    let alone = matches!(step, Step::First { last: true });
+    if alone && w.ops.is_empty() && !w.book.pkg.changed() && !joins {
         w.warn(
             "",
             "the instructions change nothing; the workbook is written as it was",
@@ -2490,9 +2592,11 @@ pub fn edit_with_files(
             });
             changed || formulas
         });
-        if !pivots.is_empty() {
-            let places: Vec<(u32, Range)> =
-                pivots.iter().map(|p| (p.sheet as u32, p.place)).collect();
+        let rooms = made.iter().flat_map(|m| &m.rooms);
+        if !pivots.is_empty() || made.is_some() {
+            let places: Vec<(u32, Range)> = (pivots.iter().map(|p| (p.sheet as u32, p.place)))
+                .chain(rooms.map(|r| (r.0 as u32, r.1)))
+                .collect();
             after.eng.forget_readers(
                 &places,
                 "it reads a pivot table that Excel fills anew when it opens the file",
@@ -2630,7 +2734,7 @@ pub fn edit_with_files(
             hot: vec![BTreeMap::new(); w.sheets.len()],
             marks: HashMap::with_capacity(items.len()),
             clock: w.now.is_some(),
-            anew: Vec::new(),
+            anew: made.iter().flat_map(|m| m.rooms.clone()).collect(),
             budget: w.limits.cells.saturating_mul(8).max(1_000_000),
         };
         let moves = grow::Moves::new(&growths);
@@ -2890,6 +2994,9 @@ pub fn edit_with_files(
     } else {
         String::new()
     };
+    if let Some(made) = &made {
+        w.put_pivots(made, &mut style_book).map_err(Error::Input)?;
+    }
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
     }
@@ -2922,6 +3029,7 @@ pub fn edit_with_files(
             None,
         );
     }
+    let before = w.warnings.len();
     if kept > 0 {
         w.warn(
             "",
@@ -2949,7 +3057,8 @@ pub fn edit_with_files(
         );
     }
     let xlsx = w.book.pkg.finish().map_err(Error::Output)?;
-    Ok(Edited {
+    let tail = w.warnings.split_off(before.min(w.warnings.len()));
+    let edited = Edited {
         xlsx,
         warnings: w.warnings,
         changed,
@@ -2960,7 +3069,8 @@ pub fn edit_with_files(
         unchecked,
         kept,
         left_to_excel: left.len(),
-    })
+    };
+    Ok(Ran { edited, tail })
 }
 
 /// The cells a defined name stands for, if it names some and nothing else.
