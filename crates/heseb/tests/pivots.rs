@@ -160,6 +160,96 @@ fn pivots_that_are_there_get_slicers() {
     assert_eq!(caches.count(), 1);
 }
 
+/// The pivot table with its days put into years, as Excel stores that.
+fn grouped(more: impl Fn(&str, String) -> String) -> Vec<u8> {
+    altered(&host(false), |name, text| {
+        let text = match name {
+            "xl/pivotCache/pivotCacheDefinition1.xml" => {
+                let field = "<cacheField name=\"Years (Day)\" numFmtId=\"0\" databaseField=\"0\">\
+                    <fieldGroup base=\"2\"><rangePr groupBy=\"years\" startDate=\"2025-01-05T00:00:00\" \
+                    endDate=\"2026-01-07T00:00:00\"/><groupItems count=\"4\"><s v=\"&lt;05.01.25\"/>\
+                    <s v=\"2025\"/><s v=\"2026\"/><s v=\">07.01.26\"/></groupItems></fieldGroup></cacheField>\
+                    <cacheField name=\"Worked\" numFmtId=\"0\" formula=\"Amount*3\" databaseField=\"0\"/>";
+                text.replace("</cacheFields>", &format!("{field}</cacheFields>"))
+            }
+            "xl/pivotTables/pivotTable1.xml" => text.replace(
+                "</pivotFields>",
+                "<pivotField showAll=\"0\"/><pivotField showAll=\"0\"/></pivotFields>",
+            ),
+            _ => text,
+        };
+        more(name, text)
+    })
+}
+
+/// A slicer for a column of the pivot table that is there.
+fn slicer(column: &str) -> Value {
+    json!({ "heseb": 1, "add": { "Empty": {
+        "slicers": [{ "pivot": "First", "column": column, "at": "C3" }] } } })
+}
+
+#[test]
+fn slicers_for_groups_and_for_data_from_outside() {
+    let done = changed(&grouped(|_, t| t), slicer("Years (Day)"));
+    let all = parts(&done.xlsx);
+    let made = all
+        .values()
+        .find(|t| t.contains("sourceName=\"Years (Day)\""));
+    let made = made.expect("the slicer");
+    let order: Vec<usize> = (0..4)
+        .map(|x| made.find(&format!("<i x=\"{x}\"")).expect("a button"))
+        .collect();
+    assert!(order.is_sorted(), "{made}");
+    // It stands nowhere in the pivot table, which now lists its groups.
+    let table = &all["xl/pivotTables/pivotTable1.xml"];
+    let at = table.find("x=\"3\"/>").expect("the last group");
+    assert!(table[at..].contains("t=\"default\""), "{table}");
+
+    // Excel has none for what a pivot table calculates.
+    match tried(&grouped(|_, t| t), &slicer("Worked")) {
+        Err(Error::Invalid(p)) => assert!(p[0].message.contains("calculated"), "{p:?}"),
+        _ => panic!("it was done"),
+    }
+
+    // A source in another file, whose sheet is called as one here: the
+    // labels are those the file lists, not those of the cells here.
+    let outside = |name: &str, text: String| {
+        if name != "xl/pivotCache/pivotCacheDefinition1.xml" {
+            return text;
+        }
+        let at = text.find("<worksheetSource").expect("a source");
+        let end = at + text[at..].find('>').expect("an end") + 1;
+        let new = "<worksheetSource ref=\"A1:E4\" sheet=\"Data\" r:id=\"rId9\" \
+            xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"/>";
+        format!("{}{new}{}", &text[..at], &text[end..])
+            .replace("<s v=\"North\"/>", "<s v=\"Far\" u=\"1\"/>")
+    };
+    let done = changed(&grouped(outside), slicer("Region"));
+    let all = parts(&done.xlsx);
+    let cache = &all["xl/pivotCache/pivotCacheDefinition1.xml"];
+    assert!(cache.contains("Far") && !cache.contains("North"), "{cache}");
+    changed(&grouped(outside), slicer("Years (Day)"));
+}
+
+#[test]
+fn sources_with_an_empty_place_for_their_number() {
+    // Excel writes it into every workbook it saves, and repairs one that has
+    // it twice.
+    let host = altered(&host(false), |name, text| {
+        if name != "xl/pivotCache/pivotCacheDefinition1.xml" {
+            return text;
+        }
+        let at = text.find(" pivotCacheId=\"").expect("a number");
+        let end = at + 15 + text[at + 15..].find('"').expect("an end") + 1;
+        format!("{}{}", &text[..at], &text[end..])
+    });
+    let done = changed(&host, slicer("Item"));
+    let all = parts(&done.xlsx);
+    let cache = &all["xl/pivotCache/pivotCacheDefinition1.xml"];
+    assert_eq!(cache.matches("725AE2AE").count(), 1, "{cache}");
+    assert_eq!(cache.matches("pivotCacheId=").count(), 1, "{cache}");
+}
+
 #[test]
 fn pivots_and_slicers_go_without_a_trace() {
     let change = json!({ "heseb": 1, "remove": { "Old": { "pivots": true, "slicers": true } } });

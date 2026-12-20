@@ -411,10 +411,13 @@ that need it stay empty until Excel opens the file, with a warning.
 
 A slicer filters a table of its sheet, a pivot table that comes in with it, or
 one the workbook already has; where several sheets have one of the same name,
-`"May!Revenue"` says which. For one that is there, it has to list its values
-in the file and read them from this workbook: for grouped fields, calculated
-ones and data from outside, insert the slicer in Excel. A sheet has to be
-there already; `sheets` can add one in the same change.
+`"May!Revenue"` says which. On one that is there, the slicer may filter grouped
+fields as well, by the name Excel gives them, such as `"Years (Date)"`, and
+fields whose data come from another file; then its buttons are the labels the
+file lists, and a field without a list is refused. Excel has no slicers for
+fields a pivot table calculates, and those for data models and cubes have to
+be inserted in Excel. A sheet has to be there already; `sheets` can add one in
+the same change.
 
 ### `layout`: merged cells, tables, view, protection, print
 
@@ -662,11 +665,6 @@ hash with SHA-1; what is written back has the current form. Files of Office
 password cannot be recovered. This
 is done by the crate `office-lock`, which programs that use Heseb as a library
 call themselves, before or after Heseb.
-
-## What is not done yet
-
-- Slicers for pivot tables that are already there, where the field is grouped or
-  calculated or the data come from outside the workbook.
 
 ## Limits
 

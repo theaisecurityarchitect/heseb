@@ -81,6 +81,36 @@ fn read_labels(shared: &str) -> Result<Vec<PivotLabel>, XmlError> {
     Ok(out)
 }
 
+/// What a pivot table does to a field of its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Own {
+    /// Nothing: its labels are those of the cells.
+    No,
+    /// Other fields put its labels into groups.
+    Under,
+    /// It holds steps of time or of numbers.
+    Steps,
+    /// It holds groups of labels somebody has chosen.
+    Groups,
+    /// It is calculated.
+    Worked,
+}
+
+/// The labels of a list that the source had when it was read last.
+fn still_used(list: &str) -> Result<BTreeSet<u32>, XmlError> {
+    let (mut out, mut n) = (BTreeSet::new(), 0);
+    patch::map_elements(list, &mut |at| {
+        if at.depth == 1 {
+            if !attr(at.attrs, "u").is_some_and(|v| v == "1" || v == "true") {
+                out.insert(n);
+            }
+            n += 1;
+        }
+        Change::default()
+    })?;
+    Ok(out)
+}
+
 /// What a pivot table says of a field: the labels in order, and whether each
 /// is hidden.
 fn read_items(field: &str) -> Result<Vec<(u32, bool)>, XmlError> {
@@ -267,23 +297,31 @@ impl Work<'_, '_> {
         let mut text = opened(self.book.pkg.read_text(&cache)?).map_err(bad)?;
 
         // ----- the field -----
-        let (mut names, mut odd) = (Vec::new(), false);
+        let (mut names, mut odd, mut cubes) = (Vec::new(), false, false);
         patch::map_elements(&text, &mut |at| {
             match at.name {
                 "cacheField" => {
                     let name = attr(at.attrs, "name").unwrap_or_default();
-                    let own = attr(at.attrs, "formula").is_some() || at.depth != 2;
+                    let own = if attr(at.attrs, "formula").is_some() || at.depth != 2 {
+                        Own::Worked
+                    } else {
+                        Own::No
+                    };
                     names.push((crate::book::unescape_x(&name), own));
                 }
-                "fieldGroup" => {
+                "fieldGroup" | "groupItems" | "discretePr" => {
                     if let Some(l) = names.last_mut() {
-                        l.1 = true;
+                        l.1 = l.1.max(match at.name {
+                            "fieldGroup" => Own::Under,
+                            "groupItems" => Own::Steps,
+                            _ => Own::Groups,
+                        });
                     }
                 }
                 "cacheSource" => {
                     odd |= attr(at.attrs, "type").is_none_or(|t| t != "worksheet");
                 }
-                "cacheHierarchies" => odd = true,
+                "cacheHierarchies" => cubes = true,
                 _ => {}
             }
             Change::default()
@@ -301,20 +339,25 @@ impl Work<'_, '_> {
             return Ok(None);
         };
         let (label, own) = names.swap_remove(field);
-        let source = pivots[0].source.filter(|_| !odd && !own);
-        let Some((sheet, range)) = source.filter(|(_, r)| field < r.cols() as usize) else {
-            let message = if own {
-                format!("\"{label}\" is grouped or worked out by the pivot table itself")
+        if own == Own::Worked || cubes {
+            let (message, hint) = if cubes {
+                let name = &pivots[0].name;
+                let message = format!("the pivot table \"{name}\" sums up a data model or a cube");
+                (message, "insert this slicer in Excel")
             } else {
-                format!(
-                    "the pivot table \"{}\" does not sum up cells of this workbook that Heseb can find",
-                    pivots[0].name
+                let message = format!("\"{label}\" is calculated by the pivot table itself");
+                (
+                    message,
+                    "Excel has no slicers for such fields either; use a field that comes from the source",
                 )
             };
-            let hint = "insert this slicer in Excel";
             self.err(path, message, Some(hint.into()));
             return Ok(None);
-        };
+        }
+        let source = pivots[0].source.filter(|_| !odd);
+        // The labels of groups, and of data from outside, are those the file
+        // lists.
+        let cells = source.filter(|(_, r)| own == Own::No && field < r.cols() as usize);
 
         // ----- its labels: those the file lists, and those of the cells -----
         let t = tops(&text).map_err(bad)?;
@@ -323,9 +366,17 @@ impl Work<'_, '_> {
             let one = list.all.get(field)?;
             let from = l.all.start + one.all.start;
             let inner = tops(&text[l.all.clone()][one.all.clone()]).ok()?;
-            let s = inner.find("sharedItems")?;
+            let place = if own >= Own::Steps {
+                let g = &inner.find("fieldGroup")?.all;
+                let at = one.all.start;
+                let group = tops(&text[l.all.clone()][at + g.start..at + g.end]).ok()?;
+                let s = &group.find("groupItems")?.all;
+                g.start + s.start..g.start + s.end
+            } else {
+                inner.find("sharedItems")?.all.clone()
+            };
             let plain = attr(one.attrs, "numFmtId").is_some_and(|v| v == "0");
-            Some((from + s.all.start..from + s.all.end, from, plain))
+            Some((from + place.start..from + place.end, from, plain))
         });
         let Some((shared, head, plain)) = shared else {
             return Err(format!(
@@ -338,7 +389,10 @@ impl Work<'_, '_> {
         for l in &labels {
             known.entry(key(&l.content)).or_insert(l.found);
         }
-        let (now, open) = self.labels_in(sheet, range, field as u32, looks)?;
+        let (now, open) = match cells {
+            Some((sheet, range)) => self.labels_in(sheet, range, field as u32, looks)?,
+            None => (Vec::new(), false),
+        };
         if open {
             let message = format!(
                 "the column \"{label}\" holds formulas Heseb does not calculate, so its labels are not known"
@@ -347,6 +401,20 @@ impl Work<'_, '_> {
             return Ok(None);
         }
         let mut here: BTreeSet<u32> = BTreeSet::new();
+        if cells.is_none() {
+            if labels.is_empty() || labels.len() > MAX_LABELS {
+                let message = if labels.is_empty() {
+                    format!("the file does not say which labels \"{label}\" has")
+                } else {
+                    format!("\"{label}\" has more than {MAX_LABELS} labels")
+                };
+                let hint =
+                    "insert this slicer in Excel, or use a field that stands in the pivot table";
+                self.err(path, message, Some(hint.into()));
+                return Ok(None);
+            }
+            here = still_used(&text[shared.clone()]).map_err(bad)?;
+        }
         for (content, date) in now {
             let next = labels.len() as u32;
             let found = *known.entry(key(&content)).or_insert(next);
@@ -375,7 +443,10 @@ impl Work<'_, '_> {
             Content::Error(e) => Value::Err(*e),
             _ => Value::Empty,
         };
-        order.sort_by(|a, b| crate::build::label_order(&value(a), &value(b)));
+        // Steps of time and of numbers stand in their order already.
+        if own != Own::Steps {
+            order.sort_by(|a, b| crate::build::label_order(&value(a), &value(b)));
+        }
         let full = || labels.iter().filter(|l| l.content != Content::Blank);
         let days = full().next().is_some() && full().all(|l| l.date);
         let mut shown: Vec<Vec<(u32, bool)>> = Vec::new();
@@ -449,6 +520,13 @@ impl Work<'_, '_> {
             // The copy of the cells does not know the new labels. Excel
             // reads the cells again when it opens the file.
             text = self.without_records(&cache, text)?;
+        }
+        if own != Own::No && source.is_some() {
+            // Which of the groups hold data is only known to Excel. It looks
+            // when it reads the cells again.
+            let set = [("refreshOnLoad", "1")];
+            let new = set_attributes(&text, 0, "pivotCacheDefinition", &set);
+            text = new.map_err(bad)?.unwrap_or(text);
         }
         let id = self.source_number(&cache, &mut text)?;
         self.book.pkg.write(&cache, text.into_bytes());
@@ -545,6 +623,14 @@ impl Work<'_, '_> {
             if let Some(new) = new {
                 *text = new;
             }
+        }
+        // Excel leaves the place for the number in every source it saves.
+        let number = id.to_string();
+        let set = [("pivotCacheId", number.as_str())];
+        let new = set_attributes(text, 3, "pivotCacheDefinition", &set);
+        if let Some(new) = new.map_err(bad)? {
+            *text = new;
+            return Ok(id);
         }
         let ext = format!(
             "<ext xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" uri=\"{{725AE2AE-9491-48be-B2B4-4EB974FC3084}}\"><x14:pivotCacheDefinition pivotCacheId=\"{id}\"/></ext>"

@@ -855,7 +855,10 @@ impl<'a> Book<'a> {
         };
         let says = attr(&head, "refreshOnLoad");
         let on_opening = matches!(says.as_deref(), Some("1" | "true"));
-        let source = first(&text, "worksheetSource").map(|a| {
+        // With a link it lies in another file, also where a sheet here has
+        // the same name.
+        let own = first(&text, "worksheetSource").filter(|a| !a.contains(":id="));
+        let source = own.map(|a| {
             let get = |name: &str| attr(&a, name).map(std::borrow::Cow::into_owned);
             (get("sheet"), get("ref"), get("name"))
         });
