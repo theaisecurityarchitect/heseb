@@ -64,7 +64,7 @@ const PARTS: &[Part] = &[
     },
     Part {
         name: "pivot",
-        about: "pivot tables over a table, and slicers for tables",
+        about: "pivot tables over a table, and slicers for both",
         workbook: &[],
         sheet: &["tables", "pivots", "slicers"],
         looks: false,

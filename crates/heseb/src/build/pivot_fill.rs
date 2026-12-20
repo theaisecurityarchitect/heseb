@@ -18,6 +18,7 @@ pub(super) struct Words {
     grand_total: &'static str,
     blank: &'static str,
     all: &'static str,
+    several: &'static str,
     /// The total of a group: what stands before and after its label.
     total: (&'static str, &'static str),
     /// The grand total of one of several values.
@@ -31,6 +32,7 @@ const ENGLISH: Words = Words {
     grand_total: "Grand Total",
     blank: "(blank)",
     all: "(All)",
+    several: "(Multiple Items)",
     total: ("", " Total"),
     total_of: "Total ",
 };
@@ -42,6 +44,7 @@ const GERMAN: Words = Words {
     grand_total: "Gesamtergebnis",
     blank: "(Leer)",
     all: "(Alle)",
+    several: "(Mehrere Elemente)",
     total: ("", " Ergebnis"),
     total_of: "Gesamt: ",
 };
@@ -266,7 +269,26 @@ impl Builder<'_> {
         Some(Label::of(&self.plan_value(sheet, row, col)?))
     }
 
-    fn axis(&self, p: &PlanPivot, fields: &[String], last: u32) -> Option<Axis> {
+    /// Which records of the source count: those the filters let through.
+    fn counted(&self, p: &PlanPivot, last: u32) -> Option<Vec<bool>> {
+        let r = p.source.range;
+        let records = (last - r.r1) as usize + usize::from(r.r2 > last);
+        let mut counted = vec![true; records];
+        for (f, labels) in &p.chosen {
+            for (i, counts) in counted.iter_mut().enumerate() {
+                let row = r.r1 + 1 + i as u32;
+                let label = if row > last {
+                    Label::Blank
+                } else {
+                    self.label(p.source.sheet, row, r.c1 + *f as u32)?
+                };
+                *counts &= labels.contains(&label);
+            }
+        }
+        Some(counted)
+    }
+
+    fn axis(&self, p: &PlanPivot, fields: &[String], last: u32, counted: &[bool]) -> Option<Axis> {
         let r = p.source.range;
         let cols: Vec<u32> = fields
             .iter()
@@ -305,12 +327,15 @@ impl Builder<'_> {
             labels.push(order.iter().map(|i| list[*i as usize].clone()).collect());
             of.push(mine.into_iter().map(|i| place[i as usize]).collect());
         }
-        let records = (last - r.r1) as usize + usize::from(r.r2 > last);
         // A group is known by the one around it and its own label.
         let mut groups: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut paths: Vec<Vec<u32>> = Vec::with_capacity(records);
+        let mut paths: Vec<Vec<u32>> = Vec::with_capacity(counted.len());
         let mut leaves: Vec<(Vec<u32>, usize)> = Vec::new();
-        for i in 0..records {
+        for (i, counts) in counted.iter().enumerate() {
+            if !counts {
+                paths.push(Vec::new());
+                continue;
+            }
             let mut path = Vec::with_capacity(of.len() + 1);
             let mut group = 0;
             path.push(group);
@@ -362,9 +387,19 @@ impl Builder<'_> {
         let unknown = || "its source holds formulas that are not calculated here".to_owned();
         let places =
             (p.rows.len() as u64 + 1) * (p.columns.len() as u64 + 1) + p.filters.len() as u64;
+        // Fields that stand nowhere in the table and have a slicer.
+        let aside: Vec<String> = p
+            .slicers
+            .iter()
+            .map(|f| &p.fields[*f])
+            .filter(|f| !p.rows.contains(f) && !p.columns.contains(f) && !p.filters.contains(f))
+            .cloned()
+            .collect();
+        let places = places + (aside.len() + p.chosen.len()) as u64;
         let work = u64::from(last - r.r1 + 1) * places * p.values.len() as u64;
         // Long labels take their time to be put in order.
         let fields = p.rows.iter().chain(&p.columns).chain(&p.filters);
+        let fields = fields.chain(&aside);
         let fields = fields.filter_map(|f| p.fields.iter().position(|x| x == f));
         let long = self.label_bytes(&p.source, fields, last) / 8;
         let work = work.saturating_add(long);
@@ -372,14 +407,13 @@ impl Builder<'_> {
         if self.pivot_work > self.limits.cells.saturating_mul(4) {
             return Err("there is too much to add up".into());
         }
-        let rows = self.axis(p, &p.rows, last).ok_or_else(unknown)?;
-        let cols = self.axis(p, &p.columns, last).ok_or_else(unknown)?;
+        let counted = self.counted(p, last).ok_or_else(unknown)?;
+        let axis = |fields: &[String]| self.axis(p, fields, last, &counted).ok_or_else(unknown);
+        let rows = axis(&p.rows)?;
+        let cols = axis(&p.columns)?;
         let mut filters = Vec::new();
-        for f in &p.filters {
-            filters.push(
-                self.axis(p, std::slice::from_ref(f), last)
-                    .ok_or_else(unknown)?,
-            );
+        for f in p.filters.iter().chain(&aside) {
+            filters.push(axis(std::slice::from_ref(f))?);
         }
         let n = p.values.len();
 
@@ -430,7 +464,7 @@ impl Builder<'_> {
         let mut tallies: HashMap<(u32, u32), Vec<Tally>> = HashMap::new();
         for (i, (down, across)) in rows.paths.iter().zip(&cols.paths).enumerate() {
             let row = r.r1 + 1 + i as u32;
-            if row > last {
+            if row > last || !counted[i] {
                 continue;
             }
             let values: Vec<Value> = at
@@ -458,7 +492,21 @@ impl Builder<'_> {
         for (i, f) in p.filters.iter().enumerate() {
             let row = p.at.row + i as u32;
             out.push((row, left, text(f), None, 0));
-            out.push((row, left + 1, text(words.all), None, 0));
+            let labels = filters[i].labels.first().map_or(&[][..], Vec::as_slice);
+            let chosen = p.chosen.iter().find(|c| p.fields[c.0] == *f);
+            let mut shown = labels
+                .iter()
+                .filter(|l| chosen.is_none_or(|c| c.1.contains(&l.0)));
+            let (content, format, indent) = match (shown.next(), shown.count() + 1) {
+                (None, _) => (text(words.all), None, 0),
+                (_, n) if n == labels.len() => (text(words.all), None, 0),
+                (Some(l), 1) => {
+                    let (content, format) = self.label_cell(p, l);
+                    (content, format, 1)
+                }
+                _ => (text(words.several), None, 0),
+            };
+            out.push((row, left + 1, content, format, indent));
         }
         let captions: Vec<String> = p
             .values
@@ -581,10 +629,11 @@ impl Builder<'_> {
             columns: cols.shape(&columns),
         };
         let names = p.rows.iter().chain(&p.columns).chain(&p.filters);
+        let names = names.chain(&aside);
         let lists = [&rows, &cols].into_iter().chain(&filters);
         for (name, list) in names.zip(lists.flat_map(|a| &a.labels)) {
             if let Some(field) = p.fields.iter().position(|f| f == name) {
-                let labels = self.pivot_labels(p, list);
+                let labels = self.pivot_labels(p, field, list);
                 for l in &labels {
                     out.fits(&l.content);
                 }
@@ -631,7 +680,13 @@ impl Builder<'_> {
     }
 
     /// The labels of a field as the file describes them.
-    fn pivot_labels(&self, p: &PlanPivot, list: &[(Label, Option<CellRef>)]) -> Vec<PivotLabel> {
+    fn pivot_labels(
+        &self,
+        p: &PlanPivot,
+        field: usize,
+        list: &[(Label, Option<CellRef>)],
+    ) -> Vec<PivotLabel> {
+        let chosen = p.chosen.iter().find(|c| c.0 == field);
         let row = |i: &u32| list[*i as usize].1.map_or(u32::MAX, |c| c.row);
         let mut order: Vec<u32> = (0..list.len() as u32).collect();
         order.sort_by_key(row);
@@ -652,6 +707,7 @@ impl Builder<'_> {
                     content,
                     date,
                     found,
+                    hidden: chosen.is_some_and(|c| !c.1.contains(&l.0)),
                 }
             })
             .collect()

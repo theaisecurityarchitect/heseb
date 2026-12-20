@@ -1,9 +1,29 @@
-//! Slicers: buttons that filter a table by one of its columns.
+//! Slicers: buttons that filter a table or pivot tables by a column.
 
 use super::drawings::MAX_SIDE;
 use super::*;
 use crate::edit::patch::coded;
 use crate::model::{Paint, Slicer, SlicerTitle, TextBox};
+
+/// What a slicer filters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SlicerOf {
+    /// A table of its sheet.
+    Table {
+        /// The table, as an index into those of the sheet.
+        table: usize,
+        /// The column of the table, from 0.
+        column: usize,
+    },
+    /// Pivot tables, all with the same source.
+    Pivots {
+        /// Each as its sheet and its index into those of the sheet, in
+        /// rising order.
+        pivots: Vec<(usize, usize)>,
+        /// The field, as a place in those of the source.
+        field: usize,
+    },
+}
 
 /// A checked slicer.
 #[derive(Debug, Clone, PartialEq)]
@@ -11,11 +31,12 @@ pub struct PlanSlicer {
     /// The name, which no other slicer has.
     pub name: String,
     /// The name of what it remembers, which is a defined name as well.
+    /// Slicers that filter the same by the same remember it together.
     pub cache: String,
-    /// The table, as an index into those of the sheet.
-    pub table: usize,
-    /// The column of the table, from 0.
-    pub column: usize,
+    /// What it filters.
+    pub of: SlicerOf,
+    /// The header of the column.
+    pub column: String,
     /// The title, if one is shown.
     pub title: Option<String>,
     /// How many buttons stand side by side.
@@ -46,34 +67,207 @@ impl Builder<'_> {
             if !self.count_drawing(&path) {
                 return;
             }
-            if let Some(p) = self.slicer(si, s, &path) {
+            if s.table.is_some() != s.pivot.0.is_empty() {
+                self.err(
+                    &path,
+                    "a slicer has \"table\" or \"pivot\", one of the two",
+                    Some("the name of a table of this sheet, or of a pivot table".into()),
+                );
+                continue;
+            }
+            let Some(table) = &s.table else {
+                // Its turn comes when all the pivot tables are there.
+                continue;
+            };
+            if let Some((of, column)) = self.slicer_table(si, table, &s.column, &path)
+                && let Some(p) = self.slicer(si, s, of, column, &path)
+            {
                 self.sheets[si].slicers.push(p);
             }
         }
     }
 
-    fn slicer(&mut self, si: usize, s: &Slicer, path: &str) -> Option<PlanSlicer> {
+    /// The slicers of pivot tables, after all the pivot tables.
+    pub(super) fn pivot_slicers(&mut self) {
+        // A pivot table with a problem would be missed here.
+        if self.cx.count() > 0 {
+            return;
+        }
+        let wb = self.wb;
+        let mut places: HashMap<String, (usize, usize)> = HashMap::new();
+        for (a, s) in self.sheets.iter().enumerate() {
+            for (b, p) in s.pivots.iter().enumerate() {
+                places.insert(super::pivot::name_key(&p.name), (a, b));
+            }
+        }
+        let mut refused = 0;
+        // What is filtered by which field, and together with what.
+        let mut taken: HashMap<(usize, usize, usize), Arc<SlicerOf>> = HashMap::new();
+        for (si, sheet) in wb.sheets.iter().enumerate() {
+            for (i, s) in sheet.slicers.iter().enumerate() {
+                if s.table.is_some() {
+                    continue;
+                }
+                let path = format!("/sheets/{si}/slicers/{i}");
+                let Some((pivots, field)) = self.slicer_pivots(s, &places, &path) else {
+                    continue;
+                };
+                let (a, b) = pivots[0];
+                let column = self.sheets[a].pivots[b].fields[field].clone();
+                let of = Arc::new(SlicerOf::Pivots {
+                    pivots: pivots.clone(),
+                    field,
+                });
+                let other = pivots
+                    .iter()
+                    .find(|(a, b)| taken.get(&(*a, *b, field)).is_some_and(|o| *o != of));
+                if let Some((a, b)) = other {
+                    let name = &self.sheets[*a].pivots[*b].name;
+                    let message = format!(
+                        "the pivot table \"{name}\" has another slicer for \"{column}\" that filters other pivot tables with it"
+                    );
+                    self.err(
+                        &format!("{path}/pivot"),
+                        message,
+                        Some("let both name the same pivot tables".into()),
+                    );
+                    continue;
+                }
+                // Those that filter the same have been compared already.
+                if !taken.contains_key(&(a, b, field)) && !self.alike(&pivots, field, &path) {
+                    // It takes its time to compare them.
+                    refused += 1;
+                    if refused == 10 {
+                        return;
+                    }
+                    continue;
+                }
+                for (a, b) in pivots {
+                    taken.insert((a, b, field), Arc::clone(&of));
+                }
+                if let Some(p) = self.slicer(si, s, (*of).clone(), column, &path) {
+                    self.sheets[si].slicers.push(p);
+                }
+            }
+        }
+    }
+
+    /// The pivot tables a slicer filters and the field it does it by.
+    fn slicer_pivots(
+        &mut self,
+        s: &Slicer,
+        places: &HashMap<String, (usize, usize)>,
+        path: &str,
+    ) -> Option<(Vec<(usize, usize)>, usize)> {
+        if s.pivot.0.len() > self.limits.pivots {
+            self.err(
+                &format!("{path}/pivot"),
+                format!("a slicer names up to {} pivot tables", self.limits.pivots),
+                None,
+            );
+            return None;
+        }
+        let mut pivots: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for want in &s.pivot.0 {
+            let Some(at) = places.get(&super::pivot::name_key(want)) else {
+                let names = self.sheets.iter().flat_map(|s| &s.pivots);
+                let names: Vec<&str> = names.map(|p| p.name.as_str()).collect();
+                let hint = suggest(want, &names)
+                    .or_else(|| Some("the \"name\" of a pivot table of this workbook".into()));
+                self.err(
+                    &format!("{path}/pivot"),
+                    format!("there is no pivot table named \"{want}\""),
+                    hint,
+                );
+                return None;
+            };
+            pivots.insert(*at);
+        }
+        let pivots: Vec<(usize, usize)> = pivots.into_iter().collect();
+        let (a, b) = *pivots.first()?;
+        let first = &self.sheets[a].pivots[b];
+        let want = s.column.trim().to_lowercase();
+        let Some(field) = first
+            .fields
+            .iter()
+            .position(|f| f.trim().to_lowercase() == want)
+        else {
+            let names: Vec<&str> = first.fields.iter().map(String::as_str).collect();
+            let hint = suggest(&s.column, &names);
+            let message = format!(
+                "the source of the pivot table \"{}\" has no column \"{}\"",
+                first.name, s.column
+            );
+            self.err(&format!("{path}/column"), message, hint);
+            return None;
+        };
+        Some((pivots, field))
+    }
+
+    /// Whether one slicer can filter these pivot tables. Says why if not.
+    fn alike(&mut self, pivots: &[(usize, usize)], field: usize, path: &str) -> bool {
+        let all = || pivots.iter().map(|(a, b)| &self.sheets[*a].pivots[*b]);
+        let choice = |p: &PlanPivot| p.chosen.iter().position(|c| c.0 == field);
+        let Some(first) = all().next() else {
+            return false;
+        };
+        let wanted = choice(first).map(|i| &first.chosen[i].1);
+        let problem = all().find_map(|p| {
+            if p.source != first.source {
+                return Some((
+                    format!(
+                        "the pivot tables \"{}\" and \"{}\" do not sum up the same cells",
+                        first.name, p.name
+                    ),
+                    "one slicer filters only pivot tables with the same source",
+                ));
+            }
+            (choice(p).map(|i| &p.chosen[i].1) != wanted).then(|| {
+                (
+                    format!(
+                        "the pivot tables \"{}\" and \"{}\" filter \"{}\" in different ways",
+                        first.name, p.name, first.fields[field]
+                    ),
+                    "give all the pivot tables of a slicer the same \"filter\" for its column",
+                )
+            })
+        });
+        if let Some((what, hint)) = problem {
+            self.err(&format!("{path}/pivot"), what, Some(hint.into()));
+            return false;
+        }
+        true
+    }
+
+    /// The table and the column a slicer filters.
+    fn slicer_table(
+        &mut self,
+        si: usize,
+        table: &str,
+        column: &str,
+        path: &str,
+    ) -> Option<(SlicerOf, String)> {
         let tables = &self.sheets[si].tables;
         let found = tables
             .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(s.table.trim()));
+            .position(|t| t.name.eq_ignore_ascii_case(table.trim()));
         let Some(ti) = found else {
             let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
             let hint =
-                suggest(&s.table, &names).or_else(|| Some("name a table of the same sheet".into()));
+                suggest(table, &names).or_else(|| Some("name a table of the same sheet".into()));
             self.err(
                 &format!("{path}/table"),
-                format!("this sheet has no table named \"{}\"", s.table),
+                format!("this sheet has no table named \"{table}\""),
                 hint,
             );
             return None;
         };
         let t = &tables[ti];
-        let want = s.column.trim().to_lowercase();
-        let Some(column) = t.columns.iter().position(|c| c.name.to_lowercase() == want) else {
+        let want = column.trim().to_lowercase();
+        let Some(at) = t.columns.iter().position(|c| c.name.to_lowercase() == want) else {
             let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
-            let hint = suggest(&s.column, &names);
-            let message = format!("the table {} has no column \"{}\"", t.name, s.column);
+            let hint = suggest(column, &names);
+            let message = format!("the table {} has no column \"{column}\"", t.name);
             self.err(&format!("{path}/column"), message, hint);
             return None;
         };
@@ -85,7 +279,22 @@ impl Builder<'_> {
             );
             return None;
         }
-        let label = t.columns[column].name.clone();
+        let label = t.columns[at].name.clone();
+        let of = SlicerOf::Table {
+            table: ti,
+            column: at,
+        };
+        Some((of, label))
+    }
+
+    fn slicer(
+        &mut self,
+        si: usize,
+        s: &Slicer,
+        of: SlicerOf,
+        label: String,
+        path: &str,
+    ) -> Option<PlanSlicer> {
         let whole = |x: f64, from: f64, to: f64| x.fract() == 0.0 && (from..=to).contains(&x);
         if !whole(s.buttons, 1.0, f64::from(MAX_BUTTONS)) {
             self.err(
@@ -178,6 +387,12 @@ impl Builder<'_> {
             .map(|c| if plain_sign(c) { c } else { '_' })
             .take(100)
             .collect();
+        // A table is known by its place on its sheet.
+        let key = match of {
+            SlicerOf::Table { .. } => (si, of.clone()),
+            SlicerOf::Pivots { .. } => (0, of.clone()),
+        };
+        let together = self.slicer_caches.get(&key).cloned();
         let mut n = 0;
         let (name, cache) = loop {
             let (name, cache) = if n == 0 {
@@ -193,18 +408,19 @@ impl Builder<'_> {
             let (name, cache) = (clear(name), clear(cache));
             n += 1;
             if !self.taken_slicers.contains(&name.to_lowercase())
-                && !self.taken_names.contains(&cache.to_lowercase())
+                && (together.is_some() || !self.taken_names.contains(&cache.to_lowercase()))
             {
-                break (name, cache);
+                break (name, together.unwrap_or(cache));
             }
         };
         self.taken_slicers.insert(name.to_lowercase());
         self.taken_names.insert(cache.to_lowercase());
+        self.slicer_caches.insert(key, cache.clone());
         Some(PlanSlicer {
             name,
             cache,
-            table: ti,
-            column,
+            of,
+            column: label,
             title,
             buttons: s.buttons as u32,
             button_height: s.button_height as u32,

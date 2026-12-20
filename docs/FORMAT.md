@@ -674,16 +674,30 @@ file cannot tell the two apart.
 ]
 ```
 
-A slicer shows a button for each value of a column and filters a table of the
-same sheet. The table needs its header row and its filter buttons; what its
+A slicer shows a button for each value of a column. With `table` it filters a
+table of the same sheet, with `pivot` pivot tables; these are described
+below. A table needs its header row and its filter buttons; what its
 `filter` lets through is what the slicer shows as chosen. `width` and
 `height` are in pixels (192 by 256 unless given), as is `button_height` (25);
 `buttons` says how many stand side by side. A slicer is 8 to 10000 pixels wide
 and high. `title` is a text, or `false` for
 none; by default it is the name of the column. `style` is `light1` to `light6`
 or `dark1` to `dark6`. Excel shows slicers of tables since 2013; programs that
-do not know them show a box with the name of the column. Slicers of pivot
-tables are not written yet.
+do not know them show a box with the name of the column.
+
+```json
+"slicers": [
+  { "pivot": "Revenue", "column": "Region", "at": "H2" },
+  { "pivot": ["Revenue", "Orders"], "column": "Year", "at": "H16" }
+]
+```
+
+`pivot` is the `name` of a pivot table, which may stand on another sheet, or a
+list of several that are filtered together; these have the same source. The
+column is any of the source, also one that stands nowhere in the pivot table.
+What the `filter` of the pivot tables lets through is what the slicer shows as
+chosen, so all of one slicer have the same `filter` for its column. Two
+slicers for the same column of a pivot table name the same pivot tables.
 
 ## Pivot tables
 
@@ -701,9 +715,11 @@ Excel.
 
 | Property | Meaning |
 | --- | --- |
+| `name` | The name, by which slicers call it. Without one it is `PivotTable1`, `PivotTable2` and so on, in the order of the file. |
 | `source` | A table by its name, or a range with its header row, such as `"Data!A1:D200"`. Every column needs a header, and no two the same. |
 | `at` | The cell of the top left corner. Filter fields stand there, and the table two rows below them. |
 | `rows`, `columns`, `filters` | The fields down the side, across the top, and those that filter the whole table, by their headers. A field stands in one place. |
+| `filter` | The labels that count, by field: `{ "Region": { "only": ["East", "West"] } }`. `null` stands for empty cells. |
 | `values` | The fields summed up: a header, or `{ "field", "function", "name", "format" }`. The functions are `sum`, `count`, `average`, `max`, `min`, `product`, `count-numbers`, `stdev`, `stdevp`, `var`, `varp`. |
 | `style` | `light1` to `light28`, `medium1` to `medium28`, `dark1` to `dark28`, or `none`. |
 | `layout` | `compact`, `outline` or `tabular`. |
@@ -739,7 +755,14 @@ and reports whatever stands in that room, since Excel refuses to fill a
 pivot table over other content. On a protected sheet Excel cannot work the
 table out again; it keeps the numbers of the file, and Heseb warns.
 
-Slicers of pivot tables are not available yet.
+`filter` picks labels of a field that stands in `rows`, `columns` or
+`filters`, or that a slicer filters by. The other labels are left out of the
+table and of its totals, and of what `GETPIVOTDATA` gives; in Excel they can be
+ticked again. Upper and lower case count as the same, and a number may be given
+as the cell shows it. A label the source does not hold is an error. Conditions with
+`when` are for tables and ranges only. A pivot table with a filter or a slicer
+has to be worked out by Heseb, so a source with formulas Heseb does not
+calculate is an error there.
 
 ## Printing
 
@@ -796,10 +819,13 @@ whatever program wrote the file:
 - Rules of conditional formats that are formulas are dropped, such as the bars
   of a schedule drawn with cells. Rules that compare a cell with a value stay.
 - Stacked lines are drawn unstacked and charts of share prices as lines.
-- Slicers are missing; the rows they hid stay hidden.
+- Slicers are missing; what they hid stays hidden.
 - Pivot tables are made anew, with the words and the looks of Numbers.
 - Formulas it does not know keep their value and are formulas no longer, such
   as `GROUPBY` and `REGEXEXTRACT`. Some it knows it calculates in its own way:
   `SUM("5",TRUE)` is an error there.
 - Values follow the language of the Mac: `TEXTJOIN` with numbers and `FIXED`
   give a decimal comma on a German one, and `VALUE("1,234.5")` fails there.
+
+LibreOffice shows no slicers either. It leaves a filter of a pivot table out of
+account if the field stands nowhere in the table, and counts all labels then.

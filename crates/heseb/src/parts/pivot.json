@@ -9,6 +9,7 @@
         ] }],
       "slicers": [{ "table": "Sales", "column": "Region", "at": "E2" }] },
     { "name": "Summary",
-      "pivots": [{ "source": "Sales", "at": "A3", "rows": ["Region"], "columns": ["Product"],
-        "values": [{ "field": "Amount", "function": "sum", "name": "Revenue", "format": "#,##0" }] }] }
+      "pivots": [{ "name": "Revenue by region", "source": "Sales", "at": "A3", "rows": ["Region"], "columns": ["Product"],
+        "values": [{ "field": "Amount", "function": "sum", "name": "Revenue", "format": "#,##0" }] }],
+      "slicers": [{ "pivot": "Revenue by region", "column": "Product", "at": "H3" }] }
   ] }

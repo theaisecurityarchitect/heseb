@@ -4,7 +4,7 @@
 //! anything: the plan says where every cell stands, how it looks and what
 //! every formula gives.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 mod bulk;
 mod comments;
@@ -1575,8 +1575,9 @@ fn write_inner(plan: &Plan, bulk: &bulk::Bulk) -> R<Vec<u8>> {
         wb.define_name(name, &format!("={}", n.formula))?;
     }
     // What a slicer remembers has a name that stands for nothing.
-    for s in plan.sheets.iter().flat_map(|s| &s.slicers) {
-        wb.define_name(s.cache.as_str(), "=#N/A")?;
+    let caches = plan.sheets.iter().flat_map(|s| &s.slicers);
+    for cache in caches.map(|s| &s.cache).collect::<BTreeSet<_>>() {
+        wb.define_name(cache.as_str(), "=#N/A")?;
     }
     wb.save_to_buffer()
 }

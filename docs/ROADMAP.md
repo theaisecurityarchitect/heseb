@@ -58,8 +58,9 @@ An item is ticked when it works, is tested and is documented.
 - [x] Pivot tables that Excel fills when it opens the file
 - [x] Pivot tables with their numbers stored in the file
 - [x] Items and lines of pivot tables described in full, so that other programs tell totals from other lines
-- [x] Slicers of tables (the parts of the file are checked; not yet seen in Excel)
-- [ ] Slicers of pivot tables
+- [x] Slicers of tables (opened in Excel, where they work)
+- [x] Filters of the fields of pivot tables, and names for them
+- [x] Slicers of pivot tables, one for several of them too (the parts of the file are checked; not yet seen in Excel)
 - [x] Sparklines
 
 ## 5. Charts and pictures

@@ -2726,3 +2726,319 @@ fn slicers_of_tables() {
         assert!(e.contains(want), "{want}: {e}");
     }
 }
+
+fn pivot_doc() -> serde_json::Value {
+    use serde_json::json;
+    json!({ "heseb": 1, "sheets": [
+        { "name": "P", "pivots": [
+            { "name": "Net & more", "source": "Sales", "at": "A3", "rows": ["Region"], "filters": ["Year"],
+              "filter": { "Region": { "only": ["north", null] }, "Year": { "only": [2026] } },
+              "values": [{ "field": "Net", "name": "Sum" }] },
+            { "source": "Sales", "at": "A20", "rows": ["Year"],
+              "filter": { "region": { "only": [null, "North"] } },
+              "values": [{ "field": "Net", "function": "count", "name": "Number" }] }
+          ] },
+        { "name": "S",
+          "slicers": [
+            { "pivot": ["PivotTable2", "net & MORE"], "column": "region", "at": "A1" },
+            { "pivot": "Net & more", "column": "Net", "at": "E1" },
+            { "pivot": ["Net & more", "PivotTable2"], "column": "Region", "at": "I1" }
+          ],
+          "rows": [[{ "formula": "GETPIVOTDATA(\"Sum\",P!A5)" },
+                    { "formula": "GETPIVOTDATA(\"Number\",P!A20,\"Year\",2025)" },
+                    { "formula": "IFERROR(GETPIVOTDATA(\"Sum\",P!A5,\"Region\",\"South\"),\"gone\")" }]] },
+        { "name": "D", "tables": [{ "name": "Sales", "at": "A1", "columns": ["Region", "Year", "Net"],
+            "rows": [["South", 2026, 1], ["North", 2025, 2], ["NORTH", 2026, 4], [null, 2026, 8], [null, 2025, 16]] }] }
+    ] })
+}
+
+#[test]
+fn slicers_of_pivot_tables() {
+    let file = heseb::render(&pivot_doc().to_string(), &heseb::Limits::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+    let all = parts(&file.xlsx);
+    let has = |part: &str, want: &str| {
+        let xml = all.get(part).unwrap_or_else(|| panic!("no {part}"));
+        assert!(xml.contains(want), "{want} in {part}: {xml}");
+    };
+    let table = "xl/pivotTables/pivotTable1.xml";
+    has(table, "name=\"Net &amp; more\"");
+    // North, South and the empty label, in the order of the source.
+    has(
+        table,
+        "<items count=\"4\"><item x=\"1\"/><item h=\"1\" x=\"0\"/><item x=\"2\"/>",
+    );
+    has(
+        table,
+        "<pivotField multipleItemSelectionAllowed=\"1\" axis=\"axisPage\"",
+    );
+    // A field that is summed up and has a slicer has labels as well.
+    has(
+        table,
+        "<pivotField dataField=\"1\" showAll=\"0\"><items count=\"6\">",
+    );
+    has(
+        "xl/pivotTables/pivotTable2.xml",
+        "<pivotField showAll=\"0\"><items count=\"4\"><item x=\"1\"/><item h=\"1\" x=\"0\"/><item x=\"2\"/><item t=\"default\"/></items></pivotField>",
+    );
+    // The two for the region remember it together.
+    has(
+        "xl/slicers/slicer1.xml",
+        "name=\"Region\" cache=\"Slicer_Region\"",
+    );
+    has(
+        "xl/slicers/slicer1.xml",
+        "name=\"Region 1\" cache=\"Slicer_Region\"",
+    );
+    assert!(!all.contains_key("xl/slicerCaches/slicerCache3.xml"));
+    has(
+        "xl/slicerCaches/slicerCache1.xml",
+        "sourceName=\"Region\"><pivotTables><pivotTable tabId=\"1\" name=\"Net &amp; more\"/><pivotTable tabId=\"1\" name=\"PivotTable2\"/></pivotTables><data><tabular pivotCacheId=\"1\"><items count=\"3\"><i x=\"1\" s=\"1\"/><i x=\"0\"/><i x=\"2\" s=\"1\"/></items></tabular></data>",
+    );
+    has(
+        "xl/pivotCache/pivotCacheDefinition1.xml",
+        "<x14:pivotCacheDefinition pivotCacheId=\"1\"/></ext></extLst></pivotCacheDefinition>",
+    );
+    has("xl/workbook.xml", "<pivotCache cacheId=\"1\"");
+    // Excel has slicers since the version it counts as the fourth.
+    for part in [
+        table,
+        "xl/pivotTables/pivotTable2.xml",
+        "xl/pivotCache/pivotCacheDefinition1.xml",
+    ] {
+        has(part, "createdVersion=\"4\"");
+    }
+    has(
+        "xl/workbook.xml",
+        "{BBE1A952-AA13-448e-AADC-164F8A28A991}\"",
+    );
+    assert_eq!(
+        all["xl/workbook.xml"]
+            .matches(">#N/A</definedName>")
+            .count(),
+        2
+    );
+    has(
+        "xl/worksheets/sheet2.xml",
+        "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}\"",
+    );
+    let drawing = &all["xl/drawings/drawing1.xml"];
+    assert_eq!(drawing.matches("<mc:Choice Requires=\"a14\">").count(), 3);
+    // What the cells show, without what is not chosen.
+    let sheet = &all["xl/worksheets/sheet1.xml"];
+    assert!(cell(sheet, "B3").contains("<v>2026</v>"), "{sheet}");
+    assert!(cell(sheet, "B6").contains("<v>4</v>"));
+    assert!(cell(sheet, "B7").contains("<v>8</v>"));
+    assert!(cell(sheet, "B8").contains("<v>12</v>"));
+    assert!(cell(sheet, "B21").contains("<v>2</v>"));
+    assert!(cell(sheet, "B23").contains("<v>4</v>"));
+    let asked = &all["xl/worksheets/sheet2.xml"];
+    assert!(cell(asked, "A1").contains("<v>12</v>"), "{asked}");
+    assert!(cell(asked, "B1").contains("<v>2</v>"));
+    assert!(cell(asked, "C1").contains("<v>gone</v>"));
+}
+
+#[test]
+fn what_is_wrong_with_slicers_of_pivot_tables() {
+    use serde_json::json;
+    let slicer = "/sheets/1/slicers/0";
+    let first = "/sheets/0/pivots/0";
+    for (place, value, want) in [
+        (
+            "/sheets/1/slicers/0/pivot",
+            json!("Nett"),
+            "no pivot table named",
+        ),
+        ("/sheets/1/slicers/0/pivot", json!([]), "one of the two"),
+        (
+            "/sheets/1/slicers/0/table",
+            json!("Sales"),
+            "one of the two",
+        ),
+        (
+            "/sheets/1/slicers/0/column",
+            json!("Regio"),
+            "has no column \"Regio\"",
+        ),
+        (
+            "/sheets/1/slicers/0/pivot",
+            json!("PivotTable2"),
+            "has another slicer",
+        ),
+        ("/sheets/0/pivots/0/filter", json!({}), "in different ways"),
+        (
+            "/sheets/0/pivots/1/source",
+            json!("D!A1:C6"),
+            "do not sum up the same cells",
+        ),
+        (
+            "/sheets/0/pivots/0/name",
+            json!("pivottable2"),
+            "two pivot tables are named",
+        ),
+        ("/sheets/0/pivots/0/name", json!(" "), "1 to 255 characters"),
+        (
+            "/sheets/0/pivots/0/filter",
+            json!({ "Regon": { "only": ["North"] } }),
+            "no column \"Regon\"",
+        ),
+        (
+            "/sheets/0/pivots/0/filter",
+            json!({ "Region": { "only": ["Nort"] } }),
+            "nothing like \"Nort\"",
+        ),
+        (
+            "/sheets/0/pivots/0/filter",
+            json!({ "Region": { "only": [] } }),
+            "from 1 to",
+        ),
+        (
+            "/sheets/0/pivots/0/filter",
+            json!({ "Region": { "when": "blank" } }),
+            "by the labels to show",
+        ),
+        (
+            "/sheets/0/pivots/0/filter",
+            json!({ "Year": { "only": [null] } }),
+            "holds no empty cell",
+        ),
+        (
+            "/sheets/0/pivots/1/filter",
+            json!({ "Net": { "only": [1] } }),
+            "can be filtered",
+        ),
+    ] {
+        let mut doc = pivot_doc();
+        match doc.pointer_mut(place) {
+            Some(old) => *old = value.clone(),
+            None => doc.pointer_mut(slicer).expect(first)["table"] = value.clone(),
+        }
+        // The same cells are one source, however they are called.
+        if want.contains("same cells") {
+            *doc.pointer_mut(place).expect(place) = json!("D!A1:C5");
+        }
+        let e = heseb::render(&doc.to_string(), &heseb::Limits::default())
+            .expect_err(want)
+            .to_string();
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    // A combination no row has leaves an empty table.
+    let mut doc = pivot_doc();
+    doc["sheets"][0]["pivots"][0]["filter"] =
+        json!({ "Region": { "only": ["South"] }, "Year": { "only": [2025] } });
+    doc["sheets"][1] = json!({ "name": "S" });
+    doc["sheets"][0]["pivots"][1]["filter"] = json!({});
+    heseb::render(&doc.to_string(), &heseb::Limits::default()).unwrap_or_else(|e| panic!("{e}"));
+    // The labels have to be known.
+    let mut doc = pivot_doc();
+    doc["sheets"][2]["tables"][0]["rows"][0][0] =
+        json!({ "formula": "WEBSERVICE(\"https://example.org\")" });
+    let e = heseb::render(&doc.to_string(), &heseb::Limits::default())
+        .expect_err("unknown")
+        .to_string();
+    assert!(e.contains("has to be worked out here"), "{e}");
+}
+
+/// A workbook with one pivot table over some rows of a label and a number.
+fn filtered_pivot(rows: serde_json::Value, only: serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    json!({ "heseb": 1, "sheets": [
+        { "name": "P", "pivots": [{ "name": "P", "source": "Data", "at": "A3", "rows": ["L"], "filters": ["F"],
+            "filter": { "L": { "only": only } }, "values": [{ "field": "N", "name": "Sum" }] }] },
+        { "name": "Z", "rows": [[{ "formula": "GETPIVOTDATA(\"Sum\",P!A5)" }]] },
+        { "name": "D", "tables": [{ "name": "Data", "at": "A1", "columns": [" L ", "N", "F"], "rows": rows }] }
+    ] })
+}
+
+fn total(doc: &serde_json::Value) -> Result<String, String> {
+    let file =
+        heseb::render(&doc.to_string(), &heseb::Limits::default()).map_err(|e| e.to_string())?;
+    let all = parts(&file.xlsx);
+    let c = cell(&all["xl/worksheets/sheet2.xml"], "A1").to_owned();
+    let v = c.split("<v>").nth(1).and_then(|r| r.split("</v>").next());
+    Ok(v.unwrap_or("none").to_owned())
+}
+
+#[test]
+fn filters_of_pivot_tables_find_their_labels() {
+    use serde_json::json;
+    let rows = json!([
+        ["b", 1, 1], ["b ", 2, 1], ["  ", 4, 1], [null, 8, 1], [{ "formula": "0.1+0.2" }, 16, 1],
+        [{ "value": 0.04, "format": "0%" }, 32, 1], [{ "date": "2026-03-01" }, 64, 2], [true, 128, 2], ["4%", 256, 2]
+    ]);
+    for (only, want) in [
+        (json!(["b"]), "1"),
+        (json!(["B "]), "2"),
+        (json!(["  "]), "4"),
+        (json!([""]), "8"),
+        (json!([null, "b", null, "b"]), "9"),
+        (json!([0.3]), "16"),
+        (json!([0.04]), "32"),
+        (json!(["4%"]), "288"),
+        (json!([{ "date": "2026-03-01" }]), "64"),
+        (json!([true]), "128"),
+    ] {
+        let got = total(&filtered_pivot(rows.clone(), only.clone()));
+        assert_eq!(got.as_deref(), Ok(want), "{only}");
+    }
+}
+
+/// Labels that come from another pivot table are known late.
+#[test]
+fn filters_of_pivot_tables_wait_for_the_results() {
+    use serde_json::json;
+    let late = |test: &str| json!([[{ "formula": format!("IF({test}>5,\"big\",\"small\")") }, 1, 1], ["small", 2, 1]]);
+    let first = json!({ "name": "First", "tables": [{ "name": "Sub", "at": "H1", "columns": ["K", "V"],
+            "rows": [["a", 1], ["b", 9]], "filter": { "K": { "only": ["a"] } } }],
+        "pivots": [{ "name": "First", "source": "Sub", "rows": ["K"], "values": [{ "field": "V", "name": "Sum V" }] }] });
+    let asked = "GETPIVOTDATA(\"Sum V\",First!A1)";
+    for (test, only, want) in [
+        (asked, json!(["big", "small"]), Ok("3")),
+        (asked, json!(["big"]), Ok("1")),
+        // Filters hide rows, and the subtotal with them.
+        ("SUBTOTAL(109,First!I2:I3)", json!(["small"]), Ok("3")),
+        (
+            "SUBTOTAL(109,First!I2:I3)",
+            json!(["big"]),
+            Err("nothing like"),
+        ),
+    ] {
+        let mut doc = filtered_pivot(late(test), only.clone());
+        doc["sheets"]
+            .as_array_mut()
+            .expect("sheets")
+            .push(first.clone());
+        match (total(&doc), want) {
+            (Ok(got), Ok(want)) => assert_eq!(got, want, "{test} {only}"),
+            (Err(got), Err(want)) => assert!(got.contains(want), "{got}"),
+            (got, _) => panic!("{test} {only}: {got:?}"),
+        }
+    }
+}
+
+/// Where the filters leave nothing there are no lines, and no list of them.
+#[test]
+fn pivot_tables_with_nothing_left() {
+    use serde_json::json;
+    for layout in ["compact", "outline", "tabular"] {
+        for totals in [true, false] {
+            let mut doc = pivot_doc();
+            let p = &mut doc["sheets"][0]["pivots"][0];
+            p["rows"] = json!(["Region"]);
+            p["columns"] = json!(["Year"]);
+            p["filters"] = json!([]);
+            p["layout"] = json!(layout);
+            p["row_totals"] = json!(totals);
+            p["column_totals"] = json!(totals);
+            p["filter"] = json!({ "Region": { "only": ["South"] }, "Year": { "only": [2025] } });
+            doc["sheets"][1] = json!({ "name": "S" });
+            doc["sheets"][0]["pivots"][1]["filter"] = json!({});
+            let file = heseb::render(&doc.to_string(), &heseb::Limits::default())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let xml = &parts(&file.xlsx)["xl/pivotTables/pivotTable1.xml"];
+            assert!(!xml.contains("Items count=\"0\""), "{xml}");
+            assert_eq!(xml.contains("<rowItems "), totals, "{xml}");
+        }
+    }
+}

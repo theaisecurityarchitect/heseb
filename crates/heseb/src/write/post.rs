@@ -684,16 +684,29 @@ fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
             continue;
         }
         let usual = "<items count=\"1\"><item t=\"default\"/></items>";
-        let (before, after) = part.split_once(usual).ok_or_else(lost)?;
+        let hidden = labels.iter().any(|l| l.hidden);
+        let (before, after, close) = match part.split_once(usual) {
+            Some((before, after)) => (before.to_owned(), after, ""),
+            // A field that stands nowhere but has a slicer.
+            None => {
+                let (before, after) = part.split_once("/>").ok_or_else(lost)?;
+                (format!("{before}>"), after, "</pivotField>")
+            }
+        };
+        if hidden && before.contains("axis=\"axisPage\"") {
+            out.push_str("multipleItemSelectionAllowed=\"1\" ");
+        }
         if all_dates(labels) {
             out.push_str("numFmtId=\"14\" ");
         }
-        out.push_str(before);
+        out.push_str(&before);
         out.push_str(&format!("<items count=\"{}\">", labels.len() + 1));
         for l in labels {
-            out.push_str(&format!("<item x=\"{}\"/>", l.found));
+            let hidden = if l.hidden { "h=\"1\" " } else { "" };
+            out.push_str(&format!("<item {hidden}x=\"{}\"/>", l.found));
         }
         out.push_str("<item t=\"default\"/></items>");
+        out.push_str(close);
         out.push_str(after);
     }
     xml = out;
@@ -718,7 +731,13 @@ fn pivot(p: &PlanPivot, body: Range, xml: &str) -> Result<String, String> {
                     end..end
                 }
             };
-            xml.replace_range(place, &pivot_lines(name, lines, values));
+            // A list has at least one line; where nothing is left, there is
+            // no list.
+            let list = match lines.is_empty() {
+                true => String::new(),
+                false => pivot_lines(name, lines, values),
+            };
+            xml.replace_range(place, &list);
         }
     }
     Ok(xml)
@@ -971,11 +990,9 @@ pub(super) fn finish(
         .sheets
         .iter()
         .any(|s| !s.shapes.is_empty() || !s.slicers.is_empty());
-    let pivots = plan
-        .sheets
-        .iter()
-        .flat_map(|s| &s.pivots)
-        .any(|p| p.body.is_some());
+    let own_name = |i: usize, p: &PlanPivot| p.name != format!("PivotTable{}", i + 1);
+    let mut all = plan.sheets.iter().flat_map(|s| &s.pivots).enumerate();
+    let pivots = all.any(|(i, p)| p.body.is_some() || own_name(i, p));
     let comments = super::comments::any(plan);
     let marks = plan.sheets.iter().any(has_marks);
     let more = plan.theme.is_set() || splits || tables || charts || shapes;
@@ -1032,6 +1049,17 @@ pub(super) fn finish(
     }
     let mut sources: BTreeMap<String, BTreeMap<usize, &[PivotLabel]>> = BTreeMap::new();
     for (i, p) in plan.sheets.iter().flat_map(|s| &s.pivots).enumerate() {
+        if own_name(i, p) {
+            let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
+            let name = crate::edit::patch::coded(&p.name);
+            let set = [("name", name.as_ref())];
+            let xml = pkg.read_text(&part)?;
+            let xml = crate::edit::patch::set_attributes(&xml, 0, "pivotTableDefinition", &set)
+                .ok()
+                .flatten()
+                .ok_or("a pivot table was written in an unknown form")?;
+            pkg.write(&part, xml.into_bytes());
+        }
         if let Some(body) = p.body {
             let part = format!("xl/pivotTables/pivotTable{}.xml", i + 1);
             let xml = pivot(p, body, &pkg.read_text(&part)?)?;

@@ -2,6 +2,7 @@
 //! `GETPIVOTDATA`, which asks for one of them.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use super::{ALL, FuncDef, MANY, func, open_question};
 use crate::addr::CellRef;
@@ -26,9 +27,13 @@ pub struct PivotInfo {
     pub rows: Vec<usize>,
     /// The fields across the top.
     pub columns: Vec<usize>,
+    /// The fields above the table that filter it.
+    pub above: Vec<usize>,
     /// What is summed up: the place of the field, the heading in lower case
     /// and how.
     pub values: Vec<(usize, String, PivotFunction)>,
+    /// The fields by which the table is filtered, and the labels that count.
+    pub chosen: Vec<(usize, HashSet<Label>)>,
     /// Whether the total of all rows is shown, at the end of each column.
     pub all_rows: bool,
     /// Whether the total of all columns is shown, at the end of each row.
@@ -220,6 +225,9 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
         if asked.iter().any(|x| x.0 == f) || matches!(item, Label::Blank) {
             return Err(open_question("for these fields of a pivot table"));
         }
+        if p.above.contains(&f) && p.chosen.iter().any(|c| c.0 == f) {
+            return Err(open_question("for a field that filters a pivot table"));
+        }
         if !p.rows.contains(&f) && !p.columns.contains(&f) {
             return Err(ErrKind::Ref.into());
         }
@@ -240,13 +248,22 @@ fn get(cx: &mut Cx, a: &[Value]) -> R<Value> {
     // ----- the number -----
     let source = cx.long(&Value::Ref(p.source))?;
     cx.eng
-        .tick(source.rows as u64 * (asked.len() as u64 + 1) * 4)?;
+        .tick(source.rows as u64 * (asked.len() + p.chosen.len() + 1) as u64 * 4)?;
     let mut tally = Tally::NEW;
     // Whether the groups down the side and across the top are there.
     let (mut down, mut across, mut both) = (false, false, false);
     let mut alike = false;
     for r in 1..source.rows {
         let mut long = 0;
+        let counts = p.chosen.iter().all(|(f, labels)| {
+            let v = source.get(r, *f);
+            long += length(v);
+            labels.contains(&Label::of(v))
+        });
+        if !counts {
+            cx.eng.tick(long)?;
+            continue;
+        }
         let mut fits = |list: &[usize], alike: &mut bool| {
             asked
                 .iter()

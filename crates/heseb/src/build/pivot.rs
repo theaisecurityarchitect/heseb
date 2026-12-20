@@ -5,10 +5,11 @@
 //! it can before: the fields exist, and the place the table will need is
 //! free.
 
+use super::pivot_fill::Label;
 use super::*;
 use crate::formula::functions::pivot::PivotInfo;
 use crate::formula::value::AreaRef;
-use crate::model::{Pivot, PivotFunction, PivotLayout};
+use crate::model::{FilterColumn, Pivot, PivotFunction, PivotLayout};
 
 /// A field a pivot table sums up.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,7 +27,7 @@ pub struct PlanPivotValue {
 /// A checked pivot table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanPivot {
-    /// The name Excel gives it: PivotTable1, PivotTable2 and so on.
+    /// The name: its own, or PivotTable1, PivotTable2 and so on.
     pub name: String,
     /// The cell of its top left corner.
     pub at: CellRef,
@@ -40,6 +41,11 @@ pub struct PlanPivot {
     pub columns: Vec<String>,
     /// The fields that filter the whole table.
     pub filters: Vec<String>,
+    /// The fields, as places in `fields`, by which it is filtered, and the
+    /// labels that count.
+    pub chosen: Vec<(usize, HashSet<Label>)>,
+    /// The fields, as places in `fields`, that slicers filter it by.
+    pub slicers: Vec<usize>,
     /// The fields summed up.
     pub values: Vec<PlanPivotValue>,
     /// The look: the tone (`Light`, `Medium`, `Dark`) and its number;
@@ -81,6 +87,8 @@ pub struct PivotLabel {
     pub date: bool,
     /// Its place among the labels in the order of the source.
     pub found: u32,
+    /// Whether the filter of the field leaves it out.
+    pub hidden: bool,
 }
 
 /// What a line of a pivot table is.
@@ -163,7 +171,14 @@ impl Builder<'_> {
         found
     }
 
-    fn pivot(&mut self, si: usize, p: &Pivot, path: &str, number: usize) -> Option<PlanPivot> {
+    fn pivot(
+        &mut self,
+        si: usize,
+        p: &Pivot,
+        path: &str,
+        number: usize,
+        asked: &Asked,
+    ) -> Option<(PlanPivot, Vec<Missing>)> {
         let at = self.origin(p.at.as_deref(), &format!("{path}/at"))?;
         let sp = format!("{path}/source");
         let source = self.area(&p.source, si, &sp, true)?;
@@ -184,14 +199,13 @@ impl Builder<'_> {
         let mut headers: HashMap<String, usize> = HashMap::with_capacity(fields.capacity());
         for col in r.c1..=r.c2 {
             let text = self.shown(source.sheet, r.r1, col);
-            let text = text.trim().to_owned();
             let place = format!(
                 "{}!{}{}",
                 self.sheets[source.sheet].name,
                 col_name(col),
                 r.r1 + 1
             );
-            if text.is_empty() {
+            if text.trim().is_empty() {
                 let other = self.wb.sheets[source.sheet].pivots.iter().any(|o| {
                     let at =
                         o.at.as_deref()
@@ -215,7 +229,10 @@ impl Builder<'_> {
                 );
                 return None;
             }
-            if headers.insert(text.to_lowercase(), fields.len()).is_some() {
+            if headers
+                .insert(text.trim().to_lowercase(), fields.len())
+                .is_some()
+            {
                 self.err(
                     &sp,
                     format!("two columns of the source are headed \"{text}\""),
@@ -393,7 +410,38 @@ impl Builder<'_> {
             None => None,
         };
         // Excel numbers pivot tables in the order they are written.
-        let name = format!("PivotTable{number}");
+        let name = match &p.name {
+            None => format!("PivotTable{number}"),
+            Some(n) => {
+                let np = format!("{path}/name");
+                let n = self.clean(n, &np)?.trim().to_owned();
+                if n.is_empty() || utf16_len(&n) > 255 || n.contains(['\n', '\t']) {
+                    self.err(&np, "a name has 1 to 255 characters on one line", None);
+                    ok = false;
+                }
+                n
+            }
+        };
+        let asked = asked.get(&name_key(&name)).into_iter().flatten();
+        let slicers: BTreeSet<usize> = asked.filter_map(|c| headers.get(c).copied()).collect();
+        let mut filtered: Vec<(usize, &FilterColumn, String)> = Vec::new();
+        for (name, rule) in &p.filter {
+            let fp = format!("{path}/filter/{}", crate::decode::segment(name));
+            let Some(f) = self.pivot_field(name, &fields, &headers, &fp) else {
+                ok = false;
+                continue;
+            };
+            let problem = if filtered.iter().any(|x| x.0 == f) {
+                "this field is filtered already"
+            } else if !used.contains_key(&f) && !slicers.contains(&f) {
+                "only a field in \"rows\", \"columns\" or \"filters\", or one with a slicer, can be filtered"
+            } else {
+                filtered.push((f, rule, fp));
+                continue;
+            };
+            self.err(&fp, problem, None);
+            ok = false;
+        }
         if !ok {
             return None;
         }
@@ -402,12 +450,14 @@ impl Builder<'_> {
         // source say how many lines and columns there are at the most.
         let last = r.r2.min(self.filled_rows(source.sheet) - 1);
         let data_rows = u64::from(last).saturating_sub(u64::from(r.r1));
-        let keyed = (placed[0].len() + placed[1].len()) as u64;
+        let keyed = (placed[0].len() + placed[1].len() + filtered.len()) as u64;
         if !self.spend_rows(data_rows.saturating_mul(keyed.max(1)), &sp) {
             return None;
         }
         // Many pivot tables may read the same long texts.
-        let read = self.label_bytes(&source, placed[0].iter().chain(&placed[1]).copied(), last);
+        let read = placed[0].iter().chain(&placed[1]).copied();
+        let read = read.chain(filtered.iter().map(|x| x.0));
+        let read = self.label_bytes(&source, read, last);
         self.pivot_text = self.pivot_text.saturating_add(read);
         if self.pivot_text > self.limits.text_bytes {
             self.err(
@@ -420,6 +470,13 @@ impl Builder<'_> {
             );
             return None;
         }
+        let mut chosen = Vec::new();
+        let mut missing = Vec::new();
+        for (f, rule, fp) in filtered {
+            let choice = self.pivot_choice(&source, (f, &fields[f]), rule, last, &fp)?;
+            chosen.push((f, choice.labels));
+            missing.extend(choice.missing);
+        }
         let mut pivot = PlanPivot {
             name,
             at,
@@ -428,6 +485,8 @@ impl Builder<'_> {
             rows: placed[0].iter().map(|&f| fields[f].clone()).collect(),
             columns: placed[1].iter().map(|&f| fields[f].clone()).collect(),
             filters: placed[2].iter().map(|&f| fields[f].clone()).collect(),
+            chosen,
+            slicers: slicers.into_iter().collect(),
             values,
             style,
             layout: p.layout,
@@ -443,9 +502,152 @@ impl Builder<'_> {
             shape: None,
         };
         pivot.room = self.pivot_room(&pivot, [&placed[0], &placed[1]], last);
-        Some(pivot)
+        Some((pivot, missing))
+    }
+
+    /// The labels of a field that a filter lets through.
+    fn pivot_choice(
+        &mut self,
+        source: &ChartRange,
+        (field, name): (usize, &str),
+        rule: &FilterColumn,
+        last: u32,
+        path: &str,
+    ) -> Option<Choice> {
+        let others = rule.when.is_some() || rule.value.is_some();
+        let Some(only) = rule
+            .only
+            .as_ref()
+            .filter(|_| !others && rule.min.is_none() && rule.max.is_none())
+        else {
+            self.err(
+                path,
+                "a field of a pivot table is filtered by the labels to show",
+                Some("such as { \"only\": [\"East\", \"West\"] }".into()),
+            );
+            return None;
+        };
+        if only.is_empty() || only.len() > filter::MAX_LIST {
+            self.err(
+                &format!("{path}/only"),
+                format!("\"only\" lists from 1 to {} values", filter::MAX_LIST),
+                None,
+            );
+            return None;
+        }
+        // The labels there are, and what their cells show.
+        let col = source.range.c1 + field as u32;
+        let mut labels: HashSet<Label> = HashSet::new();
+        let mut shown: BTreeMap<String, Vec<Label>> = BTreeMap::new();
+        // The numbers as far as Excel shows them: 0.1+0.2 is 0.3.
+        let digits = |n: f64| format!("{n:.14e}");
+        let mut numbers: HashMap<String, Vec<Label>> = HashMap::new();
+        for row in source.range.r1 + 1..=last {
+            let Some(label) = self.label(source.sheet, row, col) else {
+                continue;
+            };
+            let text = self.shown(source.sheet, row, col).trim().to_lowercase();
+            if label == Label::Blank {
+                labels.insert(label);
+                continue;
+            }
+            let new = labels.insert(label.clone());
+            if let (true, Label::Number(n)) = (new, &label) {
+                let all = numbers.entry(digits(f64::from_bits(*n))).or_default();
+                all.push(label.clone());
+            }
+            // One number may be shown in several ways. A few are enough to
+            // find it by.
+            let all = shown.entry(text).or_default();
+            if new || (all.len() < 10 && !all.contains(&label)) {
+                all.push(label);
+            }
+        }
+        if source.range.r2 > last {
+            labels.insert(Label::Blank);
+        }
+        let mut choice = Choice::default();
+        let mut done: HashSet<String> = HashSet::new();
+        for (i, v) in only.iter().enumerate() {
+            if !done.insert(v.to_string()) {
+                continue;
+            }
+            let vp = format!("{path}/only/{i}");
+            let mut found: Vec<Label> = match v {
+                Json::Null => vec![Label::Blank],
+                Json::String(s) if s.is_empty() => vec![Label::Blank],
+                Json::String(s) => {
+                    let s = self.clean(s, &vp)?;
+                    let exact = Label::of(&Value::text(&s));
+                    let there = labels.contains(&exact);
+                    let key = s.trim().to_lowercase();
+                    match shown.get(&key) {
+                        // Where the very text is a label, one with other
+                        // spaces around it is another.
+                        Some(all) if done.insert(format!("{there} {key}")) => {
+                            let mut all = all.clone();
+                            all.retain(|l| !there || !matches!(l, Label::Text(_)));
+                            all.push(exact);
+                            all
+                        }
+                        _ if key.is_empty() && !there => vec![Label::Blank],
+                        _ => vec![exact],
+                    }
+                }
+                Json::Bool(b) => vec![Label::Bool(*b)],
+                _ => match self.filter_value(v, &vp)? {
+                    FilterValue::Number(n) => {
+                        let exact = Label::of(&Value::Num(n));
+                        match numbers.get(&digits(n)) {
+                            Some(all) if !labels.contains(&exact) => all.clone(),
+                            _ => vec![exact],
+                        }
+                    }
+                    FilterValue::Text(_) => return None,
+                },
+            };
+            let known = found.iter().any(|l| labels.contains(l))
+                || v.as_str()
+                    .is_some_and(|s| shown.contains_key(&s.trim().to_lowercase()));
+            if !known && choice.missing.is_none() {
+                let names: Vec<&str> = shown.keys().map(String::as_str).take(1000).collect();
+                let hint = v.as_str().and_then(|s| suggest(s, &names));
+                let list = names.iter().take(10).copied().collect::<Vec<_>>();
+                let hint = hint.unwrap_or_else(|| format!("it holds {}", list.join(", ")));
+                let what = if found == [Label::Blank] {
+                    "no empty cell".to_owned()
+                } else {
+                    format!("nothing like {v}")
+                };
+                let message = format!("the column \"{name}\" holds {what}");
+                choice.missing = Some((vp, message, hint));
+            }
+            // What is missing now may be there once everything is
+            // calculated.
+            choice.labels.extend(found.drain(..));
+        }
+        Some(choice)
     }
 }
+
+/// What a filter of a field of a pivot table lets through.
+#[derive(Default)]
+struct Choice {
+    labels: HashSet<Label>,
+    /// The first label that is not there: its path, what is wrong and a
+    /// hint.
+    missing: Option<Missing>,
+}
+
+pub(super) type Missing = (String, String, String);
+
+/// A name of a pivot table, alike for all that mean the same.
+pub(super) fn name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// The columns slicers ask for, by the names of the pivot tables.
+type Asked = HashMap<String, BTreeSet<String>>;
 
 /// What the function `GETPIVOTDATA` has to know of a pivot table.
 fn pivot_info(si: usize, p: &PlanPivot) -> PivotInfo {
@@ -462,7 +664,8 @@ fn pivot_info(si: usize, p: &PlanPivot) -> PivotInfo {
             sheet: p.source.sheet as u32,
             range: p.source.range,
         },
-        fields: p.fields.iter().map(|f| f.to_lowercase()).collect(),
+        fields: p.fields.iter().map(|f| f.trim().to_lowercase()).collect(),
+        above: places(&p.filters),
         rows: places(&p.rows),
         columns: places(&p.columns),
         values: p
@@ -473,6 +676,7 @@ fn pivot_info(si: usize, p: &PlanPivot) -> PivotInfo {
                 Some((place(&v.field)?, name.trim().to_lowercase(), v.function))
             })
             .collect(),
+        chosen: p.chosen.clone(),
         all_rows: p.column_totals,
         all_columns: p.row_totals,
     }
@@ -539,6 +743,15 @@ impl Builder<'_> {
         self.pivots = 0;
         self.pivot_text = 0;
         let mut all: Vec<Planned> = Vec::new();
+        let mut asked = Asked::new();
+        let mut lacking = Vec::new();
+        for s in wb.sheets.iter().flat_map(|s| &s.slicers) {
+            // A slicer with more names is refused later.
+            for name in s.pivot.0.iter().take(self.limits.pivots) {
+                let columns = asked.entry(name_key(name)).or_default();
+                columns.insert(s.column.trim().to_lowercase());
+            }
+        }
         'sheets: for (si, s) in wb.sheets.iter().enumerate() {
             let mut here = Vec::new();
             for (i, p) in s.pivots.iter().enumerate() {
@@ -553,7 +766,8 @@ impl Builder<'_> {
                     break 'sheets;
                 }
                 let number = self.pivots;
-                if let Some(pivot) = self.pivot(si, p, &path, number) {
+                if let Some((pivot, missing)) = self.pivot(si, p, &path, number, &asked) {
+                    lacking.extend(missing);
                     here.push((i, pivot));
                 }
             }
@@ -563,8 +777,16 @@ impl Builder<'_> {
         // None may sum up what another shows.
         let mut rooms: Vec<(u32, Range)> = Vec::new();
         let mut names: Vec<String> = Vec::new();
+        let mut keys: HashSet<String> = HashSet::new();
         for (si, here) in all.iter().enumerate() {
-            for (_, p) in here {
+            for (i, p) in here {
+                if !keys.insert(name_key(&p.name)) {
+                    self.err(
+                        &format!("/sheets/{si}/pivots/{i}/name"),
+                        format!("two pivot tables are named \"{}\"", p.name),
+                        Some("those without a name are PivotTable1, PivotTable2 and so on".into()),
+                    );
+                }
                 rooms.push((si as u32, p.room));
                 names.push(p.name.clone());
             }
@@ -591,14 +813,41 @@ impl Builder<'_> {
             .flat_map(|(si, here)| here.iter().map(move |(_, p)| pivot_info(si, p)));
         self.eng.pivots = Some(infos.collect());
         self.planned = Some(all);
+        self.pivot_lacks = lacking;
         if !rooms.is_empty() && self.cx.count() == 0 {
             self.forget_pivot_readers(&rooms);
+        }
+    }
+
+    /// Checks the pivot tables, and calculates again as long as what their
+    /// filters let through changes with the results.
+    pub(super) fn settle_pivots(&mut self) {
+        let choices = |b: &Self| -> Vec<Vec<(usize, HashSet<Label>)>> {
+            let all = b.planned.iter().flatten().flatten();
+            all.map(|(_, p)| p.chosen.clone()).collect()
+        };
+        for _ in 0..4 {
+            let before = choices(self);
+            self.plan_pivots();
+            if self.cx.count() > 0 || !self.eng.asks_pivots() || choices(self) == before {
+                return;
+            }
+            self.eng.recalculate();
+        }
+        // They go round in a circle, or too deep.
+        self.plan_pivots();
+        if self.cx.count() == 0 {
+            self.eng.pivots = None;
+            self.eng.recalculate();
         }
     }
 
     pub(super) fn sheet_pivots(&mut self, si: usize) {
         if self.planned.is_none() {
             self.plan_pivots();
+        }
+        for (path, what, hint) in std::mem::take(&mut self.pivot_lacks) {
+            self.err(&path, what, Some(hint));
         }
         let here = self
             .planned
@@ -674,7 +923,17 @@ impl Builder<'_> {
         for si in 0..self.sheets.len() {
             for i in 0..self.sheets[si].pivots.len() {
                 let mut p = self.sheets[si].pivots[i].clone();
+                let filtered = !p.chosen.is_empty() || !p.slicers.is_empty();
                 if let Err(why) = self.fill_pivot(si, &mut p) {
+                    if filtered {
+                        // The file has to say what the labels are.
+                        self.err(
+                            &format!("/sheets/{si}/pivots/{i}"),
+                            format!("a pivot table with a filter or a slicer has to be worked out here: {why}"),
+                            None,
+                        );
+                        return;
+                    }
                     self.warn(
                         &format!("/sheets/{si}/pivots/{i}"),
                         format!("the pivot table is empty until Excel opens the file: {why}"),

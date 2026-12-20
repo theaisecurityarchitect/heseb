@@ -91,7 +91,7 @@ struct Seen {
 }
 
 /// The most entries of an "only" list.
-const MAX_LIST: usize = 10_000;
+pub(super) const MAX_LIST: usize = 10_000;
 
 fn compare(op: FilterOp, value: &FilterValue, cell: &Seen) -> bool {
     match value {
@@ -219,7 +219,7 @@ impl Builder<'_> {
     }
 
     /// A number, a text or a date of a condition.
-    fn filter_value(&mut self, v: &Json, path: &str) -> Option<FilterValue> {
+    pub(super) fn filter_value(&mut self, v: &Json, path: &str) -> Option<FilterValue> {
         match v {
             Json::Number(n) => match n.as_f64() {
                 Some(f) if f.is_finite() => Some(FilterValue::Number(f)),

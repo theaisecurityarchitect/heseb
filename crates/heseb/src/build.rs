@@ -5,7 +5,7 @@
 //! looked up or worked out again: styles are resolved, references are
 //! checked, formulas carry their results.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,7 @@ pub use extras::{
 };
 pub use filter::{FilterOp, FilterRule, FilterValue, PlanFilter};
 pub use pivot::{PivotLabel, PivotLine, PivotLineKind, PivotShape, PlanPivot, PlanPivotValue};
-pub use slicers::PlanSlicer;
+pub use slicers::{PlanSlicer, SlicerOf};
 
 /// The bounds a workbook has to stay within.
 #[derive(Debug, Clone)]
@@ -600,6 +600,8 @@ struct Builder<'a> {
     taken_names: HashSet<String>,
     /// The names of slicers, in small letters.
     taken_slicers: HashSet<String>,
+    /// What slicers remember, by the sheet of their table and what they filter.
+    slicer_caches: HashMap<(usize, SlicerOf), String>,
     tables: usize,
     charts: usize,
     drawings: usize,
@@ -613,6 +615,8 @@ struct Builder<'a> {
     planned: Option<Vec<Vec<(usize, PlanPivot)>>>,
     /// The formulas that read a pivot table.
     pivot_readers: HashSet<u32>,
+    /// The labels filters of pivot tables ask for in vain.
+    pivot_lacks: Vec<pivot::Missing>,
     pivots: usize,
     files: &'a crate::files::Files,
     /// Pictures without what does not belong to their pixels, by name.
@@ -672,6 +676,7 @@ pub fn build(
         names: Vec::new(),
         taken_names: HashSet::new(),
         taken_slicers: HashSet::new(),
+        slicer_caches: HashMap::new(),
         tables: 0,
         charts: 0,
         drawings: 0,
@@ -681,6 +686,7 @@ pub fn build(
         pivot_work: 0,
         planned: None,
         pivot_readers: HashSet::new(),
+        pivot_lacks: Vec::new(),
         pivots: 0,
         files,
         bare: HashMap::new(),
@@ -1809,6 +1815,7 @@ impl Builder<'_> {
             self.sheet_slicers(si);
             self.sheet_pivots(si);
         }
+        self.pivot_slicers();
         self.fill_pivots();
         self.all_comments();
         for si in 0..wb.sheets.len() {
@@ -3423,7 +3430,7 @@ impl Builder<'_> {
             self.eng.recalculate();
             // A pivot table may count what asks it.
             self.report_circles();
-            self.plan_pivots();
+            self.settle_pivots();
         }
 
         // Filters hide rows by what the cells give. Subtotals leave hidden
@@ -3447,7 +3454,7 @@ impl Builder<'_> {
                 }
                 // What the pivot tables sum up may have changed.
                 if self.pivots > 0 {
-                    self.plan_pivots();
+                    self.settle_pivots();
                 }
             }
         }

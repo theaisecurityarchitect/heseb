@@ -1084,6 +1084,8 @@ impl Decode for PivotValueSpec {
 object! {
     /// A pivot table: a summary of a table or a range that people can rearrange in Excel.
     pub struct Pivot {
+        /// The name, by which slicers call it. By default PivotTable1, PivotTable2 and so on.
+        pub name: Option<String>,
         /// The table or the range it sums up, with its header row: "Sales" or "Data!A1:D200".
         pub source: String,
         /// The cell of its top left corner. By default A1.
@@ -1094,6 +1096,8 @@ object! {
         pub columns: Vec<String>,
         /// The fields that filter the whole table, shown above it.
         pub filters: Vec<String>,
+        /// The labels that count, by field, such as { "Region": { "only": ["East"] } }. The field stands in the table or has a slicer.
+        pub filter: BTreeMap<String, FilterColumn>,
         /// The fields summed up: headers, or objects with "field", "function", "name" and "format".
         pub values: Vec<PivotValueSpec>,
         /// The look: "light1" to "light28", "medium1" to "medium28", "dark1" to "dark28", or "none".
@@ -1335,10 +1339,12 @@ impl Decode for SlicerTitle {
 }
 
 object! {
-    /// A slicer: buttons that filter a table by one of its columns. Excel 2013 and newer show it.
+    /// A slicer: buttons that filter a table or pivot tables by one of their columns. Give "table", or "pivot". Excel 2013 and newer show it.
     pub struct Slicer {
         /// The name of a table of the same sheet.
-        pub table: String,
+        pub table: Option<String>,
+        /// The name of a pivot table of any sheet, or of several with the same source, which it filters together.
+        pub pivot: OneOrMany<String>,
         /// The name of the column.
         pub column: String,
         /// The cell its top left corner stands in. By default A1.
@@ -1358,7 +1364,7 @@ object! {
         /// A description for people who cannot see it.
         pub alt: Option<String>,
     }
-    required(table, column)
+    required(column)
 }
 
 /// Whether and how a sheet is hidden.
@@ -1418,7 +1424,7 @@ object! {
         pub text_boxes: Vec<TextBox>,
         /// Shapes and lines that float above the cells.
         pub shapes: Vec<Shape>,
-        /// Slicers: buttons that filter the tables of this sheet.
+        /// Slicers: buttons that filter the tables of this sheet, or pivot tables of any.
         pub slicers: Vec<Slicer>,
         /// Pivot tables.
         pub pivots: Vec<Pivot>,
