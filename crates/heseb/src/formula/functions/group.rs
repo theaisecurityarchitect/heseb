@@ -5,11 +5,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::shape::{lambda, sort_cmp};
+use super::shape::{lambda, sort_cmp, sort_for};
 use super::{FuncDef, func_a, open_question};
 use crate::formula::ast::{ErrKind, Expr};
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_bool};
+use crate::formula::order;
 use crate::formula::value::{Array, Lambda, Value, sort_cost};
 
 /// Whether an optional argument says nothing.
@@ -154,6 +155,7 @@ fn groups(cx: &Cx, keys: &Array, rows: &[usize], order: &Order, flat: bool) -> R
     for c in 0..keys.cols {
         cx.eng
             .tick(sort_cost(rows.iter().map(|r| keys.get(*r, c))))?;
+        order::check_list(rows.iter().map(|r| keys.get(*r, c)));
         let blank = |v: &Value| matches!(v, Value::Text(t) if t.is_empty());
         let has = |f: &dyn Fn(&Value) -> bool| rows.iter().any(|r| f(keys.get(*r, c)));
         if has(&blank) && has(&|v| matches!(v, Value::Empty)) {
@@ -168,7 +170,7 @@ fn groups(cx: &Cx, keys: &Array, rows: &[usize], order: &Order, flat: bool) -> R
         (0..keys.cols)
             .map(|c| {
                 let (a, b) = (keys.get(a, c), keys.get(b, c));
-                let o = sort_cmp(a, b);
+                let o = sort_for(a, b);
                 // Empty cells stay last.
                 let empty = matches!(a, Value::Empty) || matches!(b, Value::Empty);
                 if !flat && down(c) && !empty {
@@ -216,7 +218,7 @@ fn groups(cx: &Cx, keys: &Array, rows: &[usize], order: &Order, flat: bool) -> R
                 .columns
                 .iter()
                 .map(|(c, down)| {
-                    let o = sort_cmp(&a.labels[*c], &b.labels[*c]);
+                    let o = sort_for(&a.labels[*c], &b.labels[*c]);
                     if *down { o.reverse() } else { o }
                 })
                 .find(|o| *o != Ordering::Equal)
@@ -528,7 +530,7 @@ impl Data<'_> {
         }
         cx.eng.tick(sort_cost(out.iter().map(|g| &g.1)))?;
         out.sort_by(|a, b| {
-            let o = sort_cmp(&a.1, &b.1);
+            let o = sort_for(&a.1, &b.1);
             if by.1 { o.reverse() } else { o }
         });
         Ok(out.into_iter().map(|g| g.0).collect())

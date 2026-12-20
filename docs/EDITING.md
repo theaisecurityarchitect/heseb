@@ -184,6 +184,18 @@ same content. A formula is moved along the range as when it is
 filled down or across: `{ "F3:F5": { "formula": "=B3*2" } }` puts `=B4*2`
 into `F4`.
 
+#### Columns of tables
+
+A new text for a header of a table, given under `cells` or by a placeholder in
+it, gives the column that name. Everything that names the column follows:
+formulas such as `=SUM(Sales[Amount])`, names, rules, the pivot tables over the
+table and the slicers. This is done last, so everything else in the same
+instructions calls the column as the file does. Texts that name it, as in
+`INDIRECT("Sales[Amount]")` or `GETPIVOTDATA`, stay as they are, with a warning.
+Columns may swap their names. A column that a pivot table calculates with in a
+field of its own is refused, and so are formulas Heseb cannot read that name the
+table.
+
 ### `names`: content by name
 
 `{ "TaxRate": 0.07 }` sets the cell the defined name `TaxRate` stands for.
@@ -577,8 +589,8 @@ all of them, whether `fill` is given or not.
   `/fill/Offer/buttons`, `/fill/names/Greeting`, `/fill/sheets` or
   `/fill/properties`. Nothing is written then.
 - A header or footer holds 255 characters with its codes.
-- The header of a column of a table cannot be a placeholder, as Heseb does not
-  rename columns.
+- A placeholder in the header of a table gives the column its name, and all that
+  names the column follows, see [Columns](#columns-of-tables).
 
 ## Repeating rows over data
 
@@ -632,7 +644,7 @@ entry from 0, such as `/rows/Offer/0/B5/17`.
 - A cell inside merged cells that is not their first cell.
 - Some but not all cells of an array formula that fills several cells.
 - A cell of a data table (what-if analysis).
-- A new text for the header of a column of a table.
+- A header of a table that is empty, a formula or the name of another column.
 - A new formula whose result fills several cells. Where Heseb cannot
   calculate the formula and so cannot tell, it is written to fill one cell,
   with a warning.

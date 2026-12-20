@@ -8,8 +8,9 @@ use std::sync::Arc;
 use super::ast::{AreaKind, BinOp, ErrKind, Expr, Ref, SheetRef, TableItem, TableRef, UnOp};
 use super::engine::{Engine, MAX_ARRAY_CELLS, MAX_HELD, R, Stop};
 use super::functions::{self, Kind};
+use super::order::Asked;
 use super::value::{
-    AreaRef, Array, Lambda, MAX_FUNCTIONS, Places, Value, compare_counted, general, length,
+    AreaRef, Array, Lambda, MAX_FUNCTIONS, Places, Value, compare_for, general, length,
     parse_number, whole,
 };
 use crate::addr::{CellRef, Range};
@@ -1504,7 +1505,7 @@ impl<'e> Cx<'e> {
             if k.is_err() {
                 return Ok(k);
             }
-            let (order, cost) = compare_counted(&v, &k);
+            let (order, cost) = compare_for(&v, &k, Asked::Same);
             self.eng.tick(cost)?;
             if order == Ordering::Equal && same_kind(&v, &k) {
                 return self.eval(&rest[i + 1]);
@@ -2583,7 +2584,11 @@ fn scalar_binary(op: BinOp, a: &Value, b: &Value) -> (Value, u64) {
             (Err(e), _) | (_, Err(e)) => Value::Err(e),
         },
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-            let (o, cost) = compare_counted(a, b);
+            let asked = match op {
+                BinOp::Eq | BinOp::Ne => Asked::Same,
+                _ => Asked::First,
+            };
+            let (o, cost) = compare_for(a, b, asked);
             let holds = match op {
                 BinOp::Eq => o == Ordering::Equal,
                 BinOp::Ne => o != Ordering::Equal,
@@ -2641,7 +2646,7 @@ fn switched(cx: &mut Cx, one: &[Value]) -> R<Value> {
         if pair[0].is_err() {
             return Ok(pair[0].clone());
         }
-        let (order, cost) = compare_counted(v, &pair[0]);
+        let (order, cost) = compare_for(v, &pair[0], Asked::Same);
         cx.eng.tick(cost)?;
         if order == Ordering::Equal && same_kind(v, &pair[0]) {
             return Ok(zero_if_empty(pair[1].clone()));

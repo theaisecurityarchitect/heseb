@@ -718,21 +718,6 @@ fn hidden_rows_count_in_subtotals_as_in_the_file() {
 }
 
 #[test]
-fn headers_of_tables_are_not_renamed() {
-    let file = example("invoices");
-    let book = Book::open(&file, &ReadLimits::default()).expect("a workbook");
-    let t = &book.tables[0];
-    let at = heseb::addr::CellRef::new(t.range.r1, t.range.c1);
-    let json = |v: &str| {
-        serde_json::json!({ "heseb": 1, "cells": { &book.sheets[t.sheet].name: { at.to_string(): v } } })
-            .to_string()
-    };
-    let got = problems(&file, &json("Other"));
-    assert!(got.contains("header of a column"), "{got}");
-    change(&file, &json(&t.columns[0]));
-}
-
-#[test]
 fn formulas_that_ask_for_the_time_keep_their_results() {
     // The state of an invoice depends on TODAY(), and each stands in a
     // table whose rows read only themselves.

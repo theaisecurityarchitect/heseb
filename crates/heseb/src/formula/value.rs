@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::ast::{ErrKind, Expr};
+use super::order::Asked;
 use super::written::{self, Written};
 use crate::addr::Range;
 
@@ -310,7 +311,7 @@ pub fn num_cmp(a: f64, b: f64) -> Ordering {
 }
 
 /// The plain letters a letter with an accent is sorted with.
-fn plain_letters(c: char) -> &'static str {
+pub fn plain_letters(c: char) -> &'static str {
     match c {
         'à'..='å'
         | 'ā'
@@ -448,6 +449,14 @@ fn plain_letters(c: char) -> &'static str {
         'ẋ' | 'ẍ' => "x",
         'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ẏ' | 'ẙ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => "y",
         'ź' | 'ż' | 'ž' | 'ẑ' | 'ẓ' | 'ẕ' => "z",
+        'ё' => "е",
+        'ά' => "α",
+        'έ' => "ε",
+        'ή' => "η",
+        'ί' | 'ϊ' | 'ΐ' => "ι",
+        'ό' => "ο",
+        'ύ' | 'ϋ' | 'ΰ' => "υ",
+        'ώ' => "ω",
         _ => "",
     }
 }
@@ -461,7 +470,7 @@ const fn passed_over(c: char) -> bool {
 /// letters without their accents, also where the accent is a character of
 /// its own.
 /// `seen` counts the characters looked at.
-fn sort_keys<'a>(s: &'a str, seen: &'a Cell<usize>) -> impl Iterator<Item = (u8, char)> + 'a {
+fn sort_keys<'a>(s: &'a str, seen: &'a Cell<usize>) -> impl Iterator<Item = (u8, u32)> + 'a {
     let skip = |c: &char| !passed_over(*c) && !matches!(c, '\u{300}'..='\u{36f}');
     let counted = s.chars().inspect(|_| seen.set(seen.get() + 1));
     let lower = counted.flat_map(char::to_lowercase).filter(skip);
@@ -474,7 +483,12 @@ fn sort_keys<'a>(s: &'a str, seen: &'a Cell<usize>) -> impl Iterator<Item = (u8,
             } else {
                 u8::from(c.is_numeric())
             };
-            (class, c)
+            // Signs stand as Microsoft describes it.
+            let place = match class {
+                0 => super::order::described(c).unwrap_or(u32::from(c) + 1000),
+                _ => u32::from(c),
+            };
+            (class, place)
         })
     })
 }
@@ -569,6 +583,13 @@ fn lower_cmp(a: &str, b: &str) -> Ordering {
 /// An empty cell counts as zero, or as an empty text next to a text.
 pub fn compare(a: &Value, b: &Value) -> Ordering {
     compare_counted(a, b).0
+}
+
+/// The same, with the steps it counts as because of long texts. Where Excel
+/// may see it in another way that is noted.
+pub fn compare_for(a: &Value, b: &Value, asked: Asked) -> (Ordering, u64) {
+    let (order, cost) = compare_counted(a, b);
+    (order, cost + super::order::check(a, b, order, asked))
 }
 
 /// The same, with the steps it counts as because of long texts.

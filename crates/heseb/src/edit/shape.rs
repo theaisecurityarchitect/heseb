@@ -1287,17 +1287,13 @@ impl Work<'_, '_> {
                 let n = counts.entry(stem.to_lowercase()).or_insert(1);
                 let name = loop {
                     *n += 1;
-                    let name = format!("{stem}{n}");
+                    let mut name = format!("{stem}{n}");
                     // A name such as AB12 is a cell.
-                    let cell = crate::addr::Range::parse(&name).is_some();
-                    if !cell && taken.insert(name.to_lowercase()) {
-                        break name;
+                    if crate::addr::Range::parse(&name).is_some() {
+                        name = format!("{stem}_{n}");
                     }
-                    if cell && *n > 100_000 {
-                        return Err(format!(
-                            "there is no name for a copy of the table \"{}\"",
-                            t.name
-                        ));
+                    if taken.insert(name.to_lowercase()) {
+                        break name;
                     }
                 };
                 next = next.saturating_add(1);

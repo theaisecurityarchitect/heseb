@@ -44,6 +44,7 @@ use crate::style::{FormatContext, StyleProps, StyleSheet};
 use crate::{Error, Handed, Limits, Problem, date};
 
 mod add;
+mod columns;
 mod drawn;
 mod fill;
 mod filters;
@@ -416,6 +417,10 @@ struct Work<'a, 'l> {
     opened: Vec<(usize, Range)>,
     /// The slicers of copied sheets, to be made anew for the copies.
     slicers_again: Vec<(String, crate::model::Slicer)>,
+    /// Columns of tables that get another name when all else is done.
+    renamed: Vec<columns::Renamed>,
+    /// Whether that is being done.
+    renaming: bool,
     /// The tables whose filter is set by the same change, in small letters.
     refiltered: HashSet<String>,
     /// The styles of the instructions.
@@ -787,7 +792,7 @@ impl Work<'_, '_> {
     }
 
     /// Notes new content for a cell, if that cell can take it.
-    fn set(&mut self, key: Key, op: SetOp) {
+    fn set(&mut self, key: Key, mut op: SetOp) {
         let path = Arc::clone(&op.path);
         let Some(sheet) = self.sheets[key.0].as_ref() else {
             let name = self.book.sheets[key.0].name.clone();
@@ -832,15 +837,26 @@ impl Work<'_, '_> {
         if let Some(t) = header {
             let name = t.columns.get((key.2 - t.range.c1) as usize);
             let same = matches!((&op.body, name), (Body::Value(Value::Text(new)), Some(old)) if **new == **old);
-            if !same {
-                let table = t.name.clone();
-                let place = self.place(key);
-                self.err(
-                    &path,
-                    format!("{place} is the header of a column of the table \"{table}\", which Heseb does not rename"),
-                    None,
-                );
-                return;
+            if !same && !self.renaming {
+                let old = name.map_or("", String::as_str);
+                match columns::header_of(&op.body) {
+                    Ok(name) => {
+                        let table = t.name.clone();
+                        op.body = Body::Value(Value::text(old));
+                        op.date = None;
+                        self.renamed.push(columns::Renamed {
+                            table,
+                            column: (key.2 - t.range.c1) as usize,
+                            name,
+                            path: Arc::clone(&path),
+                        });
+                    }
+                    Err(why) => {
+                        let message = format!("{}: {why}", self.place(key));
+                        self.err(&path, message, None);
+                        return;
+                    }
+                }
             }
         }
         if let Some(m) = sheet
@@ -1913,6 +1929,7 @@ pub fn edit_with_files(
         mut tail,
         opened,
         slicers,
+        renamed,
     } = first;
     filters.opened = opened;
     let mut steps = Vec::new();
@@ -1930,6 +1947,10 @@ pub fn edit_with_files(
     // Pivot tables and slicers come last, over the finished cells.
     if !pivots.is_empty() {
         steps.push(Step::Pivots(pivots));
+    }
+    // What the change says of the columns calls them as the file does.
+    if !renamed.is_empty() {
+        steps.push(Step::Columns(renamed));
     }
     let copied = !copies.is_empty();
     let mut queue: std::collections::VecDeque<(Step, Option<String>)> =
@@ -1974,6 +1995,10 @@ pub fn edit_with_files(
         tail = then.tail;
     }
     edited.warnings.extend(tail);
+    // Several steps may find the same.
+    let mut said = HashSet::new();
+    let once = |w: &Problem| said.insert((w.path.clone(), w.message.clone()));
+    edited.warnings.retain(once);
     Ok(edited)
 }
 
@@ -1985,6 +2010,8 @@ enum Step {
     Filters(filters::Asked),
     /// Pivot tables and slicers.
     Pivots(pivots::Asked),
+    /// New names for columns of tables.
+    Columns(Vec<columns::Renamed>),
 }
 
 /// A changed workbook, and what is to be said last.
@@ -1995,6 +2022,8 @@ struct Ran {
     opened: Vec<(usize, Range)>,
     /// The slicers of copied sheets.
     slicers: Vec<(String, crate::model::Slicer)>,
+    /// The columns of tables that get another name.
+    renamed: Vec<columns::Renamed>,
 }
 
 fn run(
@@ -2046,6 +2075,8 @@ fn run(
         copied: Vec::new(),
         opened: Vec::new(),
         slicers_again: Vec::new(),
+        renamed: Vec::new(),
+        renaming: matches!(step, Step::Columns(_)),
         refiltered: (edit.tables.iter())
             .filter(|t| t.1.filter.is_some())
             .map(|t| t.0.trim().to_lowercase())
@@ -2099,6 +2130,13 @@ fn run(
         filtered.0 = w.has_formulas().then(|| w.earlier(&[]));
         let done = w.filter_rows(asked, &edit, &mut style_book);
         (filtered.1, filtered.2) = done.map_err(Error::Input)?;
+        if !w.problems.is_empty() {
+            return Err(Error::Invalid(w.problems));
+        }
+    }
+
+    if let Step::Columns(list) = step {
+        filtered.0 = w.rename_columns(list).map_err(Error::Input)?;
         if !w.problems.is_empty() {
             return Err(Error::Invalid(w.problems));
         }
@@ -3184,6 +3222,7 @@ fn run(
         tail,
         opened: w.opened,
         slicers: w.slicers_again,
+        renamed: w.renamed,
     })
 }
 

@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::formula::ast::ErrKind;
+use crate::formula::order::{self, Asked};
 use crate::formula::value::{
     Value, length, long, num_cmp, parse_number, same_start, text_cmp_counted,
 };
@@ -35,6 +36,8 @@ struct Words {
     /// In lower case.
     lower: String,
     wild: Wild,
+    /// With each character as the one Excel may take it for.
+    twin: Wild,
 }
 
 impl Words {
@@ -42,6 +45,7 @@ impl Words {
         let chars: Vec<char> = lower.chars().collect();
         Self {
             wild: Wild::new(&chars),
+            twin: Wild::new(&order::folded(&lower, true).collect::<Vec<_>>()),
             lower,
         }
     }
@@ -168,17 +172,28 @@ impl Criteria {
                                 }
                             };
                             *work += start as u64 / 32 + long(seen) / 4;
+                            if !same {
+                                *work += order::check_texts(t, p, Ordering::Less, Asked::Same);
+                            }
                             return same == (self.op == Op::Eq);
                         }
                         *work += length(v) / 8;
                         let text: Vec<char> = t.chars().flat_map(char::to_lowercase).collect();
                         let (fits, turns) = words.wild.fits(&text);
                         *work += long(turns) / 8;
+                        if !(t.is_ascii() && words.lower.is_ascii()) {
+                            let text: Vec<char> = order::folded(t, true).collect();
+                            let (other, turns) = words.twin.fits(&text);
+                            *work += (length(v) + long(turns)) / 8;
+                            if other != fits {
+                                order::note();
+                            }
+                        }
                         fits == (self.op == Op::Eq)
                     }
                     _ => {
                         let (order, cost) = text_cmp_counted(t, &words.lower);
-                        *work += cost;
+                        *work += cost + order::check_texts(t, &words.lower, order, Asked::First);
                         by_order(order)
                     }
                 },

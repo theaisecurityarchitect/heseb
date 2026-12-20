@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use super::ast::{ErrKind, Expr};
 use super::eval::Cx;
+use super::order;
 use super::value::{AreaRef, Array, Value};
 use super::written;
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
@@ -1153,6 +1154,7 @@ impl Engine {
                     let mut cx = Cx::new(self, fm.sheet, fm.cell, fm.table);
                     let expr = Arc::clone(&fm.expr);
                     written::take_unsure();
+                    order::take_noted();
                     let count = date::Since1904::when(cx.eng.from_1904);
                     let out = cx.eval_top(&expr);
                     drop(count);
@@ -1163,6 +1165,10 @@ impl Engine {
                                     .into(),
                             ))
                         }
+                        Ok(_) | Err(Stop::Err(_)) if order::take_noted() => Err(Stop::Unknown(
+                            "it compares texts with signs that Excel does not treat the same on every system"
+                                .into(),
+                        )),
                         out => out,
                     }
                 }

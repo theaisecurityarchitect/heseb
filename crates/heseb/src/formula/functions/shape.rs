@@ -10,6 +10,7 @@ use crate::addr::{CellRef, Range};
 use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_bool};
+use crate::formula::order::{self, Asked};
 use crate::formula::value::{AreaRef, Array, Lambda, Value, compare, sort_cost};
 
 fn grid(rows: usize, cols: usize, data: Vec<Value>) -> R<Value> {
@@ -77,6 +78,14 @@ fn from_cols(cols: Vec<Vec<Value>>, rows: usize) -> R<Value> {
         }
     }
     grid(rows, n, data)
+}
+
+/// The same for a result that hangs on the order: where Excel may see it in
+/// another way that is noted.
+pub fn sort_for(a: &Value, b: &Value) -> Ordering {
+    let o = sort_cmp(a, b);
+    order::check(a, b, o, Asked::First);
+    o
 }
 
 /// Orders values for sorting: numbers, texts, booleans, errors by
@@ -701,7 +710,7 @@ pub const FUNCS: &[FuncDef] = &[
             })?;
         }
         let one = |x: &Value, y: &Value, order: i64| {
-            let o = sort_cmp(x, y);
+            let o = sort_for(x, y);
             if order == -1 && !matches!(x, Value::Empty) && !matches!(y, Value::Empty) {
                 o.reverse()
             } else {
@@ -783,7 +792,7 @@ pub const FUNCS: &[FuncDef] = &[
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&x, &y| {
             for (k, dir) in &keys {
-                let o = sort_cmp(&k.data[x], &k.data[y]);
+                let o = sort_for(&k.data[x], &k.data[y]);
                 let empty = blank(&k.data[x..=x]) || blank(&k.data[y..=y]);
                 let o = if *dir == -1 && !empty { o.reverse() } else { o };
                 if o != Ordering::Equal {
@@ -827,6 +836,7 @@ pub const FUNCS: &[FuncDef] = &[
         };
         cx.eng
             .tick(arr.data.len() as u64 * 2 + sort_cost(arr.data.iter()))?;
+        order::check_list(arr.data.iter());
         let mut idx: Vec<usize> = (0..lines.len()).collect();
         idx.sort_by(|&x, &y| line_cmp(&lines[x], &lines[y]).then(x.cmp(&y)));
         let mut keep = vec![false; lines.len()];

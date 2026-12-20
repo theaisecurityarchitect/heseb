@@ -433,9 +433,12 @@ takes it.
 then true and false; empty cells come last either way, and equal rows keep
 their order. Texts are ordered as in a dictionary: signs, digits, letters, and
 "Ä" beside "A"; hyphens and apostrophes count only where texts are the same
-without them. Formulas compare texts in the same order;
-that Excel does so with `<` and `>` as well is assumed and has not been
-checked. Languages that order their letters otherwise, such as Swedish,
+without them. That is the order Microsoft describes. Excel for the Mac has
+another one for signs and counts hyphens and apostrophes, so a formula whose
+result hangs on that, such as `="co-op"<"coop"`, is left to the Excel that
+opens the file. So is one for which two texts are the same only to some: Excel
+for the Mac takes "ß" for "ss", and a space that does not break for any other.
+Languages that order their letters otherwise, such as Swedish,
 are not told apart. Calculated columns can be sorted by as well, if what they
 give does not change with the order, as a running total does. A formula in a
 cell of the table is written for the place its row has in the input; where it

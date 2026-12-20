@@ -6,6 +6,7 @@ pub mod engine;
 pub mod eval;
 pub mod functions;
 mod letters;
+pub mod order;
 pub mod parse;
 mod regex;
 pub mod settle;

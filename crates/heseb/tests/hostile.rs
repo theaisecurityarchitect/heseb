@@ -1971,6 +1971,7 @@ fn long_texts_count_as_work() {
         ..Limits::default()
     };
     let same = "IF(SEQUENCE(100000)>0,REPT(\"a\",32000))";
+    let wide = "IF(SEQUENCE(100000)>0,REPT(\"ａ\",32000))";
     for formula in [
         "ROWS(SEQUENCE(1000000)&REPT(\"a\",32000))".to_owned(),
         "ROWS(REPT(\"a\",32000+0*SEQUENCE(1000000)))".to_owned(),
@@ -1981,6 +1982,11 @@ fn long_texts_count_as_work() {
         format!("SUM(--({same}=REPT(\"a\",31999)&\"b\"))"),
         format!("XMATCH(REPT(\"a\",31999)&\"b\",{same})"),
         format!("MATCH(\"*a*b\",{same},0)"),
+        // Characters that may be the same as others are looked at twice.
+        format!("SUM(--({wide}=REPT(\"a\",31999)&\"b\"))"),
+        format!("ROWS(UNIQUE({wide}))"),
+        format!("ROWS(GROUPBY({wide},SEQUENCE(100000),SUM))"),
+        format!("SUM(--ISNUMBER(SEARCH(\"b\",{wide})))"),
         "SUM(MAP(SEQUENCE(100000),LAMBDA(x,SWITCH(REPT(\"a\",32000),REPT(\"a\",31999)&\"b\",1,2))))"
             .to_owned(),
     ] {

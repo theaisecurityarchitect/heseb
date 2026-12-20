@@ -10,7 +10,8 @@ use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range, col_name, quote_sheet};
 use crate::formula::ast::{ErrKind, Expr, display};
 use crate::formula::engine::{R, Stop};
 use crate::formula::eval::Cx;
-use crate::formula::value::{AreaRef, Array, Value, compare_counted, length, long};
+use crate::formula::order::{self, Asked};
+use crate::formula::value::{AreaRef, Array, Value, compare_counted, compare_for, length, long};
 
 /// How a value is looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,20 +36,22 @@ fn kind(v: &Value) -> u8 {
     }
 }
 
-/// Finds `needle` in `hay`, which need not be sorted.
+/// Finds `needle` in `hay`, which need not be sorted. `by_signs` says that it
+/// is compared character by character, as `MATCH` does and `XMATCH` does not.
 pub fn search(
     cx: &Cx,
     needle: &Value,
     hay: &[Value],
     mode: Mode,
     reverse: bool,
+    by_signs: bool,
 ) -> R<Option<usize>> {
     let needle = match needle {
         Value::Empty => &Value::Num(0.0),
         other => other,
     };
     let k = kind(needle);
-    let order: Box<dyn Iterator<Item = usize>> = if reverse {
+    let places: Box<dyn Iterator<Item = usize>> = if reverse {
         Box::new((0..hay.len()).rev())
     } else {
         Box::new(0..hay.len())
@@ -57,11 +60,21 @@ pub fn search(
         if let Value::Text(p) = needle {
             let pattern: Vec<char> = p.chars().take(255).flat_map(char::to_lowercase).collect();
             let pattern = Wild::new(&pattern);
-            for i in order {
+            let twin: Vec<char> = order::folded(p, false).take(255).collect();
+            let twin = Wild::new(&twin);
+            for i in places {
                 if let Value::Text(t) = &hay[i] {
                     let text: Vec<char> = t.chars().flat_map(char::to_lowercase).collect();
                     let (fits, turns) = pattern.fits(&text);
                     cx.eng.tick((length(&hay[i]) + long(turns)) / 8)?;
+                    if !(t.is_ascii() && p.is_ascii()) {
+                        let text: Vec<char> = order::folded(t, false).collect();
+                        let (other, turns) = twin.fits(&text);
+                        cx.eng.tick((length(&hay[i]) + long(turns)) / 8)?;
+                        if other != fits {
+                            order::note();
+                        }
+                    }
                     if fits {
                         return Ok(Some(i));
                     }
@@ -71,14 +84,19 @@ pub fn search(
         }
     }
     let order_of = |a: &Value, b: &Value| -> R<Ordering> {
-        let (o, work) = compare_counted(a, b);
+        let asked = match mode {
+            Mode::OrSmaller | Mode::OrLarger => Asked::First,
+            _ if by_signs => Asked::SameSigns,
+            _ => Asked::Same,
+        };
+        let (o, work) = compare_for(a, b, asked);
         if work > 0 {
             cx.eng.tick(work)?;
         }
         Ok(o)
     };
     let mut best: Option<usize> = None;
-    for i in order {
+    for i in places {
         let v = &hay[i];
         if kind(v) != k {
             continue;
@@ -139,7 +157,7 @@ pub fn search_sorted(
                 continue;
             };
             work += (mid - middle) as u64 / 8;
-            let (o, cost) = compare_counted(&hay[mid], needle);
+            let (o, cost) = compare_for(&hay[mid], needle, Asked::First);
             work += cost;
             match o {
                 Ordering::Less => low = mid + 1,
@@ -170,7 +188,7 @@ pub fn search_sorted(
     // One after the other, until one is below it; of equal ones the first.
     let mut last = None;
     for (i, v) in hay.iter().enumerate().filter(|(_, v)| kind(v) == k) {
-        let (order, cost) = compare_counted(v, needle);
+        let (order, cost) = compare_for(v, needle, Asked::First);
         work += cost + 1;
         match order {
             Ordering::Less => break,
@@ -240,7 +258,7 @@ fn lookup_table(cx: &mut Cx, a: &[Value], vertical: bool) -> R<Value> {
     let found = if approximate {
         search_sorted(cx, &needle, &keys, if vertical { blank } else { 0 }, true)?
     } else {
-        search(cx, &needle, &keys, exact_or_wildcard(&needle), false)?
+        search(cx, &needle, &keys, exact_or_wildcard(&needle), false, true)?
     };
     let i = found.ok_or(Stop::Err(ErrKind::NA))?;
     let j = index as usize - 1;
@@ -390,7 +408,7 @@ fn xsearch(
             Ordering::Less
         };
         for pair in hay.windows(2) {
-            let (o, work) = compare_counted(&pair[0], &pair[1]);
+            let (o, work) = compare_for(&pair[0], &pair[1], Asked::First);
             cx.eng.tick(work)?;
             if o == wrong || kind(&pair[0]) != kind(&pair[1]) {
                 return Err(super::open_question(
@@ -399,7 +417,7 @@ fn xsearch(
             }
         }
     }
-    let found = search(cx, needle, hay, mode, order < 0)?;
+    let found = search(cx, needle, hay, mode, order < 0, false)?;
     if order.abs() == 2 && mode == Mode::OrSmaller {
         // Of smaller ones that are equal the one nearest to the larger ones.
         if let Some(i) = found.filter(|i| compare_counted(&hay[*i], needle).0 != Ordering::Equal) {
@@ -790,7 +808,14 @@ pub const FUNCS: &[FuncDef] = &[
         };
         cx.eng.tick(hay.data.len() as u64)?;
         let found = match kind {
-            0 => search(cx, &needle, &hay.data, exact_or_wildcard(&needle), false)?,
+            0 => search(
+                cx,
+                &needle,
+                &hay.data,
+                exact_or_wildcard(&needle),
+                false,
+                true,
+            )?,
             1 => search_sorted(cx, &needle, &hay.data, blank, true)?,
             _ => search_sorted(cx, &needle, &hay.data, blank, false)?,
         };

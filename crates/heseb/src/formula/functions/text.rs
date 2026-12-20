@@ -10,6 +10,7 @@ use crate::formula::ast::ErrKind;
 use crate::formula::engine::{MAX_ARRAY_CELLS, R, Stop};
 use crate::formula::eval::{Cx, to_text};
 use crate::formula::letters;
+use crate::formula::order;
 use crate::formula::value::{Array, Value, cut, general, length, parse_number, whole};
 use crate::numfmt::NotShown;
 
@@ -708,6 +709,22 @@ pub const FUNCS: &[FuncDef] = &[
             Ok(Value::Num(before as f64 + 1.0))
         };
         let hay = Hay::new(&text, true);
+        if !(text.is_ascii() && needle.is_ascii()) {
+            // Whether Excel may find it where it is not written so.
+            let rest = text.get(begin..).unwrap_or_default();
+            let wild = needle.contains(['*', '?', '~']);
+            let signs: String = order::folded(rest, false).collect();
+            let wanted: String = order::folded(&needle, false).collect();
+            cx.eng.tick(text.len() as u64 / 2 + 1)?;
+            let low = lower(rest);
+            if wild && signs != low
+                || rest.contains(order::is_radical)
+                || needle.contains(order::is_radical)
+                || !wild && signs.matches(&wanted).count() != low.matches(&needle).count()
+            {
+                order::note();
+            }
+        }
         if !needle.contains(['*', '?', '~']) {
             let at = hay.find(&needle, hay.place_of(begin));
             return match at.and_then(|at| hay.place(at)) {
