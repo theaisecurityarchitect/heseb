@@ -60,7 +60,7 @@ impl ThemeColor {
 
     /// The steps of the palette: positive ones are lighter, negative ones
     /// darker, in per cent.
-    const fn steps(self) -> [i32; 5] {
+    pub(crate) const fn steps(self) -> [i32; 5] {
         match self {
             Self::Background => [-5, -15, -25, -35, -50],
             Self::Text => [50, 35, 25, 15, 5],

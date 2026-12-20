@@ -50,8 +50,9 @@ same check.
 ## Existing workbooks
 
 Heseb also changes workbooks and templates that already exist. The changes
-name cells or defined names; everything else in the file stays as it is, and
-the formulas are calculated again.
+name cells, columns, rows, tables and sheets, and give them new content or new
+looks; everything else in the file stays as it is, and the formulas are
+calculated again.
 
 ```sh
 heseb inspect invoice.xltx                                 # sheets, names, tables

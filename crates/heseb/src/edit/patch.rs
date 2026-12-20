@@ -25,6 +25,8 @@ pub enum Write {
     Explicit(String, Option<Value>),
     /// The same, with the stored result left as it is.
     Own(String),
+    /// The same cell with the look of an index.
+    Look(u32),
     /// The whole cell, as a file writes it.
     Raw(String),
     /// No cell.
@@ -149,6 +151,16 @@ fn cell_xml(sheet: &SheetIndex, at: CellRef, old: Option<&CellIx>, w: &Write) ->
     match w {
         Write::Raw(xml) => out.push_str(xml),
         Write::Gone => return None,
+        Write::Look(style) => {
+            out.push_str(&format!("<{p}c r=\"{at}\" s=\"{style}\""));
+            match old {
+                Some(c) => {
+                    copy_attrs(&mut out, sheet.slice(c.attrs), &["r", "s"]);
+                    out.push_str(sheet.slice((c.attrs.1, c.span.1)));
+                }
+                None => out.push_str("/>"),
+            }
+        }
         Write::Set { content, style } => {
             let style = style.or_else(|| old.and_then(|c| c.style));
             if matches!(content, Content::Blank) && style.is_none() {

@@ -2113,6 +2113,15 @@ impl Work<'_, '_> {
                 let col = g.old.c1 + ci as u32;
                 let key = (g.sheet, at, col);
                 let given = given.filter(|(c, _)| !matches!(c, EditCellSpec::Empty));
+                // A cell with a look alone is one left out.
+                let mut dressed = None;
+                let given = match given {
+                    Some((EditCellSpec::Full(c), path)) if c.only_look() => {
+                        dressed = self.look_of(&c.style.0, &c.props, &path);
+                        None
+                    }
+                    given => given,
+                };
                 // What an empty row of the file has already.
                 let there = self.sheets[g.sheet]
                     .as_ref()
@@ -2187,13 +2196,14 @@ impl Work<'_, '_> {
                         }
                         op
                     }
-                    None if own => continue,
+                    None if own && dressed.is_none() => continue,
                     None => {
                         let mut op = SetOp {
                             body: Body::Blank,
                             date: None,
                             path: Arc::from(path.as_str()),
                             look: None,
+                            props: dressed,
                             from: None,
                         };
                         if let Some(f) = &formulas[ci] {

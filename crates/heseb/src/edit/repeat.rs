@@ -621,6 +621,7 @@ fn plain(body: Body, path: &str) -> SetOp {
         date: None,
         path: Arc::from(path),
         look: None,
+        props: None,
         from: None,
     }
 }

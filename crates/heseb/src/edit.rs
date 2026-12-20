@@ -23,7 +23,7 @@ use serde_json::{Value as Json, json};
 use crate::addr::{CellRef, Range};
 use crate::book::{Book, BookKind, CellIx, CellKind, FormulaKind, ReadLimits, SheetIndex};
 use crate::build::shift;
-use crate::decode::{Cx, Decode, Defs, decode_object, segment as esc, suggest};
+use crate::decode::{Cx, Decode, Defs, OneOrMany, decode_object, segment as esc, suggest};
 use crate::formula::Value;
 use crate::formula::ast::{AreaKind, BinOp, Dialect, ErrKind, Expr, Printer, SheetRef, UnOp};
 use crate::formula::check::{
@@ -37,24 +37,27 @@ use crate::formula::parse::{bound_names, parse_stored, parse_with};
 use crate::formula::settle::settled;
 use crate::model::DataSet;
 use crate::object;
+use crate::style::{FormatContext, StyleProps, StyleSheet};
 use crate::{Error, Handed, Limits, Problem, date};
 
 mod fill;
 mod grow;
 mod insert;
+mod looks;
 pub mod patch;
 mod repeat;
 mod rows;
 mod shape;
 mod styles;
 
+pub use looks::{EditColumn, EditColumnSpec};
 use patch::{Content, Write};
 pub use repeat::EditRepeat;
 pub use rows::{EditRows, InsertRows, RowPick};
 pub use shape::{EditSheet, SheetStep};
 
 object! {
-    /// The new content of a cell, as an object. Give exactly one of the properties.
+    /// The new content of a cell, as an object: one of "value", "formula", "date", "time", "datetime", "duration" and "error". The other properties are its look; alone they leave the content as it is.
     pub struct EditCell {
         /// A text, a number, true or false.
         pub value: Option<Json>,
@@ -70,7 +73,10 @@ object! {
         pub duration: Option<String>,
         /// An error value, such as "#N/A".
         pub error: Option<String>,
+        /// A named style from "styles", or several.
+        pub style: OneOrMany<String>,
     }
+    flatten(props: StyleProps)
 }
 
 /// The new content of a cell: null to empty it, a text, a number, true or
@@ -108,7 +114,7 @@ impl Decode for EditCellSpec {
 
     fn schema(defs: &mut Defs) -> Json {
         json!({
-            "description": "The new content of a cell: null to empty it, a text, a number, true or false, or an object with a formula or a date.",
+            "description": "The new content of a cell: null to empty it, a text, a number, true or false, or an object with a formula, a date or a look.",
             "anyOf": [{ "type": "null" }, { "type": "string" }, { "type": "number" }, { "type": "boolean" }, EditCell::schema(defs)]
         })
     }
@@ -168,8 +174,14 @@ object! {
         pub heseb: u32,
         /// Changes of the sheets themselves, done first and in order: [{ "copy": "May", "as": "June" }, { "remove": "Draft" }]. Everything else names the sheets as they are called afterwards.
         pub sheets: Vec<EditSheet>,
-        /// New content for cells, by sheet and place: { "Invoice": { "B2": 42, "C5:C9": null } }.
+        /// New content and looks for cells, by sheet and place: { "Invoice": { "B2": 42, "C5:C9": null, "A1:D1": { "bold": true, "fill": "#DDEBF7" } } }.
         pub cells: BTreeMap<String, BTreeMap<String, EditCellSpec>>,
+        /// Widths and looks of columns, by sheet: { "Invoice": { "A": 20, "C:D": { "width": "auto", "bold": true, "format": "currency" } } }.
+        pub columns: BTreeMap<String, BTreeMap<String, EditColumnSpec>>,
+        /// Heights of rows in points, by sheet: { "Invoice": { "1": 30, "5:9": 18 } }.
+        pub row_heights: BTreeMap<String, BTreeMap<String, f64>>,
+        /// Styles by name, for the "style" of cells and columns. A style is an object of properties and may extend others with "extends".
+        pub styles: BTreeMap<String, Json>,
         /// New content for the cells defined names stand for: { "TaxRate": 0.19 }.
         pub names: BTreeMap<String, EditCellSpec>,
         /// Rows to add to tables or to take out of them, by the name of the table: { "Sales": { "add": [["Desk", 320]], "remove": [2] } }.
@@ -184,6 +196,8 @@ object! {
         pub lang: Option<String>,
         /// The region as a code such as "US", "GB" or "CH".
         pub region: Option<String>,
+        /// The currency of the named formats "currency" and "accounting": a code such as "EUR" or "USD", or a sign of your own.
+        pub currency: Option<String>,
         /// The moment NOW() and TODAY() give, such as "2026-01-31T14:30:00". Without it formulas that ask for the time are left to Excel.
         pub now: Option<String>,
     }
@@ -214,6 +228,8 @@ pub struct Edited {
     pub warnings: Vec<Problem>,
     /// The cells that got new content.
     pub changed: usize,
+    /// The cells that got another look.
+    pub restyled: usize,
     /// The rows added to tables, and those put in for rows that are repeated.
     pub rows_added: usize,
     /// The rows taken out.
@@ -275,6 +291,8 @@ struct SetOp {
     path: Arc<str>,
     /// For a cell of a row added to a table: the look it takes.
     look: Option<Option<u32>>,
+    /// What is laid over the look.
+    props: Option<Arc<StyleProps>>,
     /// The cell a formula was carried on from.
     from: Option<Source>,
 }
@@ -367,6 +385,10 @@ struct Work<'a, 'l> {
     rich: HashMap<Key, Rich>,
     /// The sheets that are copies.
     copied: Vec<usize>,
+    /// The styles of the instructions.
+    named: StyleSheet,
+    /// How named formats come out.
+    fmt: FormatContext,
 }
 
 /// A text whose pieces have looks of their own.
@@ -548,6 +570,7 @@ impl Work<'_, '_> {
                 date: None,
                 path: path_arc,
                 look: None,
+                props: None,
                 from: None,
             }),
             EditCellSpec::Value(v) => {
@@ -557,10 +580,22 @@ impl Work<'_, '_> {
                     date: None,
                     path: path_arc,
                     look: None,
+                    props: None,
                     from: None,
                 })
             }
             EditCellSpec::Full(c) => {
+                let props = self.look_of(&c.style.0, &c.props, path);
+                if c.only_look() {
+                    return Some(SetOp {
+                        body: Body::Blank,
+                        date: None,
+                        path: path_arc,
+                        look: None,
+                        props,
+                        from: None,
+                    });
+                }
                 let given = [
                     c.value.is_some(),
                     c.formula.is_some(),
@@ -700,9 +735,11 @@ impl Work<'_, '_> {
                 };
                 Some(SetOp {
                     body,
-                    date,
+                    // A format of its own counts more than the usual one.
+                    date: date.filter(|_| props.as_ref().is_none_or(|p| p.format.is_none())),
                     path: path_arc,
                     look: None,
+                    props,
                     from: None,
                 })
             }
@@ -1712,7 +1749,11 @@ impl Reach<'_> {
 }
 
 /// Reads the instructions.
-fn read_edit(json: &str, data: Handed<'_>, limits: &Limits) -> Result<(Edit, Option<Json>), Error> {
+fn read_edit(
+    json: &str,
+    data: Handed<'_>,
+    limits: &Limits,
+) -> Result<(Edit, Option<Json>, StyleSheet), Error> {
     let bytes = json.len();
     if bytes > limits.input_bytes {
         return Err(Error::Invalid(vec![Problem {
@@ -1728,6 +1769,9 @@ fn read_edit(json: &str, data: Handed<'_>, limits: &Limits) -> Result<(Edit, Opt
     let crate::Description { value, sets, words } =
         crate::read_description(json, data, limits, crate::filling::For::Changes, &mut cx)?;
     let edit = Edit::decode(&value, &mut cx);
+    let none = BTreeMap::new();
+    let named = edit.as_ref().map_or(&none, |e| &e.styles);
+    let named = cx.key("styles", |cx| StyleSheet::decode(named, cx));
     let problems = cx.finish();
     match edit {
         Some(mut e) if problems.is_empty() => {
@@ -1743,7 +1787,7 @@ fn read_edit(json: &str, data: Handed<'_>, limits: &Limits) -> Result<(Edit, Opt
                     hint: Some("write \"heseb\": 1".into()),
                 }]));
             }
-            Ok((e, words))
+            Ok((e, words, named))
         }
         _ => Err(Error::Invalid(problems)),
     }
@@ -1796,7 +1840,12 @@ pub fn edit_with(
     data: Handed<'_>,
     limits: &Limits,
 ) -> Result<Edited, Error> {
-    let (mut edit, words) = read_edit(json, data, limits)?;
+    let (mut edit, words, named) = read_edit(json, data, limits)?;
+    let fmt = FormatContext::new(
+        edit.lang.as_deref(),
+        edit.region.as_deref(),
+        edit.currency.as_deref(),
+    );
     let book = Book::open(xlsx, &read_limits(limits)).map_err(Error::Input)?;
     let mut w = Work {
         sheets: Vec::new(),
@@ -1818,6 +1867,8 @@ pub fn edit_with(
         fresh: BTreeSet::new(),
         rich: HashMap::new(),
         copied: Vec::new(),
+        named,
+        fmt,
     };
     if let Some(now) = &edit.now {
         match date::parse_iso(now) {
@@ -1868,6 +1919,14 @@ pub fn edit_with(
         }
         None => (None, HashSet::new(), Vec::new()),
     };
+
+    // ----- looks -----
+    let mut style_book = styles::StyleBook::new();
+    let dressed = (w.dress(&edit, &mut style_book, &mut earlier)).map_err(Error::Input)?;
+    stirred.extend(dressed.stirred.iter().copied());
+    if !w.problems.is_empty() {
+        return Err(Error::Invalid(w.problems));
+    }
 
     // ----- tables that grow -----
     //
@@ -1986,20 +2045,11 @@ pub fn edit_with(
             );
             continue;
         }
-        let target = match refers.as_ref().map(Expr::unparen) {
-            Some(Expr::Ref(r)) => {
-                let sheet = match &r.sheet {
-                    Some(SheetRef::One(s)) => w.book.sheet_by_name(s),
-                    None => def.scope,
-                    Some(SheetRef::Span(..)) => None,
-                };
-                sheet.map(|s| (s, r.area.range))
-            }
-            _ => None,
-        };
-        match target {
+        match cells_meant(&w.book, &def) {
+            Some(_) if spec.only_look() => {}
             Some((si, range)) if range.area() == 1 => {
                 if let Some(mut op) = w.spec(spec, &path) {
+                    op.props = None;
                     if let Some(ins) = &w.inserted {
                         op = ins.adopt(op, si);
                     }
@@ -2063,9 +2113,15 @@ pub fn edit_with(
                 );
                 continue;
             }
-            let Some(op) = w.spec(spec, &path) else {
+            if spec.only_look() {
+                continue;
+            }
+            let Some(mut op) = w.spec(spec, &path) else {
                 continue;
             };
+            // The cells have their looks already.
+            op.props = None;
+            let op = op;
             let before = w.problems.len();
             'cells: for row in range.r1..=range.r2 {
                 // Places are those of the file as it was handed in.
@@ -2128,7 +2184,6 @@ pub fn edit_with(
         }
     }
     w.set_rows(&edit.rows, &plan, &growths);
-    let mut style_book = styles::StyleBook::new();
     let places = match &mut filler {
         Some(f) if edit.fill => w
             .fill_texts(f, &growths, &mut style_book)
@@ -2709,7 +2764,14 @@ pub fn edit_with(
                 }
             }
         };
+        let dressed = match &op.props {
+            Some(p) => Some(
+                (style_book.changed(&mut w.book, style.or(old_style), p)).map_err(Error::Input)?,
+            ),
+            None => None,
+        };
         let style = match (&content, exists) {
+            _ if dressed.is_some() => dressed,
             (Content::Blank, false) => None,
             (_, false) => style.or(old_style),
             _ => style.or(op.look.flatten()),
@@ -2730,6 +2792,9 @@ pub fn edit_with(
             .map_err(|e| Error::Input(format!("the sheet \"{name}\" cannot be changed: {e}")))?;
         let part = w.book.sheets[si].part.clone();
         w.book.pkg.write(&part, text.into_bytes());
+    }
+    for (si, auto) in &dressed.auto {
+        w.fit(*si, auto, &mut style_book).map_err(Error::Input)?;
     }
     if style_book.plain {
         w.warn(
@@ -2788,6 +2853,7 @@ pub fn edit_with(
         xlsx,
         warnings: w.warnings,
         changed,
+        restyled: dressed.cells,
         rows_added,
         rows_removed,
         recalculated,
@@ -2795,6 +2861,24 @@ pub fn edit_with(
         kept,
         left_to_excel: left.len(),
     })
+}
+
+/// The cells a defined name stands for, if it names some and nothing else.
+fn cells_meant(book: &Book<'_>, def: &crate::book::BookName) -> Option<(usize, Range)> {
+    let body = def.refers.trim();
+    let e = parse_stored(body.strip_prefix('=').unwrap_or(body)).ok()?;
+    let Expr::Ref(r) = e.unparen() else {
+        return None;
+    };
+    if !fixed(&e) {
+        return None;
+    }
+    let sheet = match &r.sheet {
+        Some(SheetRef::One(s)) => book.sheet_by_name(s),
+        None => def.scope,
+        Some(SheetRef::Span(..)) => None,
+    };
+    Some((sheet?, r.area.range))
 }
 
 /// The looks the columns of a sheet give their cells, by column.

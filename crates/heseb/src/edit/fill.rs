@@ -809,6 +809,7 @@ impl Work<'_, '_> {
             date: None,
             path: Arc::from(path),
             look: None,
+            props: None,
             from: Some(source),
         };
         self.set(key, op);
@@ -1042,6 +1043,7 @@ impl Work<'_, '_> {
                 date: None,
                 path: Arc::from(path),
                 look: None,
+                props: None,
                 from: None,
             },
         );

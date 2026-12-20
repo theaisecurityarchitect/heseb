@@ -75,18 +75,55 @@ New content is written as in a new workbook:
 | `{ "duration": "36:15:00" }` | a length of time |
 | `{ "error": "#N/A" }` | an error value |
 
-An object holds exactly one of these properties.
+An object holds exactly one of these properties, or only properties of the
+look: see [Looks](#looks).
 
 A cell keeps the look it has. A cell that did not exist takes the look of
 its row or of its column, as it does when somebody types into it. A date
 needs a look that shows dates: if the cell has none, Heseb adds one to the
 workbook, the look of the cell with one of the date formats Excel has built
 in. Those formats follow the language of the reader's Excel. To show dates
-in another way, give the cell that look in the template.
+in another way, give the cell a `format`.
 
 Texts are written into the cell itself. The list of texts that the cells of
 a workbook share is left alone; only filled texts with several looks are added
 at its end.
+
+### Looks
+
+```json
+{ "heseb": 1, "currency": "EUR",
+  "styles": { "head": { "bold": true, "color": "white", "fill": "accent1", "align": "center" } },
+  "cells": { "Invoice": {
+    "A3:D3": { "style": "head" },
+    "C4:D9": { "format": "currency", "border": "thin" },
+    "D9": { "bold": true },
+    "B1": { "date": "2026-12-18", "format": "d mmmm yyyy" } } },
+  "columns": { "Invoice": { "A": 30, "C:D": "auto", "F": { "hidden": true }, "G": { "width": 12, "italic": true } } },
+  "row_heights": { "Invoice": { "1": 30, "4:9": 18 } } }
+```
+
+The properties are those of [new workbooks](FORMAT.md#styles), and stand beside
+the content or alone: alone they leave the content as it is. They are laid over
+the look the cell has, so `"bold": true` changes nothing but the weight.
+`styles` names looks for `style`, under `cells`, `names` and `columns`, in new
+rows of `tables` and in rows put in under `rows`.
+
+- Ranges may overlap as far as looks go: columns come first, then larger
+  ranges, then smaller ones. So a cell in a range can be named for itself.
+- The first cell of merged cells speaks for all of them.
+- A name may stand for several cells if only their look is given.
+- `columns` and `row_heights` are as in new workbooks: widths in characters,
+  heights in points, `"auto"` for a column as wide as what it shows. The look of
+  a column holds for the cells it has and for those to come. `"hidden": false`
+  shows a column again. A row of height 0 is hidden, and shown again by another
+  height; sums of what is seen follow.
+- Looks are changed first: rows that a table grows by, that are repeated or put
+  in take them over.
+- Theme colours are those of the workbook. The formats `currency` and `accounting` use `currency`,
+  else what is usual for `lang` and `region`.
+- A look stays with the cell, not with its value; for that see conditional
+  formats, which Heseb writes into new workbooks only.
 
 ### `sheets`: the sheets themselves
 
@@ -339,11 +376,11 @@ So a stored result in the written file is either one Heseb calculated or one
 that was in the file and whose inputs did not change. It is never a number
 known to be out of date; what depends on the time of day is as old as the
 file until Excel opens it. `SUBTOTAL` and `AGGREGATE` leave out the rows that
-are hidden in the file; a change does not hide or show rows, also where a
-filter would. The price: after step 3 some cells may be empty in
+are hidden in the file or by a height of 0 in the changes; no filter is run
+again. The price: after step 3 some cells may be empty in
 programs that do not calculate, until the file has been opened and saved in
 Excel. Heseb names those cells in a warning, and the report of `edit --json`
-counts them: `changed`, `rows_added`, `rows_removed`, `recalculated`, `unchecked`,
+counts them: `changed`, `restyled`, `rows_added`, `rows_removed`, `recalculated`, `unchecked`,
 `kept`, `left_to_excel`.
 
 New formulas are checked as in a new workbook: unknown functions, missing
@@ -480,9 +517,10 @@ call themselves, before or after Heseb.
 
 ## What is not done yet
 
+- Conditional formats, rules for input, links, notes, charts and pictures cannot
+  be added or changed by the instructions; they follow what is done to the cells.
 - Placeholders in the formulas of names, rules and charts, and on buttons and
   fields, are not filled.
-- Looks cannot be changed, apart from the date looks described above.
 - Charts keep the numbers stored for their drawing until Excel opens the
   file and reads the cells again. The same holds for pivot tables; formulas
   that read one whose source has changed are left to Excel.
