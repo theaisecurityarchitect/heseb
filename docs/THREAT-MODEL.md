@@ -23,6 +23,7 @@ for whoever opens it that Heseb could have seen.
 | Pictures handed over | **None.** Their format and size are checked, their content is passed on |
 | Existing workbook or template | **None** for Heseb. What it already holds is kept, so whoever opens the result trusts it as before |
 | Whoever calls Heseb | Full trust: chooses the files, the limits and the password |
+| A program that builds Heseb in as a library | The same as whoever calls Heseb; it hands over bytes and limits, and gets bytes back |
 | Excel and other programs | Outside of Heseb. They ask before they run macros or fetch data, as far as they do |
 | Dependencies | Trusted at the versions in the lock file |
 
@@ -88,7 +89,22 @@ opens no files at all.
 
 | ID | Threat | Control | Test | Status |
 |---|---|---|---|---|
-| H31 | A malicious or faulty dependency | Few of them, a lock file, only crates.io and the sister project, `cargo deny` for known faults and licences | run by hand | ◐ nothing runs it by itself yet |
+| H31 | A malicious or faulty dependency | Few of them, a lock file, only crates.io and the template crate of Medu from its repository at a fixed commit (`cargo deny` allows no other git source), `cargo deny` for known faults and licences. The fuzzers and libFuzzer, which is C++, stay out of the workspace | run by hand | ◐ nothing runs it by itself yet |
+
+### Heseb inside another program
+
+A program such as an agent may build Heseb in as a library
+([LIBRARY.md](LIBRARY.md)) and run it in a confined worker of its own. What
+Heseb does there is what it does on the command line, without the command
+line's files.
+
+| ID | Threat | Control | Test | Status |
+|---|---|---|---|---|
+| H32 | Heseb reaches into the program around it: its files, network, environment or settings | The library takes and gives bytes only. It reads no environment variables, opens no files and has no code for the network; the clock only for `calc_time`, randomness only in `office-lock`. What it touches is listed in LIBRARY.md, so that a sandbox can forbid the rest | by construction; `pictures_are_handed_over_by_name` | ✅ |
+| H33 | Input brings the program around Heseb down | Errors instead of panics, no `unsafe`, fuzzing guided by coverage (H11). Running out of memory still ends the process, as it does in Rust; so does a panic that was not found | H11 | ◐ the program should run Heseb in a worker it can lose |
+| H34 | The program cannot bound what Heseb takes for an existing workbook | The caller sets the largest file and the most bytes unpacked (`workbook_bytes`, `unpacked_bytes`) besides every other bound in `Limits` | `existing_workbooks_are_bounded_by_the_caller` | ✅ |
+| H35 | A sandbox that allows no threads, or counts them | The writer puts together each sheet in a thread of its own, for new workbooks and for changes that add charts, pivot tables, slicers, shapes, filters or a layout. All of them end before the call returns; LIBRARY.md names it | by construction | ◐ there is no way yet to write without threads |
+| H36 | A pinned sister project disappears or changes under its commit | The commit is named in full; a repository written anew gets new commits, which are taken over by hand after a look | a fresh clone is built before it is pushed | ✅ |
 
 ## What a hijacked agent can still do
 
@@ -101,6 +117,8 @@ not handed, nor the network, nor anything outside the output.
 
 - The caller limits memory and time from outside where hostile input is
   expected, as a sandbox does. The bounds of Heseb are the second line.
+- A program that builds Heseb in runs it where the loss of the process is no
+  loss of the program, and sets the bounds in `Limits` for what it expects.
 - The folder of the output belongs to the caller.
 - A file from outside is looked at with `inspect` before it is used as a
   template.
