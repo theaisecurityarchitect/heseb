@@ -573,3 +573,62 @@ fn formulas_that_reach_out_can_be_refused() {
     assert_eq!(closed.status.code(), Some(1));
     assert!(text(&closed.stderr).contains("IMAGE reaches out"));
 }
+
+#[test]
+fn a_workbook_where_json_belongs_names_the_command_that_fits() {
+    let dir = scratch("mixed");
+    let book = dir.join("result.xlsx");
+    let json = root().join("examples/budget.json");
+    let made = heseb()
+        .arg("render")
+        .arg(&json)
+        .arg("-o")
+        .arg(&book)
+        .output()
+        .expect("the command runs");
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let run = |args: &[&std::ffi::OsStr]| {
+        let o = heseb().args(args).output().expect("the command runs");
+        assert_eq!(o.status.code(), Some(2));
+        let said = text(&o.stderr);
+        // The way to go is said, without the whole usage around it.
+        assert!(!said.contains("Usage"), "{said}");
+        said
+    };
+    let said = run(&["check".as_ref(), book.as_os_str()]);
+    assert!(
+        said.contains("is a workbook, not JSON; check reads the JSON a workbook is made from"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("heseb inspect {}", book.display())),
+        "{said}"
+    );
+    let said = run(&[
+        "render".as_ref(),
+        book.as_os_str(),
+        "-o".as_ref(),
+        dir.join("x.xlsx").as_os_str(),
+    ]);
+    assert!(said.contains("render reads the JSON"), "{said}");
+    let said = run(&["inspect".as_ref(), json.as_os_str()]);
+    assert!(
+        said.contains("is JSON, not a workbook; to check the JSON use heseb check"),
+        "{said}"
+    );
+    // The two given the other way round.
+    let said = run(&[
+        "edit".as_ref(),
+        json.as_os_str(),
+        book.as_os_str(),
+        "-o".as_ref(),
+        dir.join("y.xlsx").as_os_str(),
+    ]);
+    assert!(said.contains("edit takes the workbook first"), "{said}");
+    // Encrypted workbooks are workbooks too.
+    let locked = dir.join("locked.xlsx");
+    let bytes = std::fs::read(&book).expect("the workbook");
+    std::fs::write(&locked, office_lock::lock(&bytes, "pw").expect("locked")).expect("written");
+    let said = run(&["check".as_ref(), locked.as_os_str()]);
+    assert!(said.contains("is a workbook, not JSON"), "{said}");
+}

@@ -21,8 +21,8 @@ render, edit and inspect also take --password-file <file>; render, check and
 edit take --closed.
 
 <input.json> may be - to read standard input; -o - writes to standard output.
-check reads the workbook, checks every formula and calculates it, and
-writes nothing.
+check reads the JSON a workbook is made from, checks every formula and
+calculates it, and writes nothing. To look at a finished workbook, use inspect.
 --data lays the data of a JSON file over that of the input, for tables that
 take their rows \"from\" it and for placeholders.
 --csv hands over a table as data under a name; its first line names the columns.
@@ -96,6 +96,47 @@ macro_rules! err {
 
 fn read_input(path: &str) -> Result<String, String> {
     String::from_utf8(read_bytes(path)?).map_err(|_| format!("{path} is not UTF-8 text"))
+}
+
+/// The marks a workbook starts with: a ZIP file, or one that is encrypted.
+fn is_workbook(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || office_lock::is_locked(bytes)
+}
+
+/// Reads the JSON a command is given, and says which command fits better
+/// where it is given a workbook instead.
+fn read_json(path: &str, command: &str) -> Result<String, String> {
+    let bytes = read_bytes(path)?;
+    if is_workbook(&bytes) {
+        return Err(if command == "edit" {
+            format!(
+                "{path} is a workbook, not the JSON with the changes; \
+                 edit takes the workbook first: heseb edit book.xlsx changes.json -o out.xlsx"
+            )
+        } else {
+            format!(
+                "{path} is a workbook, not JSON; {command} reads the JSON a workbook is made from. \
+                 To look at a workbook use heseb inspect {path}"
+            )
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"))
+}
+
+/// Says which command fits better where a workbook is expected and JSON is
+/// given.
+fn not_json(path: &str, bytes: &[u8], command: &str) -> Result<(), String> {
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if text.trim_ascii_start().starts_with(b"{") {
+        let fits = if command == "edit" {
+            "edit takes the workbook first and then the JSON with the changes: \
+             heseb edit book.xlsx changes.json -o out.xlsx"
+        } else {
+            "to check the JSON use heseb check, to make a workbook from it heseb render"
+        };
+        return Err(format!("{path} is JSON, not a workbook; {fits}"));
+    }
+    Ok(())
 }
 
 /// Opens a file that is read as it comes in.
@@ -425,8 +466,9 @@ fn read_password(path: Option<&String>) -> Result<Option<String>, String> {
 }
 
 /// Reads a workbook, also one that is encrypted.
-fn read_workbook(path: &str, password: Option<&String>) -> Result<Vec<u8>, String> {
+fn read_workbook(path: &str, password: Option<&String>, command: &str) -> Result<Vec<u8>, String> {
     let bytes = read_bytes(path)?;
+    not_json(path, &bytes, command)?;
     match (office_lock::is_locked(&bytes), password) {
         (false, _) => Ok(bytes),
         (true, Some(p)) => office_lock::unlock(&bytes, p).map_err(|e| format!("{path}: {e}")),
@@ -527,7 +569,7 @@ fn run() -> Result<ExitCode, String> {
                 (Some(_), false) => return Err("check writes no file; leave out -o".into()),
                 (None, false) => None,
             };
-            let json = read_input(&input)?;
+            let json = read_json(&input, &args.command)?;
             let mut data = args.data.as_deref().map(open_data).transpose()?;
             let files = load_files(&args.files)?;
             let handed = heseb::Handed {
@@ -572,8 +614,8 @@ fn run() -> Result<ExitCode, String> {
             let workbook = args.input.ok_or("no workbook given")?;
             let changes = args.second.ok_or("no changes given")?;
             let output = args.output.ok_or("edit needs -o <output.xlsx>")?;
-            let xlsx = read_workbook(&workbook, password)?;
-            let json = read_input(&changes)?;
+            let xlsx = read_workbook(&workbook, password, "edit")?;
+            let json = read_json(&changes, "edit")?;
             let files = load_files(&args.files)?;
             let mut data = args.data.as_deref().map(open_data).transpose()?;
             let handed = heseb::Handed {
@@ -607,7 +649,7 @@ fn run() -> Result<ExitCode, String> {
         }
         "inspect" => {
             let workbook = args.input.ok_or("no workbook given")?;
-            let xlsx = read_workbook(&workbook, password)?;
+            let xlsx = read_workbook(&workbook, password, "inspect")?;
             match heseb::edit::inspect(&xlsx, &limits) {
                 Ok(seen) => {
                     out(&serde_json::to_string_pretty(&seen).map_err(|e| e.to_string())?);
@@ -632,7 +674,8 @@ fn main() -> ExitCode {
             // What was asked for was right if a file is the trouble.
             // And where the names of the parts are, the rest only hides them.
             let said = ["cannot ", "there is no part ", "example needs "];
-            if !said.iter().any(|s| e.starts_with(s)) {
+            let pointed = [" is a workbook, not ", " is JSON, not a workbook"];
+            if !said.iter().any(|s| e.starts_with(s)) && !pointed.iter().any(|p| e.contains(p)) {
                 err!("\n{USAGE}");
             }
             ExitCode::from(2)
