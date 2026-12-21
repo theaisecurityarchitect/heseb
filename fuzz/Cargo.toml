@@ -1,0 +1,77 @@
+[package]
+name = "heseb-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Coverage-guided fuzzing of Heseb with libFuzzer"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+heseb = { path = "../crates/heseb" }
+office-lock = { path = "../crates/office-lock" }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Kept out of the workspace above: it is built with nightly and its own lock.
+[workspace]
+members = ["."]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# As in the workspace.
+[lints.clippy]
+collapsible_if = "allow"
+
+[[bin]]
+name = "render"
+path = "fuzz_targets/render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "formula"
+path = "fuzz_targets/formula.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "book"
+path = "fuzz_targets/book.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edit"
+path = "fuzz_targets/edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip"
+path = "fuzz_targets/zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unlock"
+path = "fuzz_targets/unlock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seeds"
+path = "src/bin/seeds.rs"
+test = false
+doc = false
+bench = false

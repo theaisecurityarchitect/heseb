@@ -14,7 +14,7 @@ An item is ticked when it works, is tested and is documented.
 - [x] A small workbook for the numbers of a chart in a Word document or on a slide
 - [x] Limits for input size, depth, counts and calculation steps; tests with hostile and randomly broken input
 - [x] A [threat model](THREAT-MODEL.md) with a test for each control; formulas that reach out of the workbook are named or refused
-- [ ] Fuzzing with a coverage-guided fuzzer
+- [x] Fuzzing with a coverage-guided fuzzer: six libFuzzer targets in `fuzz/` (see CONTRIBUTING.md), run by hand; about 2.9 million inputs on 2026-12-21 without a find in Heseb
 - [x] The same input gives the same bytes
 - [x] Files open in Excel without a repair message (eleven files opened by hand on 2026-12-19: the examples, comments, a password, a pivot table, moved rows, a table of 30,000 rows)
 - [x] The same in LibreOffice (26.8: the examples and every kind of chart looked at; about 30,000 formulas calculated again there, each difference explained or mended)
