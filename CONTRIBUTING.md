@@ -1,5 +1,15 @@
 # Contributing
 
+Heseb is meant to be a project of its community. Issues and pull requests are
+welcome: a workbook that comes out other than Excel would have it, a formula
+Heseb calculates differently, a part of Excel it does not know yet, words in
+the docs that are unclear. Vulnerabilities go privately, as
+[SECURITY.md](SECURITY.md) says.
+
+A pull request is easiest to take when it does one thing, comes with a test
+that shows it, and passes the checks below. Where Heseb gives an answer, it
+has to be Excel's: say how you compared it, or leave the cell to Excel.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings

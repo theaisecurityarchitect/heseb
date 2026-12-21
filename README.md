@@ -100,3 +100,14 @@ let book = chart_book(
 ```
 
 Heseb is young. What works is ticked in the [roadmap](docs/ROADMAP.md).
+
+## Contributing and security
+
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says
+how. Vulnerabilities are reported privately, as [SECURITY.md](SECURITY.md)
+says, and the [threat model](docs/THREAT-MODEL.md) is public with the code.
+
+## License
+
+MIT or Apache-2.0, at your choice. See [NOTICE](NOTICE) for code that came
+from elsewhere.
