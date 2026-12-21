@@ -67,6 +67,11 @@ pub use slicers::{PlanSlicer, SlicerOf};
 pub struct Limits {
     /// The largest JSON text, in bytes.
     pub input_bytes: usize,
+    /// The largest existing workbook that is read, in bytes.
+    pub workbook_bytes: usize,
+    /// The most bytes of all parts of an existing workbook, unpacked
+    /// together; a single part may not be larger either.
+    pub unpacked_bytes: u64,
     /// The largest JSON text with data handed over beside it, in bytes. The
     /// data may hold twice as many values as there may be cells.
     pub data_bytes: u64,
@@ -114,6 +119,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             input_bytes: 64 << 20,
+            workbook_bytes: 256 << 20,
+            unpacked_bytes: 2 << 30,
             data_bytes: 512 << 20,
             template_bytes: 32 << 20,
             sheets: 1000,

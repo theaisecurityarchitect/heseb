@@ -2786,3 +2786,42 @@ fn results_that_fill_many_cells_are_bounded() {
     assert!(heseb::render(&doc.to_string(), &limits).is_err());
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
+
+#[test]
+fn existing_workbooks_are_bounded_by_the_caller() {
+    let json = sheet(r#""rows": [["a", 1], ["b", 2]]"#);
+    let xlsx = heseb::render(&json, &Limits::default()).unwrap().xlsx;
+    let change = r#"{ "heseb": 1, "cells": { "S": { "A1": "z" } } }"#;
+    let refused = |limits: &Limits| {
+        let seen = heseb::edit::inspect(&xlsx, limits).expect_err("too large to read");
+        let changed = heseb::edit::edit(&xlsx, change, limits).expect_err("too large to change");
+        (seen.to_string(), changed.to_string())
+    };
+    let small = Limits {
+        workbook_bytes: xlsx.len() - 1,
+        ..Limits::default()
+    };
+    let (seen, changed) = refused(&small);
+    let said = format!(
+        "the file has {} bytes; the limit is {}",
+        xlsx.len(),
+        xlsx.len() - 1
+    );
+    assert!(seen.contains(&said), "{seen}");
+    assert!(changed.contains(&said), "{changed}");
+    let unpacked = Limits {
+        unpacked_bytes: 1000,
+        ..Limits::default()
+    };
+    let (seen, changed) = refused(&unpacked);
+    assert!(seen.contains("the limit is 1000"), "{seen}");
+    assert!(changed.contains("the limit is 1000"), "{changed}");
+    // Just large enough, both work.
+    let enough = Limits {
+        workbook_bytes: xlsx.len(),
+        unpacked_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    assert!(heseb::edit::inspect(&xlsx, &enough).is_ok());
+    assert!(heseb::edit::edit(&xlsx, change, &enough).is_ok());
+}

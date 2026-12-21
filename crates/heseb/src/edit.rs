@@ -1882,11 +1882,16 @@ fn twice_named(e: &Edit, cx: &mut Cx) {
 }
 
 fn read_limits(limits: &Limits) -> ReadLimits {
-    ReadLimits {
+    let mut out = ReadLimits {
         sheets: limits.sheets,
         cells: limits.cells,
         ..ReadLimits::default()
-    }
+    };
+    let p = &mut out.package;
+    p.file_bytes = limits.workbook_bytes;
+    p.total_bytes = limits.unpacked_bytes;
+    p.part_bytes = p.part_bytes.min(limits.unpacked_bytes);
+    out
 }
 
 /// Changes an existing workbook as the instructions say.

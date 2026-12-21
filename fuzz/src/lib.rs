@@ -19,6 +19,8 @@ pub const MARK: &[u8] = b"\n@@ ";
 pub fn limits() -> Limits {
     Limits {
         input_bytes: 1 << 20,
+        workbook_bytes: 1 << 20,
+        unpacked_bytes: 16 << 20,
         data_bytes: 4 << 20,
         template_bytes: 1 << 20,
         sheets: 50,

@@ -25,9 +25,13 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# The crates of the sister projects are named by their path.
+# The crates of the sister projects come from their repositories, at a
+# fixed commit.
 allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = [
+    "https://github.com/theaisecurityarchitect/medu.git",
+]

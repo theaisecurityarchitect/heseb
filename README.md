@@ -85,7 +85,7 @@ std::fs::write("budget.xlsx", &rendered.xlsx)?;
 `heseb::edit::edit` changes an existing workbook, given as bytes, and
 `heseb::edit::inspect` says what it holds. `heseb::plan` checks and calculates without writing a file. Pictures are
 handed over in a `heseb::Files` (`render_with_files`); the library itself
-opens no files.
+opens no files. [docs/LIBRARY.md](docs/LIBRARY.md) describes the whole interface, its limits and what it touches.
 
 Programs that write Word documents or slides can ask for the small workbook
 that holds the numbers of a chart, and for the cells the chart points at:
