@@ -1,4 +1,4 @@
-# The sister projects are private repositories: git itself fetches them, with
-# the credentials it already has.
+# git itself fetches the sister projects, with the credentials it already
+# has, should one of their repositories be private.
 [net]
 git-fetch-with-cli = true
