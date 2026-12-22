@@ -345,7 +345,7 @@ fn an_empty_list_of_formats_is_filled() {
         |name, text| match name {
             // The list of formats Heseb wrote is taken out again.
             "xl/styles.xml" => {
-                let (a, rest) = text.split_once("<x").map_or((text, ""), |x| x);
+                let (a, rest) = text.split_once("<x").unwrap_or((text, ""));
                 match rest.split_once("</x>") {
                     Some((_, b)) => format!("{a}{b}"),
                     None => text.to_owned(),
