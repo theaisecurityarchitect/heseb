@@ -37,7 +37,9 @@ mod comments;
 mod drawings;
 mod extras;
 mod filter;
+mod headings;
 pub(crate) mod newer;
+mod pages;
 mod pivot;
 mod pivot_calc;
 mod pivot_fill;
@@ -2038,8 +2040,17 @@ impl Builder<'_> {
         self.pivot_timelines();
         self.fill_pivots();
         self.all_comments();
+        // In a workbook that is there already the sheets are not known whole.
+        let alone = !self.joins;
+        let mut budget = pages::ALL_ROWS;
         for si in 0..wb.sheets.len() {
+            if alone {
+                self.headings(si);
+            }
             self.widths(si);
+            if alone {
+                self.pages(si, &mut budget);
+            }
         }
         self.crossings();
 
@@ -4838,7 +4849,9 @@ impl Builder<'_> {
             .tables
             .iter()
             .filter(|t| t.filter)
-            .flat_map(|t| (t.range.c1..=t.range.c2).map(move |c| (t.range.r1, c)))
+            .map(|t| t.range)
+            .chain(self.sheets[si].filter.as_ref().map(|f| f.range))
+            .flat_map(|t| (t.c1..=t.c2).map(move |c| (t.r1, c)))
             .collect();
         let base_size = self.base_size();
         let sheet = &self.sheets[si];
@@ -4876,10 +4889,14 @@ impl Builder<'_> {
             if style.wrap == Some(true) {
                 w = w.min(40.0);
             }
-            w += f64::from(style.indent.unwrap_or(0)) * 1.2;
-            if filters.contains(&(r, c)) {
-                w += 2.6;
-            }
+            let moved = f64::from(style.indent.unwrap_or(0)) * 1.2;
+            let right = style.align.and_then(|a| a.h) == Some(crate::style::HAlign::Right);
+            w += match (filters.contains(&(r, c)), right) {
+                // Moved in from the right, the text leaves room for the button.
+                (true, true) => moved.max(2.6),
+                (true, false) => moved + 2.6,
+                _ => moved,
+            };
             let e = need.entry(c).or_insert(0.0);
             *e = e.max(w);
         }

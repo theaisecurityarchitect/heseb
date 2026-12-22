@@ -19,7 +19,7 @@ use crate::steps::Steps;
 use crate::xml::{escape_attr, escape_text};
 
 /// The width of a column in pixels, from its width in characters.
-fn column_pixels(width: f64) -> f64 {
+pub(crate) fn column_pixels(width: f64) -> f64 {
     if width <= 0.0 {
         0.0
     } else if width < 1.0 {

@@ -1830,6 +1830,13 @@ fn read_edit(
     let mut cx = Cx::new(64);
     let crate::Description { value, sets, words } =
         crate::read_description(json, data, limits, crate::filling::For::Changes, &mut cx)?;
+    if value.get("sheets").is_some_and(Json::is_object) {
+        return Err(Error::Invalid(vec![Problem {
+            path: "/sheets".into(),
+            message: "expected a list of steps, found an object".into(),
+            hint: Some("write \"sheets\": [{ \"copy\": \"May\", \"as\": \"June\" }]; the content of a sheet goes under \"cells\": { \"May\": { \"B2\": 42 } }".into()),
+        }]));
+    }
     let edit = Edit::decode(&value, &mut cx);
     let none = BTreeMap::new();
     let named = edit.as_ref().map_or(&none, |e| &e.styles);

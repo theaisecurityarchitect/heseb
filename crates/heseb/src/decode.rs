@@ -784,7 +784,9 @@ impl<T: Decode> Decode for Box<T> {
 impl<T: Decode> Decode for Vec<T> {
     fn decode(v: &Value, cx: &mut Cx) -> Option<Self> {
         let Value::Array(items) = v else {
-            cx.expected("an array", v);
+            let hint = matches!(v, Value::Object(_))
+                .then(|| "write a list, also for a single one: [ { … } ]".to_owned());
+            cx.error(format!("expected an array, found {}", describe(v)), hint);
             return None;
         };
         if !cx.takes::<T>(items.len()) {

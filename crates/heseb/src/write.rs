@@ -10,6 +10,7 @@ mod bulk;
 mod comments;
 mod newer;
 mod post;
+pub(crate) use post::column_pixels;
 pub(crate) use post::shared_items;
 mod shades;
 mod slicers;

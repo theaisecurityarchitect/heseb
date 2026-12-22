@@ -379,6 +379,63 @@ pub fn parse_with_data_from(
     parse_with(json, Handed { json: data, tables }, limits)
 }
 
+/// Changes that are taken for a new workbook, and sheets by name in place of a
+/// list: both are said once and with the way out, in place of the many
+/// problems that follow from them.
+fn misplaced(map: &serde_json::Map<String, serde_json::Value>) -> Option<Error> {
+    const OF_CHANGES: [&str; 8] = [
+        "cells",
+        "add",
+        "tables",
+        "layout",
+        "remove",
+        "rows",
+        "columns",
+        "row_heights",
+    ];
+    if let Some(name) = map.get("edit") {
+        let name = name.as_str().map_or_else(
+            || "a workbook".to_owned(),
+            |n| format!("\"{}\"", n.chars().take(60).collect::<String>()),
+        );
+        return Some(invalid(
+            "/edit",
+            format!("these are changes to {name}, not a new workbook"),
+            Some("hand them over as changes together with that workbook: heseb edit <workbook> <changes.json> -o <output>, or heseb::edit::edit_named in the library; for a new workbook leave out \"edit\"".into()),
+        ));
+    }
+    let Some(sheets) = map.get("sheets") else {
+        let given: Vec<String> = (OF_CHANGES.iter().filter(|k| map.contains_key(**k)))
+            .map(|k| format!("\"{k}\""))
+            .collect();
+        return (!given.is_empty()).then(|| {
+            invalid(
+                "",
+                format!(
+                    "{} without \"sheets\" are changes to a workbook that exists, but nothing says to which",
+                    given.join(", ")
+                ),
+                Some("to change a workbook, name it: \"edit\": \"report.xlsx\", and leave its content alone; only a new workbook has \"sheets\": [{ \"name\": \"Sales\", \"rows\": [[\"Item\", \"Net\"], [\"Desk\", 320]] }]".into()),
+            )
+        });
+    };
+    let one = sheets.as_object()?;
+    // { "Sales": { … } }: the names stand where a list belongs.
+    let by_name = one.iter().find(|(_, v)| v.is_object());
+    let is_sheet = one.contains_key("name") || one.contains_key("rows");
+    let name = (by_name.map(|(k, _)| k.as_str()))
+        .filter(|k| !is_sheet && build::check_sheet_name(k).is_ok())
+        .unwrap_or("Sales");
+    Some(invalid(
+        "/sheets",
+        "expected a list of sheets, found an object".into(),
+        Some(format!(
+            "write \"sheets\": [{{ \"name\": {}, \"rows\": [[\"Item\", \"Net\"], [\"Desk\", 320]] }}]",
+            serde_json::Value::from(name)
+        )),
+    ))
+}
+
 /// Like [`parse`], with all the data that is handed over: it is laid over
 /// the data of the workbook, where both have a name.
 pub fn parse_with(json: &str, data: Handed<'_>, limits: &Limits) -> Result<Workbook, Error> {
@@ -407,6 +464,9 @@ pub fn parse_with(json: &str, data: Handed<'_>, limits: &Limits) -> Result<Workb
             Some("start with { \"heseb\": 1, \"sheets\": [ ... ] }".into()),
         ));
     };
+    if let Some(e) = misplaced(map) {
+        return Err(e);
+    }
     let version_hint = Some(format!("write \"heseb\": {}", model::FORMAT_VERSION));
     match map.get("heseb") {
         None => {

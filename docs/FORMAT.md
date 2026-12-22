@@ -390,6 +390,12 @@ A column with a `formula` is calculated in every row; its cells are left out
 of the rows. `total` is one of `sum`, `average`, `count`, `count-numbers`,
 `min`, `max`, `stddev`, `var`.
 
+A heading stands like its column: to the right over numbers and dates, to the
+left over texts. The same goes for a row of nothing but texts that is bold or
+kept in place by `freeze`, right above its data, outside of tables. An `align`
+or `indent` of your own, in `header_style` or in the style of the cell, always
+wins.
+
 In a column with a date format, a text such as `"2026-01-31"` becomes a
 date. That is the one place where a text does not stay text, because JSON
 data has no dates of its own.
@@ -1015,6 +1021,19 @@ calculate is an error there.
 | `header`, `footer` | `left`, `center`, `right`. In them `{page}`, `{pages}`, `{date}`, `{time}`, `{file}` and `{sheet}` are filled in. |
 | `gridlines`, `headings`, `center_horizontally`, `center_vertically`, `black_and_white`, `across_first`, `first_page` | Details. |
 | `breaks_after_rows`, `breaks_after_columns` | Where new pages start: row numbers and column letters. |
+
+A chart or a picture should not be cut in two by the edge of a page. Heseb
+estimates where the pages end (for A4 and Letter if no `paper` is named). If
+nothing is said of `scale`, `fit`, `area` or breaks, it starts a new page
+before the drawing, or prints the sheet somewhat smaller, but not under half
+its size. Where you did say something, that stays, and a warning names the
+drawing that would be cut and says what to do. It is an estimate: the printer, its fonts and
+heights of rows that Excel sets by itself can move an edge. Shapes and text
+boxes are not looked at, and neither is a drawing below row 200,000 or, over
+all sheets, after a million rows were measured.
+
+Headings and pages are arranged in new workbooks only; changes to a workbook
+that exists leave both as they are.
 
 ## Protection
 
