@@ -2296,3 +2296,44 @@ fn days_written_as_dates_count_from_1904_too() {
     let (s, _) = data_after(&zip_of(&parts), r#"{ "B1": { "formula": "=A1+1" } }"#);
     assert!(cell(&s, "B1").contains("<v>44592</v>"), "{s}");
 }
+
+/// The changes may name the workbook they are for, as one of the files.
+#[test]
+fn the_changes_may_name_their_workbook() {
+    use heseb::edit::{edit_named, edit_with_files};
+    use heseb::{Files, Handed};
+    let limits = Limits::default();
+    let book = |n: u32| {
+        let doc = format!(r#"{{ "heseb": 1, "sheets": [{{ "name": "S", "rows": [[{n}]] }}] }}"#);
+        heseb::render(&doc, &limits).expect("a workbook").xlsx
+    };
+    let mut files = Files::new();
+    assert!(files.insert("report.xlsx", book(1)));
+    let change = r#"{ "heseb": 1, "edit": "report.xlsx", "cells": { "S": { "B1": 5 } } }"#;
+    let plain = r#"{ "heseb": 1, "cells": { "S": { "B1": 5 } } }"#;
+    let named = edit_named(change, Handed::default(), &files, &limits).expect("changed");
+    let same = edit(&book(1), plain, &limits).expect("changed");
+    assert_eq!(named.xlsx, same.xlsx);
+    // A workbook that is handed over itself counts, whatever the name says.
+    for files in [&files, &Files::new()] {
+        let done = edit_with_files(&book(2), change, Handed::default(), files, &limits);
+        let want = edit(&book(2), plain, &limits).expect("changed").xlsx;
+        assert_eq!(done.expect("changed").xlsx, want);
+    }
+    let refused =
+        |json: &str, files: &Files| match edit_named(json, Handed::default(), files, &limits) {
+            Err(Error::Invalid(p)) => p[0].clone(),
+            other => panic!("{other:?}"),
+        };
+    let p = refused(&change.replace("report", "reprot"), &files);
+    assert_eq!(p.path, "/edit");
+    assert!(p.message.contains("no file named \"reprot.xlsx\""), "{p}");
+    assert!(p.hint.is_some_and(|h| h.contains("report.xlsx")));
+    let p = refused(plain, &files);
+    assert!(p.message.contains("do not say which workbook"), "{p}");
+    refused(change, &Files::new());
+    assert_eq!(
+        refused(&change.replace("\"report.xlsx\"", "7"), &files).path,
+        "/edit"
+    );
+}

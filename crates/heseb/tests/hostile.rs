@@ -2880,3 +2880,170 @@ fn existing_workbooks_are_bounded_by_the_caller() {
     assert!(heseb::edit::inspect(&xlsx, &enough).is_ok());
     assert!(heseb::edit::edit(&xlsx, change, &enough).is_ok());
 }
+
+/// Where nothing new may reach out, what a workbook already held is named
+/// with its place, as far as the changes left it there.
+#[test]
+fn what_was_there_before_is_named_with_its_place() {
+    let closed = Limits {
+        closed: true,
+        ..Limits::default()
+    };
+    let names = "<definedName name=\"Rel\">_xlfn.WEBSERVICE(\"https://a/\")</definedName>";
+    let sheet = "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c>\
+        <c r=\"B1\"><f>_xlfn.WEBSERVICE(\"https://a/\"&amp;A1)</f></c>\
+        <c r=\"C1\"><f>HYPERLINK(\"https://a.example/\",\"a\")</f></c>\
+        <c r=\"D1\"><f>LEN(\"WEBSERVICE(1)\")</f></c>\
+        <c r=\"E1\"><f>[1]S!A1</f></c>\
+        <c r=\"F1\"><f t=\"shared\" ref=\"F1:F2\" si=\"0\">_xlfn.IMAGE(A1)</f></c></row>\
+        <row r=\"2\"><c r=\"F2\"><f t=\"shared\" si=\"0\"/></c></row></sheetData>\
+        <conditionalFormatting sqref=\"A1\"><cfRule type=\"expression\" priority=\"1\"><formula>_xlfn.WEBSERVICE(A1)=1</formula></cfRule></conditionalFormatting>";
+    let file = template(names, sheet);
+    let said = |change: &str, limits: &Limits| -> Vec<String> {
+        let done = edit(&file, change, limits).expect("changed");
+        let all = done.warnings.into_iter().map(|w| w.message);
+        all.filter(|m| m.contains("already held")).collect()
+    };
+    let change = r#"{ "heseb": 1, "cells": { "Invoice": { "A1": 2 } } }"#;
+    let all = said(change, &closed);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains("held 6 formula(s)"), "{all:?}");
+    for place in [
+        "WEBSERVICE in Invoice!B1",
+        "references to other workbooks in Invoice!E1",
+        "IMAGE in Invoice!F1",
+        "IMAGE in Invoice!F2",
+        "WEBSERVICE in the name \"Rel\"",
+        "WEBSERVICE in a rule on the sheet \"Invoice\"",
+    ] {
+        assert!(all[0].contains(place), "{place}: {all:?}");
+    }
+    for not in ["Invoice!C1", "Invoice!D1"] {
+        assert!(!all[0].contains(not), "{not}: {all:?}");
+    }
+    // Only where it was asked for that nothing may reach out.
+    assert!(said(change, &Limits::default()).is_empty());
+    // What the change takes out is gone.
+    let all = said(
+        r#"{ "heseb": 1, "cells": { "Invoice": { "B1": null, "E1": 3 } } }"#,
+        &closed,
+    );
+    assert!(all[0].contains("held 4 formula(s)"), "{all:?}");
+    assert!(!all[0].contains("Invoice!B1"), "{all:?}");
+    // A place each for the first, and a count of the others.
+    let cells: String = (1..=50)
+        .map(|r| format!("<row r=\"{r}\"><c r=\"A{r}\"><f>_xlfn.WEBSERVICE(\"a\")</f></c></row>"))
+        .collect();
+    let many = template("", &format!("<sheetData>{cells}</sheetData>"));
+    let change = r#"{ "heseb": 1, "cells": { "Invoice": { "B1": 2 } } }"#;
+    let done = edit(&many, change, &closed).expect("changed");
+    let first = &done.warnings[0].message;
+    assert!(first.contains("held 50 formula(s)"), "{first}");
+    assert!(first.ends_with("and 30 more"), "{first}");
+    // Macros and connections as well; a plain workbook says nothing.
+    let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="x.bin"/></Relationships>"#;
+    let plain = "<sheetData/>";
+    let mut parts: Vec<(String, Vec<u8>)> = unzip(&template("", plain)).into_iter().collect();
+    let done = edit(&zip_of(&parts), change, &closed).expect("changed");
+    assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+    parts.push(("xl/drawings/_rels/drawing9.xml.rels".into(), rels.into()));
+    let done = edit(&zip_of(&parts), change, &closed).expect("changed");
+    assert!(done.warnings[0].message.contains("macros (1)"));
+}
+
+/// Spellings that the reader of formulas takes for something else, names of
+/// the workbook that are called like functions, and files with damage.
+#[test]
+fn odd_ways_out_are_found_and_harmless_ones_are_not() {
+    let closed = Limits {
+        closed: true,
+        ..Limits::default()
+    };
+    let names = "<definedName name=\"Run\">_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)</definedName>\
+        <definedName name=\"Image\">Data!$B$1</definedName>\
+        <definedName name=\"Call\" localSheetId=\"1\">_xlfn.LAMBDA(_xlpm.x,_xlpm.x)</definedName>\
+        <definedName name=\"Uses\">Run+Image</definedName>";
+    let book = |formula: &str| {
+        template(
+            names,
+            &format!("<sheetData><row r=\"1\"><c r=\"A1\"><f>{formula}</f></c></row></sheetData>"),
+        )
+    };
+    let change = r#"{ "heseb": 1, "cells": { "Invoice": { "H1": 2 } } }"#;
+    let long = format!(
+        "HYPERLINK(\"https://a/\",\"x\")&amp;\"{}\"",
+        "a".repeat(9000)
+    );
+    for (formula, want) in [
+        ("WEBSERVICE (A2)", Some("WEBSERVICE in")),
+        ("_xlfn.WEBSERVICE (A2)", Some("WEBSERVICE in")),
+        ("1+EXEC (A2)", Some("EXEC in")),
+        ("_xlfn.MAP(A2:A3,_xlfn.WEBSERVICE)", Some("WEBSERVICE in")),
+        ("IF(1,HYPERLINK)(A2)", Some("HYPERLINK in")),
+        ("CALL(A2)", Some("CALL in")),
+        (
+            "HYPERLINK(A2)&amp;WEBSERVICE(A2)",
+            Some("HYPERLINK and WEBSERVICE in"),
+        ),
+        (
+            "HYPERLINK(\"https://a/\",\"x\")&amp;[1]S!A1",
+            Some("references to other workbooks in"),
+        ),
+        (
+            long.as_str(),
+            Some("HYPERLINK, in a formula Heseb cannot read, in"),
+        ),
+        ("RUN(1)&amp;HYPERLINK(\"https://a/\",\"x\")", None),
+        ("RUN(1)", None),
+        ("Image+1", None),
+        ("_xlfn.LET(_xlpm.webservice,1,_xlpm.webservice+1)", None),
+    ] {
+        let done = edit(&book(formula), change, &closed).expect(formula);
+        let said = done
+            .warnings
+            .iter()
+            .find(|w| w.message.contains("already held"));
+        match want {
+            Some(want) => {
+                let said = said.map_or("", |w| w.message.as_str());
+                assert!(
+                    said.contains(&format!("kept: {want} Invoice!A1")),
+                    "{formula}: {said}"
+                );
+            }
+            None => assert!(said.is_none(), "{formula}: {said:?}"),
+        }
+    }
+    // A copy of the sheet is refused for the same.
+    let copy = r#"{ "heseb": 1, "sheets": [{ "copy": "Invoice", "as": "Two" }] }"#;
+    for (formula, out) in [
+        ("WEBSERVICE (A2)", true),
+        ("EXEC (A2)", true),
+        ("IF(1,_xlfn.WEBSERVICE)(A2)", true),
+        ("RUN(1)", false),
+        ("Image+1", false),
+        ("Uses", false),
+    ] {
+        assert_eq!(
+            edit(&book(formula), copy, &closed).is_err(),
+            out,
+            "{formula}"
+        );
+    }
+    // Damage elsewhere does not hide what was found.
+    let mut parts: Vec<(String, Vec<u8>)> =
+        unzip(&book("_xlfn.WEBSERVICE(A2)")).into_iter().collect();
+    parts.push(("xl/zz/_rels/x.xml.rels".into(), "<Relationships><a".into()));
+    let done = edit(&zip_of(&parts), change, &closed).expect("changed");
+    assert!(
+        done.warnings[0]
+            .message
+            .contains("WEBSERVICE in Invoice!A1")
+    );
+    assert!(done.warnings[1].message.contains("cannot tell"));
+    // Each first cell of a group is judged by what it says itself.
+    let sheet = "<sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A2\" si=\"0\">_xlfn.IMAGE(B1)</f></c>\
+        <c r=\"C1\"><f t=\"shared\" ref=\"C1:C2\" si=\"0\">B1+1</f></c></row></sheetData>";
+    let done = edit(&template("", sheet), change, &closed).expect("changed");
+    assert!(done.warnings[0].message.contains("held 1 formula(s)"));
+}

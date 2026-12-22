@@ -1,7 +1,7 @@
 //! Checks a formula without calculating it: known functions, the right
 //! number of arguments, and references that exist.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::ast::{BinOp, ErrKind, Expr, SheetRef, TableItem, UnOp};
@@ -113,11 +113,31 @@ fn called(e: &Expr) -> Option<String> {
     }
 }
 
-/// What a call reaches that looks like one of a parameter and is none.
+/// What a call reaches that looks like one of a parameter and is none, or a
+/// function whose name the reader took for a name: `WEBSERVICE (A1)`, or
+/// `MAP(A1:A2,WEBSERVICE)` as a file has it.
 fn run_by(e: &Expr, bound: bool) -> Option<&'static str> {
     match e {
         Expr::Apply(..) if !bound => functions::runs(&called(e)?),
+        Expr::Name(_) if !bound => {
+            let name = named(e)?;
+            if name == "HYPERLINK" {
+                return Some("HYPERLINK");
+            }
+            functions::reaches_out(&name).or_else(|| functions::runs(&name))
+        }
         _ => None,
+    }
+}
+
+/// The name a part of a formula calls or stands for, in capitals and without
+/// the mark of a newer function.
+fn named(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Name(n) => {
+            Some(super::parse::strip_prefixes(&n.to_ascii_lowercase()).to_ascii_uppercase())
+        }
+        _ => called(e),
     }
 }
 
@@ -279,13 +299,32 @@ impl NameGraph {
 
 /// The first that the formula of a name does itself to reach out of the
 /// workbook. In a name, unlike in a cell, `RUN` and its like may well be the
-/// functions of that name.
-pub fn first_way_out(expr: &Expr, text: &str) -> Option<&'static str> {
+/// functions of that name; only a name that is not called is one that
+/// `is_name` knows.
+pub fn first_way_out(
+    expr: &Expr,
+    text: &str,
+    is_name: &dyn Fn(&str) -> bool,
+) -> Option<&'static str> {
     let mut first = None;
     walk_bound(expr, &unmarked(text), |e, bound| {
-        first = first.or_else(|| way_out(e, &|_| false).or_else(|| run_by(e, bound)));
+        let own = || matches!(e, Expr::Name(n) if is_name(n));
+        let way = || way_out(e, &|_| false).or_else(|| run_by(e, bound).filter(|_| !own()));
+        first = first.or_else(way);
     });
     first
+}
+
+/// All that a formula in a cell or a rule of a file does itself to reach out
+/// of the workbook or to run something. `is_name` knows the names of the
+/// workbook.
+pub fn ways_out(expr: &Expr, text: &str, is_name: &dyn Fn(&str) -> bool) -> BTreeSet<&'static str> {
+    let mut all = BTreeSet::new();
+    walk_bound(expr, &unmarked(text), |e, bound| {
+        let own = || named(e).is_some_and(|n| is_name(&n));
+        all.extend(way_out(e, is_name).or_else(|| run_by(e, bound).filter(|_| !own())));
+    });
+    all
 }
 
 /// Calls `f` with every part of a formula, and whether it is a name to which
@@ -377,7 +416,7 @@ fn note_open(expr: &Expr, open: &HashSet<String>, eng: &Engine, sheet: u32) -> V
             outside(what, None, eng, &mut out);
             return;
         }
-        let own = || called(e).is_some_and(|n| eng.name(&n, sheet).is_some());
+        let own = || named(e).is_some_and(|n| eng.name(&n, sheet).is_some());
         if let Some(what) = run_by(e, bound).filter(|_| !own()) {
             outside(what, None, eng, &mut out);
             return;

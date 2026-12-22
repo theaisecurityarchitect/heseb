@@ -64,6 +64,11 @@ let done = heseb::edit::edit_with_files(&xlsx, &changes_json, handed, &files, &l
 let seen: serde_json::Value = heseb::edit::inspect(&xlsx, &limits)?;
 ```
 
+Where the changes name their workbook themselves, as in
+`"edit": "report.xlsx"`, `heseb::edit::edit_named(&changes_json, handed,
+&files, &limits)` takes it from `files`, up to 64 MB. `edit_with_files`
+accepts the key too, but changes the bytes it was given.
+
 Encrypted workbooks are opened first with
 `office_lock::unlock(&bytes, password)`, and
 `office_lock::lock(&xlsx, password)` encrypts the result again
@@ -106,7 +111,9 @@ closest one.
   bytes.
 - `closed`: refuses formulas that reach out of the workbook (`WEBSERVICE`,
   `IMAGE`, links other than to pages, mail and places in the workbook).
-  Without it they are allowed, and a warning names them.
+  Without it they are allowed, and a warning names them. A workbook that is
+  changed keeps those it already held; with `closed`, a warning names them with their
+  cells.
 
 There is no limit on memory itself. Memory follows from the counts: about
 170 bytes per cell when writing, and about twice that with a formula in every

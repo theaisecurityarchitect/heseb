@@ -111,7 +111,8 @@ pub struct Limits {
     /// Whether new formulas may not reach out of the workbook: `WEBSERVICE`,
     /// `IMAGE` and their like, and `HYPERLINK` to anything but pages, mail
     /// and places in the workbook. Without it they are allowed, and a
-    /// warning names them.
+    /// warning names them. An existing workbook keeps those it already
+    /// held; a warning then names them with their cells.
     pub closed: bool,
 }
 

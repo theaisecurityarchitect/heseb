@@ -62,6 +62,7 @@ mod slicers;
 mod styles;
 mod timelines;
 mod unpivot;
+mod ways;
 
 pub use add::{EditAdd, EditRemove, Which};
 pub use layout::{EditLayout, EditPrint, EditTableOver, OrNot};
@@ -195,6 +196,8 @@ object! {
     pub struct Edit {
         /// The version of the format: 1.
         pub heseb: u32,
+        /// The workbook to change, by the name of a file handed over: "report.xlsx". It may be left out where the workbook itself is handed over, which then counts.
+        pub edit: Option<String>,
         /// Changes of the sheets themselves, done first and in order: [{ "copy": "May", "as": "June" }, { "remove": "Draft" }]. Everything else names the sheets as they are called afterwards.
         pub sheets: Vec<EditSheet>,
         /// New content and looks for cells, by sheet and place: { "Invoice": { "B2": 42, "C5:C9": null, "A1:D1": { "bold": true, "fill": "#DDEBF7" } } }.
@@ -1135,7 +1138,7 @@ impl Work<'_, '_> {
         if changed {
             let ways = names.iter().enumerate().filter_map(|(i, n)| {
                 let what = match n.expr {
-                    Some(e) => first_way_out(e, n.text),
+                    Some(e) => first_way_out(e, n.text, &|name| graph.knows(name, n.sheet)),
                     None => crate::book::calls_out(n.text),
                 };
                 Some((i, what?))
@@ -1894,6 +1897,23 @@ fn read_limits(limits: &Limits) -> ReadLimits {
     out
 }
 
+/// The bounds for a workbook of `len` bytes that Heseb has changed: the
+/// changes may have made it larger than a file that is given.
+fn roomy_limits(limits: &Limits, len: usize) -> ReadLimits {
+    let mut bounds = read_limits(limits);
+    let p = &mut bounds.package;
+    p.file_bytes = p.file_bytes.max(len);
+    p.part_bytes = p.part_bytes.saturating_mul(2);
+    p.total_bytes = p.total_bytes.saturating_mul(2);
+    p.parts = p.parts.saturating_mul(2);
+    bounds.sheets = usize::MAX;
+    bounds.cells = bounds.cells.saturating_mul(2);
+    bounds.tables = usize::MAX;
+    bounds.names = usize::MAX;
+    bounds.strings = usize::MAX;
+    bounds
+}
+
 /// Changes an existing workbook as the instructions say.
 pub fn edit(xlsx: &[u8], json: &str, limits: &Limits) -> Result<Edited, Error> {
     edit_with_data(xlsx, json, None, limits)
@@ -1936,8 +1956,61 @@ pub fn edit_with(
     edit_with_files(xlsx, json, data, &Files::new(), limits)
 }
 
+/// Changes the workbook the instructions name themselves, as in
+/// `"edit": "report.xlsx"`: it is one of `files`, beside the pictures. A file
+/// there has at most [`crate::files::MAX_FILE_BYTES`]; a larger workbook goes
+/// to [`edit_with_files`].
+pub fn edit_named(
+    json: &str,
+    data: Handed<'_>,
+    files: &Files,
+    limits: &Limits,
+) -> Result<Edited, Error> {
+    change(None, json, data, files, limits)
+}
+
+/// The workbook among the files that the instructions name.
+fn named_workbook<'f>(name: Option<&str>, files: &'f Files) -> Result<&'f [u8], Error> {
+    let known: Vec<&str> = files.names().collect();
+    let (path, message) = match name {
+        Some(name) => match files.get(name) {
+            Some(file) => return Ok(file),
+            None => {
+                let short: String = name.chars().take(60).collect();
+                (
+                    "/edit",
+                    format!("no file named \"{short}\" was handed over"),
+                )
+            }
+        },
+        None => (
+            "",
+            "the changes do not say which workbook they are for".into(),
+        ),
+    };
+    let hint = name.and_then(|n| suggest(n, &known)).unwrap_or_else(|| {
+        if known.is_empty() {
+            "hand the workbook over with the files, and name it: \"edit\": \"report.xlsx\"".into()
+        } else {
+            let some: Vec<&str> = known.iter().take(30).copied().collect();
+            let more = if known.len() > some.len() {
+                ", …"
+            } else {
+                ""
+            };
+            format!("the files handed over are: {}{more}", some.join(", "))
+        }
+    });
+    Err(Error::Invalid(vec![Problem {
+        path: path.into(),
+        message,
+        hint: Some(hint),
+    }]))
+}
+
 /// Like [`edit_with`]; `files` are the pictures the instructions may name.
-/// Heseb opens no files itself.
+/// Heseb opens no files itself. `xlsx` is what is changed, also where the
+/// instructions name a workbook with "edit".
 pub fn edit_with_files(
     xlsx: &[u8],
     json: &str,
@@ -1945,7 +2018,21 @@ pub fn edit_with_files(
     files: &Files,
     limits: &Limits,
 ) -> Result<Edited, Error> {
+    change(Some(xlsx), json, data, files, limits)
+}
+
+fn change(
+    xlsx: Option<&[u8]>,
+    json: &str,
+    data: Handed<'_>,
+    files: &Files,
+    limits: &Limits,
+) -> Result<Edited, Error> {
     let (mut edit, words, named) = read_edit(json, data, limits)?;
+    let xlsx = match xlsx {
+        Some(xlsx) => xlsx,
+        None => named_workbook(edit.edit.as_deref(), files)?,
+    };
     let pivots = pivots::Asked::of(&mut edit);
     let whole = Edit {
         remove: edit.remove.clone(),
@@ -2037,6 +2124,11 @@ pub fn edit_with_files(
     let mut said = HashSet::new();
     let once = |w: &Problem| said.insert((w.path.clone(), w.message.clone()));
     edited.warnings.retain(once);
+    if limits.closed {
+        // Nothing new reaches out: what still does came with the workbook.
+        let old = ways::kept(&edited.xlsx, &roomy_limits(limits, edited.xlsx.len()));
+        edited.warnings.splice(0..0, old);
+    }
     Ok(edited)
 }
 
@@ -2079,17 +2171,7 @@ fn run(
     );
     let mut bounds = read_limits(limits);
     if !matches!(step, Step::First { .. }) {
-        // The changes may have made it larger than a file that is given.
-        let p = &mut bounds.package;
-        p.file_bytes = p.file_bytes.max(xlsx.len());
-        p.part_bytes = p.part_bytes.saturating_mul(2);
-        p.total_bytes = p.total_bytes.saturating_mul(2);
-        p.parts = p.parts.saturating_mul(2);
-        bounds.sheets = usize::MAX;
-        bounds.cells = bounds.cells.saturating_mul(2);
-        bounds.tables = usize::MAX;
-        bounds.names = usize::MAX;
-        bounds.strings = usize::MAX;
+        bounds = roomy_limits(limits, xlsx.len());
     }
     let book = Book::open(xlsx, &bounds).map_err(Error::Input)?;
     let mut w = Work {

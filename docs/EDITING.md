@@ -46,6 +46,12 @@ more cells, and for formulas that use a name of the workbook that reaches out
 or that Heseb cannot read. A copy or such a rule that calls a function Heseb does not know,
 such as one of a macro or an add-in, is refused too.
 
+What the workbook held before is kept, also with `--closed`. Warnings then name
+it as far as it is still there after the changes: up to 20 formulas with their
+cell, name, rule or table and the number of the others, and what else is
+listed under `outside`, such as macros and data connections. Links
+to pages and mail are not among them.
+
 ## The changes
 
 ```json
@@ -65,7 +71,10 @@ such as one of a macro or an add-in, is refused too.
 ```
 
 `heseb` is the version of the format and must be 1. Everything else is
-optional. A key Heseb does not know is an error, with a suggestion.
+optional. `"edit": "invoice.xlsx"` may name the workbook the changes are for:
+`heseb::edit::edit_named` takes it from the files handed over. On the command
+line, and wherever else the workbook itself is handed over, that one is
+changed and the name is not looked at. A key Heseb does not know is an error, with a suggestion.
 
 ### Content
 

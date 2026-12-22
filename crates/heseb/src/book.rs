@@ -409,6 +409,19 @@ pub fn relationships(
 /// name, and how often.
 pub type Outside = BTreeMap<String, usize>;
 
+/// A place in a file, other than a cell, for something that may reach out of
+/// it or run.
+pub enum Holder<'h> {
+    /// A part or a link the file brings along, by what it is.
+    File(&'h str),
+    /// The formula of a defined name: the name, and what it says.
+    Name(&'h str, &'h str),
+    /// A formula of a rule on a sheet: the sheet, as an index.
+    Rule(usize, &'h str),
+    /// A formula of a table: the table, as an index.
+    Table(usize, &'h str),
+}
+
 /// Goes over what in a stored formula reaches out of the workbook or runs
 /// something: functions, other workbooks, other programs.
 fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
@@ -559,6 +572,19 @@ impl<'a> Book<'a> {
     pub fn outside(&mut self) -> Result<Outside, String> {
         let mut out = Outside::new();
         let own = self.names_like_functions();
+        self.each_holder(&mut |h| match h {
+            Holder::File(what) => *out.entry(what.to_owned()).or_default() += 1,
+            Holder::Name(_, formula) => outside_calls(formula, &mut out),
+            Holder::Rule(_, formula) | Holder::Table(_, formula) => {
+                calls_in_cell(formula, &own, &mut out);
+            }
+        })?;
+        Ok(out)
+    }
+
+    /// Goes over the parts and links of the file that reach out of it or could
+    /// run, and over all formulas outside of cells, whatever they do.
+    pub fn each_holder(&mut self, found: &mut dyn FnMut(Holder<'_>)) -> Result<(), String> {
         let all: Vec<String> = self.pkg.names().map(str::to_owned).collect();
         for part in all {
             if !part.to_ascii_lowercase().ends_with(".rels") {
@@ -577,18 +603,27 @@ impl<'a> Book<'a> {
                 let kind = attr(attrs, "Type").unwrap_or_default();
                 let target = attr(attrs, "Target").unwrap_or_default();
                 if let Some(what) = outside_kind(&kind, external, &target) {
-                    *out.entry(what).or_default() += 1;
+                    found(Holder::File(&what));
                 }
             }
         }
         for n in &self.names {
-            outside_calls(&n.refers, &mut out);
+            found(Holder::Name(&n.name, &n.refers));
         }
         // The formulas of rules and of the columns of tables.
-        let sheets = self.sheets.iter().filter(|s| s.cells).map(|s| &s.part);
-        let tables = self.tables.iter().map(|t| &t.part);
-        let parts: Vec<String> = sheets.chain(tables).cloned().collect();
-        for part in parts {
+        let sheets = self.sheets.iter().enumerate().filter(|(_, s)| s.cells);
+        let sheets = sheets.map(|(i, s)| (false, i, s.part.clone()));
+        let tables = self.tables.iter().enumerate();
+        let tables = tables.map(|(i, t)| (true, i, t.part.clone()));
+        let parts: Vec<(bool, usize, String)> = sheets.chain(tables).collect();
+        for (table, i, part) in parts {
+            let mut say = |formula: &str| {
+                found(if table {
+                    Holder::Table(i, formula)
+                } else {
+                    Holder::Rule(i, formula)
+                });
+            };
             let text = self.pkg.read_text(&part)?;
             let mut r = Reader::new(&text);
             let mut in_cells = false;
@@ -597,7 +632,7 @@ impl<'a> Book<'a> {
                     // The values of a scale of colours may be formulas.
                     Token::Start { name, attrs, .. } if local(name) == "cfvo" => {
                         if let Some(v) = attr(attrs, "val") {
-                            calls_in_cell(&v, &own, &mut out);
+                            say(&v);
                         }
                         continue;
                     }
@@ -622,11 +657,11 @@ impl<'a> Book<'a> {
                 };
                 if rule && !empty {
                     let formula = r.text().map_err(|e| bad(&part, e))?;
-                    calls_in_cell(&formula, &own, &mut out);
+                    say(&formula);
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Opens a workbook and reads its outline: sheets, names, shared texts
