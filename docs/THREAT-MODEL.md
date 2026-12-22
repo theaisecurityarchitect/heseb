@@ -89,7 +89,7 @@ opens no files at all.
 
 | ID | Threat | Control | Test | Status |
 |---|---|---|---|---|
-| H31 | A malicious or faulty dependency | Few of them, a lock file, only crates.io and the template crate of Medu from its repository at a fixed commit (`cargo deny` allows no other git source), `cargo deny` for known faults and licences. The fuzzers and libFuzzer, which is C++, stay out of the workspace | run by hand | ◐ nothing runs it by itself yet |
+| H31 | A malicious or faulty dependency | Few of them, a lock file, only crates.io and the template crate of Medu from its repository at a fixed commit (`cargo deny` allows no other git source), `cargo deny` for known faults and licences. The fuzzers and libFuzzer, which is C++, stay out of the workspace | `.github/workflows/dependencies.yml`, for every change and once a week | ◐ it finds only what has been reported; the code of the packages is not read line by line |
 
 ### Heseb inside another program
 
