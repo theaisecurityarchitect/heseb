@@ -52,8 +52,9 @@ workbook they write with it; edit and inspect open one that is encrypted
 with it.
 --closed refuses new formulas that reach out of the workbook when Excel
 calculates them, such as WEBSERVICE and IMAGE, and links by HYPERLINK to files
-or programs. Without it a warning names them. What an existing workbook
-already holds stays; inspect lists it as outside.
+or programs. Without it a warning names them. edit then also refuses a workbook
+that still holds anything of the kind after the changes: formulas, macros,
+controls, embedded files, or parts from outside. inspect lists it as outside.
 --json prints problems and warnings as JSON for programs that correct
 their own workbooks.
 

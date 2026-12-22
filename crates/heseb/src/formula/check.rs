@@ -48,8 +48,40 @@ pub fn sound(expr: &Expr, eng: &Engine, sheet: u32, cell: CellRef, table: Option
 /// Whether what follows the # of an address is a place in the workbook.
 /// "[file]S!A1" is one in another.
 pub fn is_inside(place: &str) -> bool {
-    let sheet = place.split_once('!').map_or("", |(s, _)| s);
-    !place.contains(['[', '\\', '/']) && !sheet.contains(':')
+    // Between quotes a | belongs to the name of a sheet.
+    let program = place.split('\'').step_by(2).any(|s| s.contains('|'));
+    if program || place.contains(['\\', '/']) {
+        return false;
+    }
+    match place.split_once('!') {
+        Some((sheet, _)) => !place.contains('[') && !sheet.contains(':'),
+        // Table1[Net], but not [file]S.
+        None if place.ends_with(']') => {
+            let name = place.split('[').next().unwrap_or("");
+            !name.is_empty()
+                && (name.chars()).all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+        }
+        None if place.contains('[') => false,
+        // A colon is that of a range, or it stands behind a program.
+        None => (place.split(',')).all(|one| {
+            one.split_once(':')
+                .is_none_or(|(a, b)| end_of_range(a).is_some_and(|a| end_of_range(b) == Some(a)))
+        }),
+    }
+}
+
+/// Whether one end of a range has a column, and whether it has a row.
+fn end_of_range(end: &str) -> Option<(bool, bool)> {
+    let end = end.trim();
+    let end = end.strip_prefix('$').unwrap_or(end);
+    let digits = end.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let column = end.len() - digits.len();
+    let digits = digits.strip_prefix('$').unwrap_or(digits);
+    let sound = column <= 3
+        && digits.len() <= 7
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && column + digits.len() > 0;
+    sound.then_some((column > 0, !digits.is_empty()))
 }
 
 /// Where a link made by a formula leads, if that is to a page, a mail or a

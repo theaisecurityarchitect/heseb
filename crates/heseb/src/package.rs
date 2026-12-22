@@ -11,6 +11,8 @@ use std::io::{Cursor, Read, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::xml::{attr, in_one_piece};
+
 /// The bounds for a package that is read.
 #[derive(Debug, Clone)]
 pub struct PackageLimits {
@@ -230,7 +232,8 @@ impl<'a> Package<'a> {
         self.spent
     }
 
-    /// A part as text. Parts of a workbook are UTF-8.
+    /// A part as text, with every text in it [in one piece](in_one_piece).
+    /// Parts of a workbook are UTF-8.
     pub fn read_text(&mut self, name: &str) -> Result<String, String> {
         let data = self.read(name)?;
         if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
@@ -238,7 +241,19 @@ impl<'a> Package<'a> {
                 "the part {name} is written in UTF-16; Heseb reads UTF-8"
             ));
         }
-        String::from_utf8(data).map_err(|_| format!("the part {name} is not UTF-8 text"))
+        let text =
+            String::from_utf8(data).map_err(|_| format!("the part {name} is not UTF-8 text"))?;
+        // A sign of CDATA may take several as text, which counts as well.
+        let left =
+            (self.limits.total_bytes.saturating_sub(self.spent)).saturating_add(text.len() as u64);
+        let most = self.limits.part_bytes.min(left);
+        let Some(new) = in_one_piece(&text, most)
+            .map_err(|_| format!("the text of the part {name} is over the limit"))?
+        else {
+            return Ok(text);
+        };
+        self.spent = (self.spent).saturating_add(new.len().saturating_sub(text.len()) as u64);
+        Ok(new)
     }
 
     /// Puts a part in, in place of one of the same name if there is one.
@@ -300,6 +315,26 @@ impl<'a> Package<'a> {
         }
         Ok(out.finish().map_err(|e| write_error(&e))?.into_inner())
     }
+}
+
+/// Whether a relationship leads out of the file: that is said of it, however
+/// it is written.
+pub fn is_external(attrs: &str) -> bool {
+    attr(attrs, "TargetMode").is_some_and(|m| m.trim().eq_ignore_ascii_case("external"))
+}
+
+/// Whether a target is an address outside of the file, whatever is said of
+/// it: `https://a`, `file:///a`, `//server/a` or `\\server\a`.
+pub fn leads_away(target: &str) -> bool {
+    let target = target.trim_start();
+    let scheme = target.split_once(':').is_some_and(|(s, _)| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    let mut first = target.chars();
+    let slash = |c: Option<char>| matches!(c, Some('/' | '\\'));
+    scheme || slash(first.next()) && slash(first.next())
 }
 
 /// The part a relationship points at, from the part that holds it:

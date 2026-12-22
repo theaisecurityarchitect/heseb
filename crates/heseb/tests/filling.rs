@@ -878,7 +878,8 @@ fn odd_parts_are_written_in_the_right_place() {
     let all = parts(&done.xlsx);
     let texts = &all["xl/sharedStrings.xml"];
     assert!(texts.contains("</si><extLst>"), "{texts}");
-    assert!(texts.ends_with("</sst><!-- </bad> -->"), "{texts}");
+    // Comments go where a part is changed.
+    assert!(texts.ends_with("</sst>"), "{texts}");
     let sheet = &all["xl/worksheets/sheet1.xml"];
     assert!(
         sheet.contains("<mergeCells count=\"2\"><mergeCell ref=\"B1:C1\"/><mergeCell ref=\"B2:C2\"/></mergeCells>"),

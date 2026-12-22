@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, Range};
-use crate::package::{Package, PackageLimits, rels_of, resolve};
+use crate::package::{Package, PackageLimits, is_external, leads_away, rels_of, resolve};
 use crate::xml::{Reader, Token, attr, attr_local, local};
 
 /// The bounds for a workbook that is read.
@@ -384,7 +384,7 @@ pub fn relationships(
             if local(name) != "Relationship" {
                 continue;
             }
-            if attr(attrs, "TargetMode").as_deref() == Some("External") {
+            if is_external(attrs) {
                 continue;
             }
             let (Some(id), Some(kind), Some(target)) = (
@@ -581,9 +581,9 @@ impl<'a> Book<'a> {
                 if local(name) != "Relationship" {
                     continue;
                 }
-                let external = attr(attrs, "TargetMode").as_deref() == Some("External");
                 let kind = attr(attrs, "Type").unwrap_or_default();
                 let target = attr(attrs, "Target").unwrap_or_default();
+                let external = is_external(attrs) || leads_away(&target);
                 if let Some(what) = outside_kind(&kind, external, &target) {
                     *out.entry(what).or_default() += 1;
                 }
@@ -746,7 +746,7 @@ impl<'a> Book<'a> {
                 "definedName" if !empty => {
                     let name = attr(attrs, "name").map(|n| n.into_owned());
                     let scope = attr(attrs, "localSheetId").and_then(|s| s.parse::<usize>().ok());
-                    let refers = r.text().map_err(|e| bad(&workbook_part, e))?;
+                    let refers = r.whole_text().map_err(|e| bad(&workbook_part, e))?;
                     if let Some(name) = name {
                         if names.len() >= limits.names {
                             return Err(format!(
@@ -1340,21 +1340,10 @@ fn index_sheet(text: String, cell_budget: u64) -> Result<SheetIndex, String> {
                                                                     let (body, f_end) = if empty {
                                                                         (String::new(), span.end)
                                                                     } else {
-                                                                        let start = r.position();
-                                                                        let (inner, after) = r
-                                                                            .skip_element()
+                                                                        let text = r
+                                                                            .whole_text()
                                                                             .map_err(err)?;
-                                                                        debug_assert_eq!(
-                                                                            inner.start,
-                                                                            start
-                                                                        );
-                                                                        (
-                                                                            crate::xml::unescape(
-                                                                                &src[inner],
-                                                                            )
-                                                                            .into_owned(),
-                                                                            after,
-                                                                        )
+                                                                        (text, r.position())
                                                                     };
                                                                     let kind = match attr(attrs, "t").as_deref() {
                                                                         Some("shared") => match (group, body.is_empty()) {

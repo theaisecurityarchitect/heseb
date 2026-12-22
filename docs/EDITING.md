@@ -59,6 +59,13 @@ through every part of the file for what reaches out of it or runs something:
 - macros, ActiveX controls, embedded files, add-ins, programs in Python, data
   models
 
+A relationship to another part counts by its type and by where it leads, not
+by the name of the part: each one that leads out of the file is named, however
+that is written, except links to pages and mail that are clicked. A text that
+is written in pieces, with comments or CDATA in the middle of a word, is read
+as one. In a part that is changed it is written as one, and the comments are
+left out.
+
 With `--closed` the change is refused if anything of it is left, with a problem for
 each that says where it is: `the workbook holds WEBSERVICE in Invoice!B2`. The
 hint says how to take it out; what the same change takes out is no reason to

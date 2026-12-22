@@ -1684,7 +1684,7 @@ impl Work<'_, '_> {
             let mut wrong = Vec::new();
             let new = patch::map_elements(&text, &mut |at| {
                 let link = at.name == "Relationship"
-                    && attr(at.attrs, "TargetMode").as_deref() == Some("External")
+                    && crate::package::is_external(at.attrs)
                     && attr(at.attrs, "Type").is_some_and(|t| t.ends_with("/hyperlink"));
                 let Some(old) = attr(at.attrs, "Target").filter(|_| link) else {
                     return Change::default();

@@ -19,7 +19,7 @@ use serde_json::Value as Json;
 use crate::addr::{CellRef, Range};
 use crate::decode::suggest;
 use crate::formula::parse::parse_stored;
-use crate::package::{Package, rels_of, resolve};
+use crate::package::{Package, is_external, rels_of, resolve};
 use crate::xml::{Reader, Token, XmlError, attr, attr_local, escape_attr, local, unescape};
 
 pub(super) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -593,7 +593,7 @@ pub(super) fn rels(pkg: &mut Package<'_>, part: &str) -> Result<Vec<Rel>, String
     patch::map_elements(&text, &mut |at| {
         if at.name == "Relationship" {
             let get = |k: &str| attr(at.attrs, k).unwrap_or_default().into_owned();
-            let external = get("TargetMode") == "External";
+            let external = is_external(at.attrs);
             let target = get("Target");
             let target = if external {
                 Some(target)

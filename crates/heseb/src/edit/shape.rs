@@ -1768,7 +1768,7 @@ impl Work<'_, '_> {
         }
         let bad = |e: crate::xml::XmlError| format!("the part {rels} cannot be read: {e}");
         let out = patch::map_elements(&text, &mut |at| {
-            let outside = attr(at.attrs, "TargetMode").as_deref() == Some("External");
+            let outside = crate::package::is_external(at.attrs);
             let target = attr(at.attrs, "Target").filter(|_| !outside);
             let target = target.and_then(|t| resolve(&part, &t));
             let id = attr(at.attrs, "Id");

@@ -473,6 +473,112 @@ pub fn escape_text(text: &str) -> Cow<'_, str> {
     escape(text, false)
 }
 
+/// More than may be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooLong;
+
+/// A document in which every text stands in one piece: without comments and
+/// instructions, which may stand in the middle of a word, and with CDATA
+/// written as other text. Whatever reads a part sees the text a program for
+/// spreadsheets sees. `None` if there is nothing to do, or if it is not sound
+/// XML, which the one who reads it will say. It takes up to `most` bytes.
+pub fn in_one_piece(xml: &str, most: u64) -> Result<Option<String>, TooLong> {
+    const AT_ONCE: usize = 1 << 16;
+    let head = usize::from(xml.starts_with("<?"));
+    if !xml.contains("<!") && !xml[head..].contains("<?") {
+        return Ok(None);
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut copied = 0;
+    // Whether the text that follows is joined to something.
+    let mut joined = false;
+    let mut r = Reader::new(xml);
+    loop {
+        let (t, span) = match r.next_token() {
+            Ok(Some(next)) => next,
+            Ok(None) => break,
+            Err(_) => return Ok(None),
+        };
+        match t {
+            Token::CData(text) => {
+                out.push_str(&xml[copied..span.start]);
+                let text = line_ends(text);
+                let mut rest = &*text;
+                while !rest.is_empty() {
+                    let mut end = rest.len().min(AT_ONCE);
+                    while !rest.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&escape_text(&rest[..end]));
+                    rest = &rest[end..];
+                    if out.len() as u64 > most {
+                        return Err(TooLong);
+                    }
+                }
+            }
+            // The first is the declaration.
+            Token::Other if span.start > 0 => out.push_str(&xml[copied..span.start]),
+            // What was apart may not come to be the end of a CDATA section.
+            Token::Text(text) if joined => {
+                joined = false;
+                let brackets = text.len() - text.trim_start_matches(']').len();
+                if !text[brackets..].starts_with('>') {
+                    continue;
+                }
+                out.push_str(&text[..brackets]);
+                out.push_str("&gt;");
+                copied = span.start + brackets + 1;
+                continue;
+            }
+            _ => {
+                joined = false;
+                continue;
+            }
+        }
+        joined = true;
+        copied = span.end;
+    }
+    out.push_str(&xml[copied..]);
+    if out.len() as u64 > most {
+        return Err(TooLong);
+    }
+    Ok(Some(out))
+}
+
+/// The same for what need not be sound XML, such as old drawings.
+pub fn loosely_in_one_piece(text: &str) -> Cow<'_, str> {
+    if !text.contains("<!--") && !text.contains("<![CDATA[") && !text.contains("<?") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        let (before, tail) = rest.split_at(at);
+        out.push_str(before);
+        let pieces = [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")];
+        let found =
+            (pieces.iter()).find_map(|(open, close)| Some((tail.strip_prefix(open)?, close)));
+        rest = match found {
+            None => {
+                out.push('<');
+                &tail[1..]
+            }
+            Some((body, close)) => {
+                let Some(end) = body.find(close) else {
+                    out.push_str(tail);
+                    return Cow::Owned(out);
+                };
+                if *close == "]]>" {
+                    out.push_str(&escape_text(&body[..end]));
+                }
+                &body[end + close.len()..]
+            }
+        };
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// Text made safe to stand in an attribute in double quotes.
 pub fn escape_attr(text: &str) -> Cow<'_, str> {
     escape(text, true)

@@ -2,19 +2,19 @@
 //! in every part of the file, not only where Heseb changes something. Heseb
 //! itself follows and runs none of it, but Excel may, once the file is opened.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value as Json, json};
 
 use super::roomy_limits;
 use crate::addr::{CellRef, MAX_COLS, MAX_ROWS, quote_sheet};
-use crate::book::{Book, Outside, calls_in_cell, calls_out, outside_kind};
+use crate::book::{Book, Outside, calls_in_cell, calls_out, outside_kind, unescape_x};
 use crate::formula::ast::Expr;
 use crate::formula::check::{calls_unknown, first_way_out, is_inside, name_key, ways_out};
 use crate::formula::functions;
 use crate::formula::parse::{MAX_FORMULA_LEN, parse_stored, strip_prefixes};
-use crate::package::resolve;
-use crate::xml::{Attrs, Reader, Token, attr, attr_local, line_ends, local, unescape};
+use crate::package::{is_external, leads_away, resolve};
+use crate::xml::{Attrs, Reader, Token, attr, line_ends, local, loosely_in_one_piece, unescape};
 use crate::{Error, Limits, Problem};
 
 /// The most that is named one by one; the rest is counted.
@@ -126,7 +126,7 @@ impl Ways {
     /// Adds to the counts of `inspect` what they do not have.
     pub(super) fn add_to(&self, outside: &mut Outside) {
         let mut more: BTreeMap<&str, usize> = BTreeMap::new();
-        for f in &self.parts {
+        for f in self.parts.iter().chain(&self.cells) {
             *more.entry(&f.what).or_default() += 1;
         }
         for (what, n) in more {
@@ -301,11 +301,15 @@ fn decoded(data: Vec<u8>) -> Option<String> {
             .map(|t| t.trim_start_matches('\u{feff}').to_owned())
     };
     // Another encoding may hide words behind other bytes.
-    let head = String::from_utf8_lossy(&data[..data.len().min(200)]).to_ascii_lowercase();
-    if let Some((_, said)) = (head.trim_start_matches('\u{feff}').strip_prefix("<?xml"))
-        .and_then(|h| h.split("?>").next())
-        .and_then(|h| h.split_once("encoding"))
-    {
+    const MOST_HEAD: usize = 4096;
+    let from = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    let head = from.get(..5).is_some_and(|h| h == b"<?xml");
+    let end = from.iter().take(MOST_HEAD).position(|b| *b == b'>');
+    if head && end.is_none() {
+        return None;
+    }
+    let head = String::from_utf8_lossy(&from[..end.filter(|_| head).unwrap_or(0)]);
+    if let Some((_, said)) = head.to_ascii_lowercase().split_once("encoding") {
         let said =
             said.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | '"' | '\''));
         let plain = [
@@ -328,6 +332,22 @@ fn decoded(data: Vec<u8>) -> Option<String> {
     }
 }
 
+/// Where a start tag ends: a > in quotes does not count, unless the quotes
+/// are not sound.
+fn end_of_tag(piece: &str) -> Option<usize> {
+    let mut quote = None;
+    let end = piece.bytes().position(|b| {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            None => return b == b'>',
+        }
+        false
+    });
+    end.or_else(|| piece.find('>'))
+}
+
 /// What the type of a part says it is.
 fn type_kind(kind: &str) -> Option<&'static str> {
     [
@@ -340,6 +360,7 @@ fn type_kind(kind: &str) -> Option<&'static str> {
         ("connections+xml", "data connections"),
         ("querytable+xml", "data connections"),
         ("webextension", "add-ins"),
+        ("rdrichvaluewebimage", "pictures from the web"),
     ]
     .into_iter()
     .find_map(|(word, what)| kind.contains(word).then_some(what))
@@ -357,6 +378,8 @@ struct Look<'b> {
     /// to be named as a whole.
     precise: HashSet<String>,
     whole: BTreeMap<String, String>,
+    /// The names of the links to pages, by the part that has them.
+    pages: HashMap<String, HashSet<String>>,
 }
 
 impl Look<'_> {
@@ -368,7 +391,12 @@ impl Look<'_> {
     }
 
     fn formula(&self, text: &str, sheet: Option<usize>, kind: Kind) -> Option<String> {
-        way(text, &self.on(sheet), kind, self.closed)
+        let names = self.on(sheet);
+        // Excel may write a sign as _x0057_: what that says counts as well.
+        let signs = text.contains("_x").then(|| unescape_x(text));
+        (signs.filter(|s| s != text))
+            .and_then(|s| way(&s, &names, kind, self.closed))
+            .or_else(|| way(text, &names, kind, self.closed))
     }
 
     fn in_part(&mut self, what: &str, part: &str) {
@@ -394,12 +422,24 @@ impl Look<'_> {
             if local(name) != "Relationship" {
                 continue;
             }
-            let external = attr(attrs, "TargetMode")
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("external"));
             let kind = attr(attrs, "Type").unwrap_or_default();
             let target = attr(attrs, "Target").unwrap_or_default();
-            let Some(what) = outside_kind(&kind, external, &target) else {
-                continue;
+            let external = is_external(attrs) || leads_away(&target);
+            let old = owner.to_ascii_lowercase().ends_with(".vml");
+            let what = match outside_kind(&kind, external, &target) {
+                Some(what) => what,
+                // Such a drawing has its links in itself, not here.
+                None if external && old && leads_away(&target) => "other parts from outside".into(),
+                None => {
+                    // A link to a page is one that is clicked, unless
+                    // something else than a link makes use of it.
+                    if external && leads_away(&target) {
+                        let id = attr(attrs, "Id").unwrap_or_default().trim().to_owned();
+                        let ids = self.pages.entry(owner.to_ascii_lowercase());
+                        ids.or_default().insert(id);
+                    }
+                    continue;
+                }
             };
             // The numbers of a chart, as another program may keep them, and
             // boxes to tick: what these run is said where they are drawn.
@@ -428,38 +468,75 @@ impl Look<'_> {
     /// A drawing as older versions of Office have it. It need not be sound
     /// XML, so it is looked through as a text. So is a picture in SVG.
     fn old_drawing(&mut self, part: &str, text: &str, svg: bool) {
+        let text = &*loosely_in_one_piece(text);
         let low = text.to_ascii_lowercase();
+        if svg {
+            // What stands for something else, and what a style loads.
+            if low.contains("<!entity") {
+                self.in_part("something Heseb cannot read", part);
+            }
+            for word in ["url(", "@import"] {
+                for (at, _) in low.match_indices(word) {
+                    let to = low[at + word.len()..].trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | '(')
+                    });
+                    let to = to.strip_prefix("&quot;").unwrap_or(to);
+                    let to: String = to.chars().take(100).collect();
+                    if leads_away(&unescape(&to)) && !to.starts_with("data:") {
+                        self.in_part("other parts from outside", part);
+                    }
+                }
+            }
+        }
         // Each piece from one < to the next is a tag with the text behind it.
-        for (piece, small) in text.split('<').zip(low.split('<')) {
-            let Some((head, content)) = piece.split_once('>') else {
-                continue;
-            };
+        let mut pieces = text.split('<').zip(low.split('<')).peekable();
+        while let Some((piece, small)) = pieces.next() {
             let name = small.split(|c: char| c.is_whitespace() || matches!(c, '>' | '/'));
             let name = local(name.into_iter().next().unwrap_or(""));
-            let formula = unescape(content);
-            if !name.starts_with("fmla") || head.ends_with('/') || formula.trim().is_empty() {
+            self.addresses(part, piece, small, name, svg);
+            if !name.starts_with("fmla") {
                 continue;
             }
+            let Some(end) = end_of_tag(piece) else {
+                continue;
+            };
+            let formula = unescape(&piece[end + 1..]);
+            if piece[..end].ends_with('/') {
+                continue;
+            }
+            // Something may stand inside of it.
+            let nested = pieces
+                .peek()
+                .is_some_and(|(next, _)| !next.starts_with('/'));
             if name == "fmlamacro" {
-                self.in_part("macros", part);
+                if nested || !formula.trim().is_empty() {
+                    self.in_part("macros", part);
+                }
+            } else if nested {
+                self.in_part("a formula Heseb cannot read", part);
             } else if let Some(what) = self.formula(&formula, None, Kind::Part) {
                 self.in_part(&what, part);
             }
         }
+    }
+
+    /// The addresses in a tag of an old drawing or a picture in SVG.
+    fn addresses(&mut self, part: &str, piece: &str, low: &str, name: &str, svg: bool) {
         for word in ["src", "href"] {
             for (at, _) in low.match_indices(word) {
-                let rest = text[at + word.len()..].trim_start();
+                let rest = piece[at + word.len()..].trim_start();
                 let Some(rest) = rest.strip_prefix('=').map(str::trim_start) else {
                     continue;
                 };
-                let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-                    continue;
+                let value = match rest.chars().next() {
+                    Some(quote @ ('"' | '\'')) => rest[1..].split(quote).next(),
+                    _ => (rest.split(|c: char| c.is_whitespace() || c == '>')).next(),
                 };
-                let value = rest[1..].split(quote).next().unwrap_or("");
-                let value = unescape(value).trim().to_ascii_lowercase();
+                let value = unescape(value.unwrap_or("")).trim().to_ascii_lowercase();
                 // A link that is clicked may lead to a page; a picture that
                 // is loaded may not.
-                let clicked = word == "href" && !svg && !low[..at].ends_with("o:");
+                let loaded = matches!(name, "imagedata" | "fill" | "stroke" | "image");
+                let clicked = word == "href" && !svg && !loaded && !low[..at].ends_with(':');
                 if value.strip_prefix('#').is_some_and(is_inside) {
                     continue;
                 }
@@ -492,6 +569,9 @@ impl Look<'_> {
         // how deep, whether it is a name and of which sheet, and the text.
         type Holder = (usize, Option<(String, Option<usize>)>, String);
         let mut holders: Vec<Holder> = Vec::new();
+        let pages = self.pages.remove(&part.to_ascii_lowercase());
+        // What is said once for a part, however often it is there.
+        let mut once: BTreeSet<&str> = BTreeSet::new();
         while let Some((t, _)) = r.next_token().map_err(|e| e.to_string())? {
             let (name, attrs, empty) = match t {
                 Token::Start { name, attrs, empty } => (local(name), attrs, empty),
@@ -610,29 +690,67 @@ impl Look<'_> {
                 {
                     self.in_part("a pivot table with its source outside", part);
                 }
+                // The settings of a control, whatever leads to them.
+                "ocx" => {
+                    once.insert("controls");
+                }
+                "oleObject" => {
+                    if attr(attrs, "link").is_some_and(|l| !l.trim().is_empty()) {
+                        once.insert("links to other workbooks or programs");
+                    }
+                    let on = |v: &str| !matches!(v.trim(), "" | "0" | "false");
+                    if attr(attrs, "autoLoad").is_some_and(|v| on(&v)) {
+                        once.insert("embedded files that are loaded by themselves");
+                    }
+                }
                 "DataMashup" => self.in_part("queries (Power Query)", part),
                 "webPublishItem" | "webPublishObject" => {
                     self.in_part("publishing as a web page", part)
                 }
                 "DataBinding" => self.in_part("links to XML data", part),
                 "hyperlink" => {
-                    // Beside a relationship it is a place on the page that
-                    // one leads to, and may look like "#/a/b".
-                    let page = attr_local(attrs, "id").is_some_and(|id| !id.trim().is_empty());
+                    // Beside a link to a page it is a place on that, and may
+                    // look like anything.
+                    let page = pages.as_ref().is_some_and(|pages| {
+                        (Attrs::new(attrs).flatten())
+                            .any(|a| local(a.name) == "id" && pages.contains(a.value().trim()))
+                    });
                     let out = |to: &str| {
-                        if page {
-                            to.contains(['[', '\\']) || to.contains(":/") || to.starts_with("//")
-                        } else {
-                            !is_inside(to)
-                        }
+                        let signs = unescape_x(to);
+                        !page && !(is_inside(to.trim()) && is_inside(signs.trim()))
                     };
-                    if attr(attrs, "location").is_some_and(|to| out(to.trim())) {
-                        self.in_part("links to files or programs", part);
+                    // Links in comments have their address in themselves.
+                    let url = |to: &str| outside_kind("hyperlink", true, to).is_some();
+                    let to = attr(attrs, "location").filter(|to| out(to));
+                    let to = to.or_else(|| {
+                        attr(attrs, "url").filter(|to| url(to) || url(&unescape_x(to)))
+                    });
+                    if let Some(to) = to {
+                        let at = attr(attrs, "ref").unwrap_or_default();
+                        let place = match sheet.and_then(|s| self.sheets.get(s)) {
+                            Some(s) => {
+                                format!("{}!{}", quote_sheet(&short(s)), short(&at))
+                            }
+                            None => format!("the part {}", short(part)),
+                        };
+                        let place = format!("{place}, to \"{}\"", short(&to));
+                        self.precise.insert(part.to_ascii_lowercase());
+                        self.ways.part("links to files or programs", place);
                     }
                 }
                 _ => {}
             }
+            let link = name == "hyperlink" || name.starts_with("hlink");
             for a in Attrs::new(attrs).flatten() {
+                if let Some(pages) = pages.as_ref().filter(|_| !link && a.name.contains(':'))
+                    && pages.contains(a.value().trim())
+                {
+                    once.insert(if name.to_ascii_lowercase().ends_with("address") {
+                        "pictures from the web"
+                    } else {
+                        "other parts from outside"
+                    });
+                }
                 match local(a.name) {
                     "macro" | "fmlaMacro" if !a.raw.trim().is_empty() => {
                         self.in_part("macros", part);
@@ -649,6 +767,9 @@ impl Look<'_> {
                     _ => {}
                 }
             }
+        }
+        for what in once {
+            self.in_part(what, part);
         }
         for (g, at) in waiting {
             if let Some(what) = shared.get(&g).cloned().flatten() {
@@ -738,6 +859,7 @@ pub(super) fn look(book: &mut Book<'_>, closed: bool) -> Ways {
         tables: &tables,
         precise: HashSet::new(),
         whole: BTreeMap::new(),
+        pages: HashMap::new(),
     };
     let types = types(book);
     let kind_of = |part: &str| -> String {
@@ -748,7 +870,9 @@ pub(super) fn look(book: &mut Book<'_>, closed: bool) -> Ways {
             .cloned()
             .unwrap_or_default()
     };
-    let all: Vec<String> = book.pkg.names().map(str::to_owned).collect();
+    let mut all: Vec<String> = book.pkg.names().map(str::to_owned).collect();
+    // What the parts lead to is known before they are read.
+    all.sort_by_key(|p| !p.to_ascii_lowercase().ends_with(".rels"));
     for part in all {
         let low = part.to_ascii_lowercase();
         let kind = kind_of(&part);
@@ -782,7 +906,10 @@ pub(super) fn look(book: &mut Book<'_>, closed: bool) -> Ways {
                 look.relations(&part, &text, &chart)
             } else if old || svg {
                 look.old_drawing(&part, &text, svg);
-                Ok(())
+                // Its name may say so, and it is a sheet all the same.
+                let done = look.part(&part, &text, at.get(&low).copied());
+                let other = !kind.is_empty() && !kind.contains("vml") && !kind.contains("svg");
+                done.or_else(|e| if other { Err(e) } else { Ok(()) })
             } else {
                 look.part(&part, &text, at.get(&low).copied())
             }
