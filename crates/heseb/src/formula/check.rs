@@ -50,17 +50,21 @@ pub fn sound(expr: &Expr, eng: &Engine, sheet: u32, cell: CellRef, table: Option
 pub fn is_inside(place: &str) -> bool {
     // Between quotes a | belongs to the name of a sheet.
     let program = place.split('\'').step_by(2).any(|s| s.contains('|'));
+    // Table1[Net]: what stands between the brackets is the name of a column,
+    // and may hold any sign.
+    if let Some(at) = place.find('[').filter(|at| *at > 0) {
+        let plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+        if place[..at].chars().all(plain)
+            && crate::book::end_of_brackets(&place[at..]) == Some(place.len() - at)
+        {
+            return true;
+        }
+    }
     if program || place.contains(['\\', '/']) {
         return false;
     }
     match place.split_once('!') {
         Some((sheet, _)) => !place.contains('[') && !sheet.contains(':'),
-        // Table1[Net], but not [file]S.
-        None if place.ends_with(']') => {
-            let name = place.split('[').next().unwrap_or("");
-            !name.is_empty()
-                && (name.chars()).all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-        }
         None if place.contains('[') => false,
         // A colon is that of a range, or it stands behind a program.
         None => (place.split(',')).all(|one| {
@@ -104,16 +108,66 @@ fn leads_to_the_web(target: &Expr) -> bool {
         .any(|w| s.starts_with(w))
 }
 
+/// A text that stands in a formula as it is, also in several pieces.
+fn literal(e: &Expr) -> Option<String> {
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut open = vec![e];
+    while let Some(e) = open.pop() {
+        match e.unparen() {
+            Expr::Str(s) => pieces.push(s),
+            Expr::Binary(BinOp::Concat, a, b) => open.extend([&**a, &**b]),
+            _ => return None,
+        }
+    }
+    // The last piece came first.
+    pieces.reverse();
+    Some(pieces.concat())
+}
+
+/// What Google Sheets leaves in place of one of its own functions: the
+/// formula as a text. Excel does nothing with it, Google Sheets runs it again.
+const LEFT_BY_SHEETS: &str = "__XLUDF.DUMMYFUNCTION";
+
+/// What that text reaches. It has fewer quotes than the formula around it, so
+/// that only a few can stand one inside of another.
+fn left_by_sheets(args: &[Expr]) -> Option<&'static str> {
+    let text = literal(args.first()?)?;
+    match super::parse::parse_stored(&text) {
+        Ok(e) => first_way_out(&e, &text, &|_| false),
+        Err(_) => crate::book::calls_out(&text),
+    }
+}
+
+/// The places in the workbook that links in a formula lead to: what follows
+/// the # of their address, as far as it is there.
+pub fn places(expr: &Expr) -> Vec<&str> {
+    let mut out = Vec::new();
+    expr.walk(|e| {
+        let Expr::Call(name, args) = e else { return };
+        let Some(mut first) = args.first().filter(|_| name == "HYPERLINK") else {
+            return;
+        };
+        while let Expr::Binary(BinOp::Concat, a, _) = first.unparen() {
+            first = a;
+        }
+        if let Expr::Str(s) = first.unparen() {
+            out.extend(s.strip_prefix('#'));
+        }
+    });
+    out
+}
+
 /// What a part of a formula does that reaches out of the workbook. A name of
 /// the workbook may be called like a function that runs something.
 fn way_out(e: &Expr, is_name: &dyn Fn(&str) -> bool) -> Option<&'static str> {
     match e {
         Expr::Func(name) if name == "HYPERLINK" => Some("HYPERLINK"),
-        Expr::Func(name) => functions::reaches_out(name),
+        Expr::Func(name) => functions::reaches_out(name).or_else(|| functions::runs(name)),
         Expr::Call(name, args) if name == "HYPERLINK" => args
             .first()
             .is_some_and(|a| !leads_to_the_web(a))
             .then_some("HYPERLINK"),
+        Expr::Call(name, args) if name == LEFT_BY_SHEETS => left_by_sheets(args),
         Expr::Call(name, _) => functions::reaches_out(name)
             .or_else(|| functions::runs(name).filter(|_| !is_name(name))),
         _ => None,
@@ -173,20 +227,184 @@ fn named(e: &Expr) -> Option<String> {
     }
 }
 
-/// Whether the formula of a name calls what Heseb does not know: no function
-/// of Excel, no name of the workbook and nothing of its own.
-/// `text` is the formula as stored.
-pub fn calls_unknown(expr: &Expr, text: &str, is_name: &dyn Fn(&str) -> bool) -> bool {
-    let mut unknown = false;
-    walk_bound(expr, &unmarked(text), |e, bound| {
-        if let Some(name) = called(e) {
-            unknown |= functions::lookup(&name).is_none()
-                && functions::runs(&name).is_none()
-                && !is_name(&name)
-                && !bound;
+/// Whether a formula calls what Heseb does not know: no function of Excel, no
+/// name of the workbook that holds one, as `is_function` tells, and nothing
+/// of its own. `text` is the formula as stored.
+pub fn calls_unknown(expr: &Expr, text: &str, is_function: &dyn Fn(&str) -> bool) -> bool {
+    let mut unknown = marked_words(text).any(|(w, _)| !is_known(&w));
+    walk_given(expr, |e, given| {
+        let known = |name: &str| {
+            functions::lookup(name).is_some()
+                || functions::runs(name).is_some()
+                || functions::is_harmless(&unmarked_name(name))
+                || is_function(name)
+        };
+        if let Expr::Call(name, args) = e
+            && name == LEFT_BY_SHEETS
+        {
+            // It need not be a formula Excel can read, so only what it calls
+            // is looked at.
+            unknown |= args.first().and_then(literal).is_none_or(|text| {
+                // What LET and LAMBDA give a name to stands there without a
+                // parenthesis as well.
+                let own: HashSet<String> = words_outside(&text)
+                    .filter(|(_, called)| !called)
+                    .map(|(w, _)| w.to_ascii_uppercase())
+                    .collect();
+                words_outside(&text).any(|(w, called)| {
+                    let w = w.to_ascii_uppercase();
+                    called
+                        && !own.contains(&w)
+                        && !is_known(&unmarked_name(&w))
+                        && !functions::is_of_sheets(&w)
+                        && !is_function(&w)
+                })
+            });
+        } else if let Expr::Func(name) = e {
+            unknown |= !known(name);
+        } else if let Some(name) = called(e) {
+            unknown |= given != Some(true) && !known(&name);
         }
     });
     unknown
+}
+
+/// The words of a formula outside of texts and names in quotes, and whether a
+/// parenthesis stands behind them.
+fn words_outside(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\' | '?');
+    let mut rest = text;
+    let mut brackets = true;
+    std::iter::from_fn(move || {
+        loop {
+            let c = rest.chars().next()?;
+            if in_name(c) {
+                let end = rest.find(|c| !in_name(c)).unwrap_or(rest.len());
+                let word = &rest[..end];
+                rest = &rest[end..];
+                return Some((word, rest.trim_start().starts_with('(')));
+            }
+            // The name of a column may hold any sign. Where a [ has no end,
+            // none behind it is looked for either.
+            if c == '[' && brackets {
+                let end = crate::book::end_of_brackets(rest);
+                brackets = end.is_some();
+                if let Some(end) = end {
+                    rest = &rest[end..];
+                    continue;
+                }
+            }
+            rest = &rest[c.len_utf8()..];
+            if matches!(c, '"' | '\'') {
+                rest = rest.split_once(c).map_or("", |(_, r)| r);
+            }
+        }
+    })
+}
+
+/// A name in capitals without the marks of a newer function.
+fn unmarked_name(name: &str) -> String {
+    super::parse::strip_prefixes(name).to_ascii_uppercase()
+}
+
+/// The words of a stored formula that carry the mark of a function, without
+/// it and in capitals. No name of the workbook has such a mark.
+fn marked_words(text: &str) -> impl Iterator<Item = (String, bool)> {
+    words_outside(text).filter_map(|(w, called)| {
+        let mark = w.get(..6)?.to_ascii_lowercase();
+        let bare = match &*mark {
+            "_xlfn." | "_xlws." => w,
+            "_xleta" => w.get(7..)?,
+            _ => return None,
+        };
+        Some((unmarked_name(bare), called))
+    })
+}
+
+/// Whether Heseb knows what a function does.
+fn is_known(name: &str) -> bool {
+    functions::lookup(name).is_some()
+        || functions::runs(name).is_some()
+        || functions::reaches_out(name).is_some()
+        || functions::is_harmless(name)
+        || matches!(name, "SINGLE" | "ANCHORARRAY")
+        || name.starts_with("_TRO_")
+}
+
+/// What the words with such a mark reach, whatever the workbook calls so.
+fn marked_ways(text: &str) -> impl Iterator<Item = &'static str> {
+    marked_words(text).filter_map(|(w, called)| {
+        let link = || (w == "HYPERLINK" && !called).then_some("HYPERLINK");
+        (functions::reaches_out(&w).or_else(|| functions::runs(&w))).or_else(link)
+    })
+}
+
+/// Whether a formula calls what it is handed, and names something like a
+/// function that reaches out: not every program takes that for the name.
+pub fn hands_over(expr: &Expr) -> bool {
+    let mut handed: HashSet<*const Expr> = HashSet::new();
+    let mut calls = false;
+    let mut found = false;
+    // What stands around a name comes before it.
+    walk_given(expr, |e, given| {
+        let args = match e {
+            Expr::Apply(_, args) => {
+                calls = true;
+                args
+            }
+            Expr::Call(n, args) if n == "LET" => args,
+            Expr::Call(n, args) => match n.as_str() {
+                "MAP" | "BYROW" | "BYCOL" | "SCAN" | "REDUCE" | "MAKEARRAY" => {
+                    calls = true;
+                    args
+                }
+                _ => return,
+            },
+            Expr::Name(n) if given.is_none() && handed.contains(&std::ptr::from_ref(e)) => {
+                let n = n.to_ascii_uppercase();
+                found |= n == "HYPERLINK"
+                    || functions::reaches_out(&n).is_some()
+                    || functions::runs(&n).is_some();
+                return;
+            }
+            _ => return,
+        };
+        handed.extend(args.iter().map(|a| std::ptr::from_ref(a.unparen())));
+    });
+    calls && found
+}
+
+/// Whether the value of a formula may be a function: `Some(names)` if that
+/// depends on what these names hold, and `None` if it is one anyway.
+pub fn gives_function(expr: &Expr) -> Option<Vec<&str>> {
+    let mut names = Vec::new();
+    let mut own: HashSet<String> = HashSet::new();
+    expr.walk(|e| own.extend(bound_names(e).map(str::to_lowercase)));
+    let mut open = vec![expr];
+    while let Some(e) = open.pop() {
+        match e.unparen() {
+            Expr::Func(_) => return None,
+            Expr::Name(n) if own.contains(&n.to_lowercase()) => return None,
+            Expr::Name(n) if functions::lookup(&n.to_ascii_uppercase()).is_some() => return None,
+            Expr::Name(n) => names.push(n.as_str()),
+            Expr::Call(name, args) => match name.as_str() {
+                "LAMBDA" => return None,
+                "LET" => open.extend(args.last()),
+                "IF" | "IFS" | "CHOOSE" | "SWITCH" | "IFERROR" | "IFNA" | "INDEX" | "XLOOKUP"
+                | "REDUCE" | "VSTACK" | "HSTACK" | "TAKE" | "DROP" => open.extend(args),
+                // What a name of the workbook gives may be one again.
+                name if functions::lookup(name).is_none() => names.push(name),
+                _ => {}
+            },
+            // What a function gives may be one again.
+            Expr::Apply(f, _) => match f.unparen() {
+                Expr::Call(name, args) if name == "LAMBDA" => open.extend(args.last()),
+                f => open.push(f),
+            },
+            _ => {}
+        }
+    }
+    Some(names)
 }
 
 /// Which names of a workbook use which others.
@@ -338,7 +556,7 @@ pub fn first_way_out(
     text: &str,
     is_name: &dyn Fn(&str) -> bool,
 ) -> Option<&'static str> {
-    let mut first = None;
+    let mut first = marked_ways(text).next();
     walk_bound(expr, &unmarked(text), |e, bound| {
         let own = || matches!(e, Expr::Name(n) if is_name(n));
         let way = || way_out(e, &|_| false).or_else(|| run_by(e, bound).filter(|_| !own()));
@@ -351,7 +569,7 @@ pub fn first_way_out(
 /// of the workbook or to run something. `is_name` knows the names of the
 /// workbook.
 pub fn ways_out(expr: &Expr, text: &str, is_name: &dyn Fn(&str) -> bool) -> BTreeSet<&'static str> {
-    let mut all = BTreeSet::new();
+    let mut all: BTreeSet<&'static str> = marked_ways(text).collect();
     walk_bound(expr, &unmarked(text), |e, bound| {
         let own = || named(e).is_some_and(|n| is_name(&n));
         all.extend(way_out(e, is_name).or_else(|| run_by(e, bound).filter(|_| !own())));
@@ -363,13 +581,43 @@ pub fn ways_out(expr: &Expr, text: &str, is_name: &dyn Fn(&str) -> bool) -> BTre
 /// LET or LAMBDA gives a meaning at that place. Names in `open` never count as
 /// such. No recursion.
 fn walk_bound<'a>(expr: &'a Expr, open: &HashSet<String>, mut f: impl FnMut(&'a Expr, bool)) {
+    walk_given(expr, |e, given| {
+        let marked = || match e {
+            Expr::Name(n) | Expr::Call(n, _) => !open.contains(&n.to_lowercase()),
+            Expr::Apply(g, _) => match &**g {
+                Expr::Name(n) => !open.contains(&n.to_lowercase()),
+                _ => true,
+            },
+            _ => true,
+        };
+        f(e, given.is_some() && marked());
+    });
+}
+
+/// The same, with whether what the name stands for may be a function.
+fn walk_given<'a>(expr: &'a Expr, mut f: impl FnMut(&'a Expr, Option<bool>)) {
     struct Scope {
         name: String,
+        function: bool,
         outer: Option<Rc<Scope>>,
     }
-    let bind = |e: &Expr, outer: &Option<Rc<Scope>>| match e {
+    let bind = |e: &Expr, value: Option<&Expr>, outer: &Option<Rc<Scope>>| match e {
         Expr::Name(n) | Expr::Optional(n) => Some(Rc::new(Scope {
             name: n.to_lowercase(),
+            function: value.is_none_or(|v| {
+                !matches!(
+                    v.unparen(),
+                    Expr::Num(_)
+                        | Expr::Str(_)
+                        | Expr::Bool(_)
+                        | Expr::Error(_)
+                        | Expr::Array(_)
+                        | Expr::Ref(_)
+                        | Expr::Table(_)
+                        | Expr::Binary(..)
+                        | Expr::Missing
+                )
+            }),
             outer: outer.clone(),
         })),
         _ => outer.clone(),
@@ -378,7 +626,7 @@ fn walk_bound<'a>(expr: &'a Expr, open: &HashSet<String>, mut f: impl FnMut(&'a 
     let is_parameter = |e: &Expr| matches!(e, Expr::Name(_) | Expr::Optional(_));
     let mut stack: Vec<(&Expr, Option<Rc<Scope>>)> = vec![(expr, None)];
     while let Some((e, scope)) = stack.pop() {
-        let mut bound = false;
+        let mut given = None;
         let name = match e {
             Expr::Name(n) | Expr::Call(n, _) => Some(n),
             Expr::Apply(f, _) => match &**f {
@@ -390,13 +638,12 @@ fn walk_bound<'a>(expr: &'a Expr, open: &HashSet<String>, mut f: impl FnMut(&'a 
         if let (Some(n), Some(_)) = (name, &scope) {
             let n = n.to_lowercase();
             let mut at = scope.as_deref();
-            while let Some(s) = at {
-                bound |= s.name == n;
+            while let Some(s) = at.filter(|_| given.is_none()) {
+                given = (s.name == n).then_some(s.function);
                 at = s.outer.as_deref();
             }
-            bound &= !open.contains(&n);
         }
-        f(e, bound);
+        f(e, given);
         match e {
             Expr::Unary(_, a) | Expr::Paren(a) => stack.push((a, scope)),
             Expr::Binary(_, a, b) => {
@@ -413,7 +660,7 @@ fn walk_bound<'a>(expr: &'a Expr, open: &HashSet<String>, mut f: impl FnMut(&'a 
                     if pair.len() == 1 || !is_parameter(&pair[0]) {
                         stack.push((&pair[0], scope.clone()));
                     }
-                    scope = bind(&pair[0], &scope);
+                    scope = bind(&pair[0], pair.get(1), &scope);
                 }
                 stack.push((&args[args.len() - 1], scope));
             }
@@ -421,7 +668,7 @@ fn walk_bound<'a>(expr: &'a Expr, open: &HashSet<String>, mut f: impl FnMut(&'a 
                 let (params, body) = args.split_at(args.len() - 1);
                 let odd = params.iter().filter(|p| !is_parameter(p));
                 stack.extend(odd.map(|p| (p, scope.clone())));
-                let inner = params.iter().fold(scope, |s, p| bind(p, &s));
+                let inner = params.iter().fold(scope, |s, p| bind(p, None, &s));
                 stack.push((&body[0], inner));
             }
             Expr::Call(_, args) => stack.extend(args.iter().map(|a| (a, scope.clone()))),

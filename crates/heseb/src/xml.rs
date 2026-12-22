@@ -253,13 +253,20 @@ impl<'a> Reader<'a> {
     /// The text inside the element whose start tag was just read, with that
     /// of the elements within it.
     pub fn whole_text(&mut self) -> Result<String, XmlError> {
+        self.whole_text_and_tags().map(|(text, _)| text)
+    }
+
+    /// The same, and whether there are elements within it.
+    pub fn whole_text_and_tags(&mut self) -> Result<(String, bool), XmlError> {
         let depth = self.open.len();
         let mut out = String::new();
+        let mut tags = false;
         loop {
             match self.next_token()? {
                 Some((Token::Text(t), _)) => out.push_str(&unescape(t)),
                 Some((Token::CData(t), _)) => out.push_str(&line_ends(t)),
-                Some((Token::End { .. }, _)) if self.open.len() < depth => return Ok(out),
+                Some((Token::End { .. }, _)) if self.open.len() < depth => return Ok((out, tags)),
+                Some((Token::Start { .. }, _)) => tags = true,
                 Some(_) => {}
                 None => return self.fail("the document ends inside an element"),
             }

@@ -600,6 +600,8 @@ impl Settle<'_> {
 fn gives_function(e: &Expr) -> bool {
     match e.unparen() {
         Expr::Apply(..) => true,
+        // One of the names of a sheet, `Budget!Net(2)`.
+        Expr::Name(n) => n.contains('!'),
         Expr::Call(name, _) => {
             matches!(
                 name.as_str(),
@@ -908,7 +910,8 @@ impl Parser {
                     );
                 }
                 self.i += 1;
-                if name.contains('[') {
+                // No sheet has one of these in its name, but a path has.
+                if name.contains(['[', '\\', '/']) {
                     return Err(external(pos));
                 }
                 let sheet = match name.split_once(':') {
@@ -996,6 +999,9 @@ impl Parser {
         // A sheet in front of a reference.
         if *self.raw(0) == Tok::Bang {
             self.i += 1;
+            if id.contains('\\') {
+                return Err(external(pos));
+            }
             return self.after_sheet(SheetRef::One(id), pos);
         }
         if *self.raw(0) == Tok::Colon && *self.raw(2) == Tok::Bang {

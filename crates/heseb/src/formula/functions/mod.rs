@@ -412,7 +412,8 @@ pub fn may_give_reference(name: &str) -> bool {
 }
 
 /// Functions that ask a server, or a program or a cube beside the workbook,
-/// when Excel calculates them. What they are given leaves the workbook.
+/// when Excel calculates them, or Google Sheets for some. What they are given
+/// leaves the workbook.
 const OUTSIDE: &[&str] = &[
     "COPILOT",
     "CUBEKPIMEMBER",
@@ -423,7 +424,14 @@ const OUTSIDE: &[&str] = &[
     "CUBESETCOUNT",
     "CUBEVALUE",
     "DETECTLANGUAGE",
+    "GOOGLEFINANCE",
+    "GOOGLETRANSLATE",
     "IMAGE",
+    "IMPORTDATA",
+    "IMPORTFEED",
+    "IMPORTHTML",
+    "IMPORTRANGE",
+    "IMPORTXML",
     "RTD",
     "STOCKHISTORY",
     "TRANSLATE",
@@ -439,6 +447,7 @@ pub fn reaches_out(name: &str) -> Option<&'static str> {
 /// to workbooks with macros and their names, or to add-ins. Heseb takes none
 /// of them in a new formula, but a template may hold them.
 const RUNS: &[&str] = &[
+    "AI",
     "CALL",
     "DDE",
     "EVALUATE",
@@ -446,6 +455,7 @@ const RUNS: &[&str] = &[
     "EXECUTE",
     "FILES",
     "FOPEN",
+    "GEMINI",
     "GET.CELL",
     "GET.WORKBOOK",
     "IMPORTCSV",
@@ -464,6 +474,96 @@ pub fn runs(name: &str) -> Option<&'static str> {
         return Some("functions of add-ins");
     }
     RUNS.iter().find(|n| **n == name).copied()
+}
+
+/// Functions of Google Sheets that Excel does not have, and that only work
+/// with what they are given.
+const OF_SHEETS: &[&str] = &[
+    "ADD",
+    "ARRAYFORMULA",
+    "ARRAY_CONSTRAIN",
+    "AVERAGE.WEIGHTED",
+    "COUNTUNIQUE",
+    "COUNTUNIQUEIFS",
+    "DIVIDE",
+    "EPOCHTODATE",
+    "EQ",
+    "FLATTEN",
+    "GT",
+    "GTE",
+    "IMCOTH",
+    "IMLOG",
+    "IMTANH",
+    "ISBETWEEN",
+    "ISDATE",
+    "ISDATE_STRICT",
+    "ISEMAIL",
+    "ISURL",
+    "JOIN",
+    "LT",
+    "LTE",
+    "MARGINOFERROR",
+    "MINUS",
+    "MULTIPLY",
+    "NE",
+    "POW",
+    "QUERY",
+    "REGEXEXTRACT",
+    "REGEXMATCH",
+    "REGEXREPLACE",
+    "SORTN",
+    "SPARKLINE",
+    "SPLIT",
+    "TO_DATE",
+    "TO_DOLLARS",
+    "TO_PERCENT",
+    "TO_PURE_NUMBER",
+    "TO_TEXT",
+    "UMINUS",
+    "UNARY_PERCENT",
+    "UPLUS",
+];
+
+/// Whether a function is one of Google Sheets that reaches nothing.
+pub fn is_of_sheets(name: &str) -> bool {
+    OF_SHEETS.contains(&name)
+}
+
+/// Whether a name in a file, without the mark of a newer function, is one of
+/// LibreOffice or Excel that Heseb does not calculate and that reaches
+/// nothing.
+pub fn is_harmless(name: &str) -> bool {
+    let of_libreoffice = [
+        "COLOR",
+        "FOURIER",
+        "RAND.NV",
+        "RANDBETWEEN.NV",
+        "RAWSUBTRACT",
+        "REGEX",
+        "ROUNDSIG",
+        "WEEKNUM_OOO",
+    ];
+    let of_openoffice = [
+        "CONVERT",
+        "DAYSINMONTH",
+        "DAYSINYEAR",
+        "EASTERSUNDAY",
+        "ERRORTYPE",
+        "ISLEAPYEAR",
+        "MONTHS",
+        "ROT13",
+        "WEEKS",
+        "WEEKSINYEAR",
+        "YEARS",
+    ];
+    if let Some(name) = name.strip_prefix("ORG.LIBREOFFICE.") {
+        return of_libreoffice.contains(&name);
+    }
+    if let Some(name) = name.strip_prefix("ORG.OPENOFFICE.") {
+        return of_openoffice.contains(&name);
+    }
+    // A field of a value with several, and a table of what would be.
+    matches!(name, "_FV" | "MULTIPLE.OPERATIONS")
 }
 
 /// Finds a function by its name in upper case.

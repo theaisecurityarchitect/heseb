@@ -52,12 +52,17 @@ through every part of the file for what reaches out of it or runs something:
 - formulas in cells, defined names, looks that depend on values, rules for
   input, columns of tables, sparklines, charts and drawings: `WEBSERVICE` and
   its like, functions of add-ins, other workbooks, programs (DDE), and
-  `HYPERLINK` to anything but pages, mail and places in the workbook
+  `HYPERLINK` to anything but pages, mail and places in the workbook. A sheet
+  the workbook does not have and that has a point in its name, as in
+  `'x.xlsx'!Total`, is another workbook. What Google Sheets leaves of its own
+  functions is looked into, as `IMPORTDATA` runs again once it is opened there
 - links to other workbooks, files and programs, pictures and other parts that
   are loaded from outside, data connections, queries (Power Query), pivot
   tables with their source outside, links to XML data, publishing as a web page
-- macros, ActiveX controls, embedded files, add-ins, programs in Python, data
-  models
+- macros and names that stand for them, ActiveX controls, embedded files,
+  add-ins, programs in Python, data models
+- pictures in SVG that hold a script, a link or anything loaded from outside
+- linked data types such as stocks, which a server brings up to date
 
 A relationship to another part counts by its type and by where it leads, not
 by the name of the part: each one that leads out of the file is named, however
@@ -71,7 +76,11 @@ each that says where it is: `the workbook holds WEBSERVICE in Invoice!B2`. The
 hint says how to take it out; what the same change takes out is no reason to
 refuse it. A part Heseb cannot read is refused as well, and so is a formula in
 a cell, a name or a rule that it cannot read or that calls a function it does
-not know, as nobody can tell what they do. Without `--closed`
+not know, as nobody can tell what they do. A call of a name of the workbook is
+known only where that name holds a function, made with `LAMBDA`. Refused for
+the same reason are a formula with other elements in it, a reference to a
+sheet that is not there, a link of a cell whose target is missing, and a
+relationship of a kind Heseb does not know. Without `--closed`
 there is a warning for each. Up to 100 are named, the others counted. Links to
 pages and mail are not among them. This finds the ways out Heseb knows; it is
 no proof that there is no other. `inspect` lists the same under `outside_at`,

@@ -422,6 +422,9 @@ fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
             let word = &rest[..end];
             rest = &rest[end..];
             after_word = true;
+            if rest.starts_with('!') && word.contains('\\') {
+                found("references to other workbooks");
+            }
             // The longest name has 19 characters, with its prefixes 31.
             if end > 40 || rest.starts_with('!') {
                 continue;
@@ -448,7 +451,8 @@ fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
             // looks like the end of one and the start of the next.
             '"' | '\'' => {
                 let end = rest.find(c).unwrap_or(rest.len());
-                if c == '\'' && rest[..end].contains('[') {
+                // No sheet has one of these in its name, but a path has.
+                if c == '\'' && rest[..end].contains(['[', '\\', '/']) {
                     found("references to other workbooks");
                 }
                 rest = rest.get(end + 1..).unwrap_or("");
@@ -476,11 +480,110 @@ fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
                     found("references to other workbooks");
                 }
             }
-            '|' => found("links to programs (DDE)"),
+            '|' => {
+                found("links to programs (DDE)");
+                // What it is about is no other workbook as well.
+                if let Some(topic) = rest.strip_prefix('\'') {
+                    rest = topic.split_once('\'').map_or("", |(_, r)| r);
+                }
+            }
             _ => {}
         }
         after_word = false;
     }
+}
+
+/// The names that stand where a formula, or the place a link leads to, names
+/// a sheet: `Data` in `Data!A1`, `a b` in `'a b'!A1`.
+pub fn sheets_in(formula: &str, found: &mut dyn FnMut(&str)) {
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '\\');
+    let mut rest = formula;
+    while let Some(c) = rest.chars().next() {
+        if in_word(c) {
+            let end = rest.find(|c| !in_word(c)).unwrap_or(rest.len());
+            if rest[end..].starts_with('!') {
+                found(&rest[..end]);
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let from = rest;
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '"' => rest = rest.split_once('"').map_or("", |(_, r)| r),
+            '\'' => {
+                let mut name = String::new();
+                loop {
+                    let Some((part, after)) = rest.split_once('\'') else {
+                        return;
+                    };
+                    name.push_str(part);
+                    rest = after;
+                    match rest.strip_prefix('\'') {
+                        Some(after) => {
+                            name.push('\'');
+                            rest = after;
+                        }
+                        None => break,
+                    }
+                }
+                if rest.starts_with('!') {
+                    // 'Jan:Mar'!A1 stands for several sheets.
+                    name.split(':').for_each(&mut *found);
+                }
+            }
+            '[' => {
+                let end = end_of_brackets(from).unwrap_or(from.len());
+                rest = &from[end..];
+            }
+            // An error value ends with a ! as well.
+            '#' => {
+                let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '/'));
+                rest = end.map_or(rest, |e| &rest[e..]);
+                rest = rest.strip_prefix('!').unwrap_or(rest);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the brackets end with which a text starts. A ' makes the next sign
+/// one of the name between them.
+pub fn end_of_brackets(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\'' => escaped = true,
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether what follows the # of an address is a place in the workbook,
+/// however its signs are written.
+fn is_here(place: &str) -> bool {
+    use crate::formula::check::is_inside;
+    let mut bytes = Vec::with_capacity(place.len());
+    let mut rest = place.as_bytes();
+    while let Some((b, after)) = rest.split_first() {
+        let hex = (after.get(..2).filter(|_| *b == b'%'))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        bytes.push(hex.unwrap_or(*b));
+        rest = if hex.is_some() { &after[2..] } else { after };
+    }
+    is_inside(place) && is_inside(&unescape_x(place)) && is_inside(&String::from_utf8_lossy(&bytes))
 }
 
 /// Counts what in a stored formula reaches out of the workbook.
@@ -509,19 +612,110 @@ pub fn calls_out(formula: &str) -> Option<&'static str> {
     first
 }
 
+/// The last word of the type of a relationship, in small letters.
+fn last_of(kind: &str) -> String {
+    let kind = kind.trim();
+    kind.rsplit('/').next().unwrap_or(kind).to_ascii_lowercase()
+}
+
+/// Whether Heseb knows what a relationship within the file stands for. Of
+/// others nobody can tell what a program does with the part.
+pub(crate) fn is_known_kind(kind: &str) -> bool {
+    matches!(
+        last_of(kind).as_str(),
+        "calcchain"
+            | "cellimage"
+            | "cellimages"
+            | "certificate"
+            | "chart"
+            | "chartcolorstyle"
+            | "chartex"
+            | "chartsheet"
+            | "chartstyle"
+            | "chartusershapes"
+            | "classificationlabels"
+            | "comments"
+            | "core-properties"
+            | "coreproperties"
+            | "audio"
+            | "custom-properties"
+            | "customproperties"
+            | "customproperty"
+            | "customxml"
+            | "customxmlprops"
+            | "diagramcolors"
+            | "diagramdata"
+            | "diagramdrawing"
+            | "diagramlayout"
+            | "diagramquickstyle"
+            | "documenttask"
+            | "documenttasks"
+            | "drawing"
+            | "extended-properties"
+            | "extendedproperties"
+            | "featurepropertybag"
+            | "hdphoto"
+            | "hyperlink"
+            | "image"
+            | "ink"
+            | "legacydrawinghf"
+            | "media"
+            | "metadata"
+            | "model3d"
+            | "namedsheetview"
+            | "officedocument"
+            | "origin"
+            | "person"
+            | "pivotcachedefinition"
+            | "pivotcacherecords"
+            | "pivottable"
+            | "printersettings"
+            | "rdarray"
+            | "rdrichvalue"
+            | "rdrichvaluestructure"
+            | "rdrichvaluetypes"
+            | "rdsupportingpropertybag"
+            | "rdsupportingpropertybagstructure"
+            | "revisionheaders"
+            | "revisionlog"
+            | "richstyles"
+            | "richvaluerel"
+            | "sharedstrings"
+            | "sheetmetadata"
+            | "signature"
+            | "slicer"
+            | "slicercache"
+            | "styles"
+            | "table"
+            | "tablesinglecells"
+            | "theme"
+            | "themeoverride"
+            | "threadedcomment"
+            | "thumbnail"
+            | "timeline"
+            | "timelinecache"
+            | "usernames"
+            | "video"
+            | "vmldrawing"
+            | "volatiledependencies"
+            | "workbookmetadata"
+            | "worksheet"
+            | "wssortmap"
+            | "xmlmaps"
+    )
+}
+
 /// What a relationship of a part stands for, if that reaches out of the
 /// workbook or brings something to run.
 pub(crate) fn outside_kind(kind: &str, external: bool, target: &str) -> Option<String> {
-    let kind = kind.rsplit('/').next().unwrap_or(kind);
-    let lower = kind.to_ascii_lowercase();
+    let lower = last_of(kind);
     let what = match lower.as_str() {
         "hyperlink" => {
             let to = target.trim_start().to_ascii_lowercase();
             let web = ["https://", "http://", "mailto:"];
-            let here = to
-                .strip_prefix('#')
-                .is_some_and(crate::formula::check::is_inside);
-            if !external || here || web.iter().any(|w| to.starts_with(w)) {
+            // Any other is no part of the file either, whatever is said of it.
+            let here = to.strip_prefix('#').is_some_and(is_here);
+            if here || web.iter().any(|w| to.starts_with(w)) {
                 return None;
             }
             "links to files or programs"
@@ -540,7 +734,8 @@ pub(crate) fn outside_kind(kind: &str, external: bool, target: &str) -> Option<S
         "extensibility" | "usercustomization" => "buttons of its own",
         "rdrichvaluewebimage" => "pictures from the web",
         "powerpivotdata" => "a data model",
-        "python" => "programs in Python",
+        "python" | "externalcodeservice" => "programs in Python",
+        "jsaproject" => "macros",
         _ if external => "other parts from outside",
         _ => return None,
     };
