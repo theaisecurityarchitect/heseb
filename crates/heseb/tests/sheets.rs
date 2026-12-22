@@ -368,6 +368,17 @@ fn a_copy_asks_outside_once_more() {
         Err(Error::Invalid(p)) => assert!(p[0].message.contains("copied sheet"), "{p:?}"),
         other => panic!("{other:?}"),
     }
-    let change = json!({ "heseb": 1, "sheets": [{ "copy": "B", "as": "C" }] }).to_string();
-    edit(&file, &change, &closed).expect("nothing more asks outside");
+    // What was there already is refused too, unless the change takes it out.
+    let change = json!({ "heseb": 1, "sheets": [{ "copy": "B", "as": "C" }] });
+    match edit(&file, &change.to_string(), &closed) {
+        Err(Error::Invalid(p)) => assert!(
+            p[0].message.contains("WEBSERVICE in 'A'!A1")
+                || p[0].message.contains("WEBSERVICE in A!A1"),
+            "{p:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let mut change = change;
+    change["cells"] = json!({ "A": { "A1": null } });
+    edit(&file, &change.to_string(), &closed).expect("nothing asks outside");
 }

@@ -112,8 +112,12 @@ closest one.
 - `closed`: refuses formulas that reach out of the workbook (`WEBSERVICE`,
   `IMAGE`, links other than to pages, mail and places in the workbook).
   Without it they are allowed, and a warning names them. A workbook that is
-  changed keeps those it already held; with `closed`, a warning names them with their
-  cells.
+  changed is looked through as a whole: with `closed` it is refused as
+  `invalid` if it still holds anything that reaches out or runs something,
+  with a problem for each; without it there is a warning for each. Their
+  messages begin with `the workbook holds`, and their `path` is empty, since
+  they are not in the JSON. See
+  [EDITING.md](EDITING.md#looking-first).
 
 There is no limit on memory itself. Memory follows from the counts: about
 170 bytes per cell when writing, and about twice that with a formula in every

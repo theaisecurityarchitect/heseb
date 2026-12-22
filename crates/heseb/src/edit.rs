@@ -2124,11 +2124,8 @@ fn change(
     let mut said = HashSet::new();
     let once = |w: &Problem| said.insert((w.path.clone(), w.message.clone()));
     edited.warnings.retain(once);
-    if limits.closed {
-        // Nothing new reaches out: what still does came with the workbook.
-        let old = ways::kept(&edited.xlsx, &roomy_limits(limits, edited.xlsx.len()));
-        edited.warnings.splice(0..0, old);
-    }
+    let found = ways::judge(&edited.xlsx, limits)?;
+    edited.warnings.splice(0..0, found);
     Ok(edited)
 }
 
@@ -3579,6 +3576,11 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
         }
         sheets.push(one);
     }
+    // Every part is read once more for this.
+    let mut again = Book::open(xlsx, &roomy_limits(limits, xlsx.len())).map_err(Error::Input)?;
+    let ways = ways::look(&mut again, false);
+    ways.add_to(&mut outside);
+    let (outside_at, outside_more) = ways.listed();
     let names: Vec<Json> = book
         .names
         .iter()
@@ -3618,5 +3620,7 @@ pub fn inspect(xlsx: &[u8], limits: &Limits) -> Result<Json, Error> {
         "names": names,
         "tables": tables,
         "outside": outside,
+        "outside_at": outside_at,
+        "outside_not_listed": outside_more,
     }))
 }

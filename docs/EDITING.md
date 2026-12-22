@@ -46,11 +46,29 @@ more cells, and for formulas that use a name of the workbook that reaches out
 or that Heseb cannot read. A copy or such a rule that calls a function Heseb does not know,
 such as one of a macro or an add-in, is refused too.
 
-What the workbook held before is kept, also with `--closed`. Warnings then name
-it as far as it is still there after the changes: up to 20 formulas with their
-cell, name, rule or table and the number of the others, and what else is
-listed under `outside`, such as macros and data connections. Links
-to pages and mail are not among them.
+What the workbook held before counts as well. After the changes Heseb looks
+through every part of the file for what reaches out of it or runs something:
+
+- formulas in cells, defined names, looks that depend on values, rules for
+  input, columns of tables, sparklines, charts and drawings: `WEBSERVICE` and
+  its like, functions of add-ins, other workbooks, programs (DDE), and
+  `HYPERLINK` to anything but pages, mail and places in the workbook
+- links to other workbooks, files and programs, pictures and other parts that
+  are loaded from outside, data connections, queries (Power Query), pivot
+  tables with their source outside, links to XML data, publishing as a web page
+- macros, ActiveX controls, embedded files, add-ins, programs in Python, data
+  models
+
+With `--closed` the change is refused if anything of it is left, with a problem for
+each that says where it is: `the workbook holds WEBSERVICE in Invoice!B2`. The
+hint says how to take it out; what the same change takes out is no reason to
+refuse it. A part Heseb cannot read is refused as well, and so is a formula in
+a cell, a name or a rule that it cannot read or that calls a function it does
+not know, as nobody can tell what they do. Without `--closed`
+there is a warning for each. Up to 100 are named, the others counted. Links to
+pages and mail are not among them. This finds the ways out Heseb knows; it is
+no proof that there is no other. `inspect` lists the same under `outside_at`,
+as `what` and `where`; `outside_not_listed` counts those beyond 100.
 
 ## The changes
 

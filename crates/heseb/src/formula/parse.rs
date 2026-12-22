@@ -1286,7 +1286,7 @@ fn external(pos: usize) -> ParseError {
 }
 
 /// Drops the prefixes files put in front of newer functions and bound names.
-pub(super) fn strip_prefixes(id: &str) -> &str {
+pub(crate) fn strip_prefixes(id: &str) -> &str {
     let mut s = id;
     loop {
         let lower = s.get(..6).map(str::to_ascii_lowercase);

@@ -409,19 +409,6 @@ pub fn relationships(
 /// name, and how often.
 pub type Outside = BTreeMap<String, usize>;
 
-/// A place in a file, other than a cell, for something that may reach out of
-/// it or run.
-pub enum Holder<'h> {
-    /// A part or a link the file brings along, by what it is.
-    File(&'h str),
-    /// The formula of a defined name: the name, and what it says.
-    Name(&'h str, &'h str),
-    /// A formula of a rule on a sheet: the sheet, as an index.
-    Rule(usize, &'h str),
-    /// A formula of a table: the table, as an index.
-    Table(usize, &'h str),
-}
-
 /// Goes over what in a stored formula reaches out of the workbook or runs
 /// something: functions, other workbooks, other programs.
 fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
@@ -441,8 +428,9 @@ fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
             }
             let name = word.to_ascii_uppercase();
             let mut name = name.as_str();
-            for prefix in ["_XLFN.", "_XLWS.", "_XLETA."] {
-                name = name.strip_prefix(prefix).unwrap_or(name);
+            let marks = ["_XLFN.", "_XLWS.", "_XLETA."];
+            while let Some(rest) = marks.iter().find_map(|m| name.strip_prefix(m)) {
+                name = rest;
             }
             let called = || rest.trim_start().starts_with('(');
             if let Some(what) = crate::formula::functions::reaches_out(name) {
@@ -478,10 +466,13 @@ fn each_outside(formula: &str, found: &mut dyn FnMut(&'static str)) {
                     }
                     depth == 0
                 });
+                // [0]!Name is a name of this workbook.
+                let own =
+                    end.is_some_and(|e| rest[..e].trim() == "0" && rest[e + 1..].starts_with('!'));
                 rest = end.map_or("", |e| &rest[e + 1..]);
                 // [1]Sheet!A1 and [1]!Name, but not the [Column] of a table.
                 let other = rest.starts_with(|c| in_word(c) || matches!(c, '!' | '\''));
-                if !after_word && other {
+                if !after_word && other && !own {
                     found("references to other workbooks");
                 }
             }
@@ -520,7 +511,7 @@ pub fn calls_out(formula: &str) -> Option<&'static str> {
 
 /// What a relationship of a part stands for, if that reaches out of the
 /// workbook or brings something to run.
-fn outside_kind(kind: &str, external: bool, target: &str) -> Option<String> {
+pub(crate) fn outside_kind(kind: &str, external: bool, target: &str) -> Option<String> {
     let kind = kind.rsplit('/').next().unwrap_or(kind);
     let lower = kind.to_ascii_lowercase();
     let what = match lower.as_str() {
@@ -538,14 +529,18 @@ fn outside_kind(kind: &str, external: bool, target: &str) -> Option<String> {
         "vbaproject" | "xlmacrosheet" | "xlintlmacrosheet" | "dialogsheet" | "attachedtoolbars" => {
             "macros"
         }
-        "externallink" | "externallinkpath" | "xlexternallinkpath" => {
+        "externallink" | "externallinkpath" | "xlexternallinkpath" | "xlpathmissing"
+        | "xlstartup" | "xlalternatestartup" | "xllibrary" => {
             "links to other workbooks or programs"
         }
         "connections" | "querytable" => "data connections",
         "oleobject" | "package" => "embedded files",
         "control" | "activexcontrol" | "activexcontrolbinary" | "ctrlprop" => "controls",
         "webextension" | "webextensiontaskpanes" => "add-ins",
-        "extensibility" => "buttons of its own",
+        "extensibility" | "usercustomization" => "buttons of its own",
+        "rdrichvaluewebimage" => "pictures from the web",
+        "powerpivotdata" => "a data model",
+        "python" => "programs in Python",
         _ if external => "other parts from outside",
         _ => return None,
     };
@@ -572,19 +567,6 @@ impl<'a> Book<'a> {
     pub fn outside(&mut self) -> Result<Outside, String> {
         let mut out = Outside::new();
         let own = self.names_like_functions();
-        self.each_holder(&mut |h| match h {
-            Holder::File(what) => *out.entry(what.to_owned()).or_default() += 1,
-            Holder::Name(_, formula) => outside_calls(formula, &mut out),
-            Holder::Rule(_, formula) | Holder::Table(_, formula) => {
-                calls_in_cell(formula, &own, &mut out);
-            }
-        })?;
-        Ok(out)
-    }
-
-    /// Goes over the parts and links of the file that reach out of it or could
-    /// run, and over all formulas outside of cells, whatever they do.
-    pub fn each_holder(&mut self, found: &mut dyn FnMut(Holder<'_>)) -> Result<(), String> {
         let all: Vec<String> = self.pkg.names().map(str::to_owned).collect();
         for part in all {
             if !part.to_ascii_lowercase().ends_with(".rels") {
@@ -603,27 +585,18 @@ impl<'a> Book<'a> {
                 let kind = attr(attrs, "Type").unwrap_or_default();
                 let target = attr(attrs, "Target").unwrap_or_default();
                 if let Some(what) = outside_kind(&kind, external, &target) {
-                    found(Holder::File(&what));
+                    *out.entry(what).or_default() += 1;
                 }
             }
         }
         for n in &self.names {
-            found(Holder::Name(&n.name, &n.refers));
+            outside_calls(&n.refers, &mut out);
         }
         // The formulas of rules and of the columns of tables.
-        let sheets = self.sheets.iter().enumerate().filter(|(_, s)| s.cells);
-        let sheets = sheets.map(|(i, s)| (false, i, s.part.clone()));
-        let tables = self.tables.iter().enumerate();
-        let tables = tables.map(|(i, t)| (true, i, t.part.clone()));
-        let parts: Vec<(bool, usize, String)> = sheets.chain(tables).collect();
-        for (table, i, part) in parts {
-            let mut say = |formula: &str| {
-                found(if table {
-                    Holder::Table(i, formula)
-                } else {
-                    Holder::Rule(i, formula)
-                });
-            };
+        let sheets = self.sheets.iter().filter(|s| s.cells).map(|s| &s.part);
+        let tables = self.tables.iter().map(|t| &t.part);
+        let parts: Vec<String> = sheets.chain(tables).cloned().collect();
+        for part in parts {
             let text = self.pkg.read_text(&part)?;
             let mut r = Reader::new(&text);
             let mut in_cells = false;
@@ -632,7 +605,7 @@ impl<'a> Book<'a> {
                     // The values of a scale of colours may be formulas.
                     Token::Start { name, attrs, .. } if local(name) == "cfvo" => {
                         if let Some(v) = attr(attrs, "val") {
-                            say(&v);
+                            calls_in_cell(&v, &own, &mut out);
                         }
                         continue;
                     }
@@ -656,12 +629,12 @@ impl<'a> Book<'a> {
                     _ => false,
                 };
                 if rule && !empty {
-                    let formula = r.text().map_err(|e| bad(&part, e))?;
-                    say(&formula);
+                    let formula = r.whole_text().map_err(|e| bad(&part, e))?;
+                    calls_in_cell(&formula, &own, &mut out);
                 }
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Opens a workbook and reads its outline: sheets, names, shared texts

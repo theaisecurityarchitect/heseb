@@ -250,6 +250,22 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The text inside the element whose start tag was just read, with that
+    /// of the elements within it.
+    pub fn whole_text(&mut self) -> Result<String, XmlError> {
+        let depth = self.open.len();
+        let mut out = String::new();
+        loop {
+            match self.next_token()? {
+                Some((Token::Text(t), _)) => out.push_str(&unescape(t)),
+                Some((Token::CData(t), _)) => out.push_str(&line_ends(t)),
+                Some((Token::End { .. }, _)) if self.open.len() < depth => return Ok(out),
+                Some(_) => {}
+                None => return self.fail("the document ends inside an element"),
+            }
+        }
+    }
+
     /// The text inside the element whose start tag was just read, with
     /// entities resolved and the text of elements within it left out.
     pub fn text(&mut self) -> Result<String, XmlError> {
@@ -388,7 +404,7 @@ pub fn attr_local<'a>(attrs: &'a str, name: &str) -> Option<Cow<'a, str>> {
 
 /// The ends of lines as XML wants them read: a carriage return that is not
 /// written as `&#13;` is none.
-fn line_ends(raw: &str) -> Cow<'_, str> {
+pub(crate) fn line_ends(raw: &str) -> Cow<'_, str> {
     if raw.contains('\r') {
         raw.replace("\r\n", "\n").replace('\r', "\n").into()
     } else {

@@ -1286,7 +1286,9 @@ fn references_without_dollars_follow_or_go_along() {
     is("F2", "<f>B2/SUM(B2:B6)</f><v>0.0625</v>");
     is("F4", "<f>B4/SUM(B2:B6)</f><v>0.125</v>");
     // Only the other sheet has formulas worth a word.
-    assert_eq!(done.warnings.len(), 1, "{:?}", done.warnings);
+    let holds = |w: &&heseb::Problem| w.message.starts_with("the workbook holds");
+    let held = done.warnings.iter().filter(holds).count();
+    assert_eq!(done.warnings.len() - held, 1, "{:?}", done.warnings);
     assert!(!warned(&done, "reference"), "{:?}", done.warnings);
 }
 
