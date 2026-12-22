@@ -21,7 +21,7 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false, features = ["std"] }
 rust_xlsxwriter = { version = "0.106", default-features = false }
 # Placeholders and repetition over data, shared with the sister projects.
-medu-template = { git = "https://github.com/theaisecurityarchitect/medu.git", rev = "db9d7931606db785ad552ef1c2d9561015e5adab" }
+medu-template = { git = "https://github.com/theaisecurityarchitect/medu.git", rev = "a0b2c87d4575993e36e826576abdab95e86be9d6" }
 # Part of zip and pure Rust with zlib-rs; unpacks the colour profile of a PNG.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # Already part of rust_xlsxwriter; used directly to read existing workbooks.
