@@ -2728,7 +2728,7 @@ fn run(
         rows_moved(w, sheet) || w.ops.keys().any(here)
     };
     if !calculates && w.book.pkg.changed() | !w.ops.is_empty() {
-        stale = w.book.pivots();
+        stale = w.book.pivots().map_err(Error::Input)?;
         stale.retain(|p| {
             p.source_in(&w.book)
                 .is_some_and(|(s, r)| counts_new(&w, s, r))
@@ -2747,7 +2747,7 @@ fn run(
         let mut after = w.load(true, &distrust);
         // Excel fills pivot tables anew when it opens the file. Where their
         // source may change, nobody knows what they show then.
-        let mut pivots = w.book.pivots();
+        let mut pivots = w.book.pivots().map_err(Error::Input)?;
         pivots.retain(|p| {
             let Some((sheet, r)) = p.source_in(&w.book) else {
                 return p.on_opening;

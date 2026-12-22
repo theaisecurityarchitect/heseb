@@ -191,9 +191,12 @@ impl<'a> Package<'a> {
                 let left = self.limits.total_bytes.saturating_sub(self.spent);
                 let cap = self.limits.part_bytes.min(left);
                 let mut data = Vec::new();
-                file.take(cap.saturating_add(1))
-                    .read_to_end(&mut data)
-                    .map_err(|e| format!("the part {name} cannot be unpacked: {e}"))?;
+                let done = file.take(cap.saturating_add(1)).read_to_end(&mut data);
+                // What was unpacked counts, also where it was too much or
+                // the part is damaged: a caller that goes on after the error
+                // has no more to spend.
+                self.spent = self.spent.saturating_add(data.len() as u64);
+                done.map_err(|e| format!("the part {name} cannot be unpacked: {e}"))?;
                 if data.len() as u64 > cap {
                     return Err(format!(
                         "the file unpacks to more than the limit of {} bytes",
@@ -204,7 +207,6 @@ impl<'a> Package<'a> {
                         }
                     ));
                 }
-                self.spent += data.len() as u64;
                 if name.to_ascii_lowercase().ends_with(".rels") {
                     self.links += data.len() as u64;
                     if data.len() as u64 > MAX_LINKS || self.links > MAX_ALL_LINKS {
@@ -215,6 +217,17 @@ impl<'a> Package<'a> {
             }
             None => Err(format!("the file has no part {name}")),
         }
+    }
+
+    /// Whether more was asked for than may be unpacked in all. From then on
+    /// no part that is stored in the file can be read.
+    pub fn spent_all(&self) -> bool {
+        self.spent > self.limits.total_bytes
+    }
+
+    /// The bytes unpacked so far, with those of reads that were refused.
+    pub fn spent(&self) -> u64 {
+        self.spent
     }
 
     /// A part as text. Parts of a workbook are UTF-8.
@@ -376,6 +389,56 @@ mod tests {
         );
         assert_eq!(r.read_text("dir/b.xml").expect("b"), "<changed/>");
         assert!(r.read("a.xml").is_err());
+    }
+
+    #[test]
+    fn what_is_refused_counts_as_unpacked() {
+        let file = archive(&[
+            ("a.xml", &[b'a'; 600]),
+            ("b.xml", &[b'b'; 600]),
+            ("c.xml", b"<c/>"),
+        ]);
+        let tight = PackageLimits {
+            total_bytes: 1000,
+            ..PackageLimits::default()
+        };
+        let mut p = Package::open(&file, &tight).expect("open");
+        assert!(p.read("a.xml").is_ok());
+        assert!(!p.spent_all());
+        assert!(p.read("b.xml").is_err());
+        // As far as it was unpacked, it is counted.
+        assert_eq!(p.spent(), 1001);
+        assert!(p.spent_all());
+        // From then on nothing is unpacked, also not what would have fitted
+        // or was read before.
+        assert!(p.read("c.xml").is_err());
+        assert!(p.read("a.xml").is_err());
+        assert!(p.read("b.xml").is_err());
+        assert_eq!(p.spent(), 1004);
+    }
+
+    #[test]
+    fn a_damaged_part_counts_as_unpacked() {
+        let mut file = archive(&[("a.xml", &[b'a'; 600]), ("c.xml", b"<c/>")]);
+        // A wrong checksum for the first part, where it starts and in the
+        // list of parts.
+        let listed = (file.windows(4).position(|w| w == b"PK\x01\x02")).expect("the list");
+        file[14] ^= 0xff;
+        file[listed + 16] ^= 0xff;
+        let tight = PackageLimits {
+            total_bytes: 1000,
+            ..PackageLimits::default()
+        };
+        let mut p = Package::open(&file, &tight).expect("open");
+        let said = p.read("a.xml").expect_err("damaged");
+        assert!(said.contains("cannot be unpacked"), "{said}");
+        // It was unpacked to its end before that was seen.
+        assert_eq!(p.spent(), 600);
+        assert!(p.read("c.xml").is_ok());
+        // Read again it is counted again, until nothing is left.
+        assert!(p.read("a.xml").is_err());
+        assert!(p.spent_all());
+        assert!(p.read("c.xml").is_err());
     }
 
     #[test]

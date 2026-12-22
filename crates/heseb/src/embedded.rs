@@ -13,6 +13,11 @@ use crate::{Error, Limits, Problem};
 pub const MAX_CATEGORIES: usize = 100_000;
 /// The most series of a chart.
 pub const MAX_SERIES: usize = 255;
+/// The most values of a chart: its categories times its series, whether or
+/// not every one of them is given.
+pub const MAX_VALUES: usize = 1 << 20;
+/// The most bytes of all names of series and all categories that are texts.
+pub const MAX_TEXT_BYTES: usize = 16 << 20;
 /// The name of the one sheet.
 pub const SHEET: &str = "Sheet1";
 
@@ -57,6 +62,38 @@ fn problem(path: String, message: String) -> Error {
     }])
 }
 
+/// The rows of the sheet: the names of the series, then a row per category.
+fn rows(categories: &[Label], series: &[Series]) -> Vec<Value> {
+    // A plain text stays a text whatever it looks like, also "=1+1" or
+    // "007"; the warning about texts that look like formulas is not passed
+    // on, since here it is meant.
+    let text = |t: &str| json!(t);
+    let mut rows: Vec<Value> = Vec::with_capacity(categories.len() + 1);
+    let mut head = vec![Value::Null];
+    head.extend(series.iter().map(|s| text(&s.name)));
+    rows.push(Value::Array(head));
+    for (r, c) in categories.iter().enumerate() {
+        let mut row = vec![match c {
+            Label::Text(t) => text(t),
+            Label::Number(n) => json!(n),
+        }];
+        // A gap is written only where a value comes after it.
+        let given = series
+            .iter()
+            .rposition(|s| s.values.get(r).copied().flatten().is_some())
+            .map_or(0, |last| last + 1);
+        row.extend(series[..given].iter().map(|s| {
+            s.values
+                .get(r)
+                .copied()
+                .flatten()
+                .map_or(Value::Null, |v| json!(v))
+        }));
+        rows.push(Value::Array(row));
+    }
+    rows
+}
+
 /// Writes the workbook behind a chart: the categories down the first
 /// column, a column per series, the names of the series in the first row.
 /// The same input always gives the same bytes.
@@ -71,6 +108,32 @@ pub fn chart_book(categories: &[Label], series: &[Series]) -> Result<ChartBook, 
         return Err(problem(
             "/series".into(),
             format!("a chart has from 1 to {MAX_SERIES} series"),
+        ));
+    }
+    // Counted before anything is made: each bound alone would leave room
+    // for far more cells than a chart has.
+    let cells = categories.len() * series.len();
+    if cells > MAX_VALUES {
+        return Err(problem(
+            "/series".into(),
+            format!(
+                "{} categories times {} series are {cells} values; a chart has up to {MAX_VALUES}",
+                categories.len(),
+                series.len()
+            ),
+        ));
+    }
+    let texts = categories.iter().map(|c| match c {
+        Label::Text(t) => t.len(),
+        Label::Number(_) => 0,
+    });
+    let texts: usize = texts.chain(series.iter().map(|s| s.name.len())).sum();
+    if texts > MAX_TEXT_BYTES {
+        return Err(problem(
+            "/categories".into(),
+            format!(
+                "the categories and the names of the series have {texts} bytes of text; a chart has up to {MAX_TEXT_BYTES}"
+            ),
         ));
     }
     for (i, s) in series.iter().enumerate() {
@@ -104,29 +167,10 @@ pub fn chart_book(categories: &[Label], series: &[Series]) -> Result<ChartBook, 
             "a category has to be a text or a finite number".into(),
         ));
     }
-    // A plain text stays a text whatever it looks like, also "=1+1" or
-    // "007"; the warning about texts that look like formulas is not passed
-    // on, since here it is meant.
-    let text = |t: &str| json!(t);
-    let mut rows: Vec<Value> = Vec::with_capacity(categories.len() + 1);
-    let mut head = vec![Value::Null];
-    head.extend(series.iter().map(|s| text(&s.name)));
-    rows.push(Value::Array(head));
-    for (r, c) in categories.iter().enumerate() {
-        let mut row = vec![match c {
-            Label::Text(t) => text(t),
-            Label::Number(n) => json!(n),
-        }];
-        row.extend(series.iter().map(|s| {
-            s.values
-                .get(r)
-                .copied()
-                .flatten()
-                .map_or(Value::Null, |v| json!(v))
-        }));
-        rows.push(Value::Array(row));
-    }
+    let rows = rows(categories, series);
     let book = json!({ "heseb": 1, "sheets": [{ "name": SHEET, "rows": rows }] });
+    // The text made here is bounded by the counts above, not by the bound
+    // for a description that is handed in.
     let limits = Limits {
         input_bytes: usize::MAX,
         ..Limits::default()
@@ -176,6 +220,29 @@ mod tests {
     }
 
     #[test]
+    fn gaps_at_the_end_of_a_row_are_not_written() {
+        let cats = [Label::Number(1.0), Label::Number(2.0), Label::Number(3.0)];
+        let s = |values: Vec<Option<f64>>| Series {
+            name: "s".into(),
+            values,
+        };
+        let series = [
+            s(vec![Some(1.0), None]),
+            s(vec![None, None, None]),
+            s(vec![Some(2.0)]),
+        ];
+        let lengths: Vec<usize> = rows(&cats, &series)
+            .iter()
+            .map(|r| r.as_array().expect("a row").len())
+            .collect();
+        // The names, then per category what is given and the gaps before it.
+        assert_eq!(lengths, [4, 4, 1, 1]);
+        // The chart points at the same cells all the same.
+        let book = chart_book(&cats, &series).expect("a workbook");
+        assert_eq!(book.values[2], "Sheet1!$D$2:$D$4");
+    }
+
+    #[test]
     fn what_is_turned_down() {
         let one = [Label::Text("a".into())];
         let s = |values: Vec<Option<f64>>| Series {
@@ -189,6 +256,21 @@ mod tests {
         assert!(chart_book(&[Label::Number(f64::INFINITY)], &[s(vec![])]).is_err());
         let many: Vec<Series> = (0..=MAX_SERIES).map(|_| s(vec![])).collect();
         assert!(chart_book(&one, &many).is_err());
+        // Each within its bound, but not together.
+        let wide: Vec<Series> = (0..MAX_SERIES).map(|_| s(vec![])).collect();
+        let cats = |n: usize| vec![Label::Number(1.0); n];
+        let most = MAX_VALUES / MAX_SERIES;
+        assert!(chart_book(&cats(most), &wide).is_ok());
+        let said = chart_book(&cats(most + 1), &wide)
+            .map(|_| ())
+            .expect_err("too many values");
+        assert!(said.to_string().contains("a chart has up to"), "{said}");
+        // Texts that a cell can hold each, but not all of them a chart.
+        let long = vec![Label::Text("x".repeat(32_000)); MAX_TEXT_BYTES / 32_000 + 1];
+        let said = chart_book(&long, &[s(vec![])])
+            .map(|_| ())
+            .expect_err("too much text");
+        assert!(said.to_string().contains("bytes of text"), "{said}");
         // A name that no cell can hold is an error, not a crash.
         let long = Series {
             name: "x".repeat(40_000),
