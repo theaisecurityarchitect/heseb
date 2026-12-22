@@ -2787,6 +2787,61 @@ fn results_that_fill_many_cells_are_bounded() {
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
 
+/// A workbook whose first sheet names the same pivot table several times.
+fn pivot_named(times: usize) -> Vec<u8> {
+    use fixture::{PKG_REL, REL};
+    let rels = |inner: &str| format!("<Relationships xmlns=\"{PKG_REL}\">{inner}</Relationships>");
+    let one = |i: usize| {
+        format!(
+            "<Relationship Id=\"p{i}\" Type=\"{REL}/pivotTable\" Target=\"../pivotTables/pivotTable1.xml\"/>"
+        )
+    };
+    let cache = format!(
+        "<Relationship Id=\"c\" Type=\"{REL}/pivotCacheDefinition\" Target=\"../pivotCache/pivotCacheDefinition1.xml\"/>"
+    );
+    let mut records = b"<pivotCacheDefinition/>".to_vec();
+    records.resize(200_000, b' ');
+    let mut parts = excel_parts(CT_BOOK, SHEET1);
+    parts.retain(|p| p.0 != "xl/worksheets/_rels/sheet1.xml.rels");
+    let all: String = (0..times).map(one).collect();
+    for (name, data) in [
+        (
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            rels(&all).into_bytes(),
+        ),
+        (
+            "xl/pivotTables/pivotTable1.xml",
+            b"<pivotTableDefinition/>".to_vec(),
+        ),
+        (
+            "xl/pivotTables/_rels/pivotTable1.xml.rels",
+            rels(&cache).into_bytes(),
+        ),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", records),
+    ] {
+        parts.push((name.into(), data));
+    }
+    zip_of(&parts)
+}
+
+#[test]
+fn a_part_read_again_is_counted_again() {
+    let change = r#"{ "heseb": 1, "cells": { "Data": { "B2": 8 } } }"#;
+    let limits = Limits {
+        unpacked_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    // Named once, the pivot table fits within the bound.
+    assert!(edit(&pivot_named(1), change, &limits).is_ok());
+    // Named often, its source is unpacked each time. That counts, also once
+    // the bound is reached, and the change is refused.
+    let refused = edit(&pivot_named(40), change, &limits)
+        .map(|_| ())
+        .expect_err("too much to unpack");
+    let said = refused.to_string();
+    assert!(said.contains("unpacks to more than the limit"), "{said}");
+}
+
 #[test]
 fn existing_workbooks_are_bounded_by_the_caller() {
     let json = sheet(r#""rows": [["a", 1], ["b", 2]]"#);

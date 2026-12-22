@@ -814,21 +814,28 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    /// The pivot tables. Those that cannot be read are left out.
-    pub fn pivots(&mut self) -> Vec<BookPivot> {
+    /// The pivot tables. Those that cannot be read are left out, but a file
+    /// that unpacks to more than the limit is an error here as elsewhere.
+    pub fn pivots(&mut self) -> Result<Vec<BookPivot>, String> {
         let mut out = Vec::new();
         let parts: Vec<String> = self.sheets.iter().map(|s| s.part.clone()).collect();
         for (sheet, part) in parts.iter().enumerate() {
-            let Ok(rels) = relationships(&mut self.pkg, part) else {
-                continue;
+            let rels = match relationships(&mut self.pkg, part) {
+                Ok(rels) => rels,
+                Err(e) if self.pkg.spent_all() => return Err(e),
+                Err(_) => continue,
             };
             for (_, kind, target) in rels {
                 if kind.ends_with("/pivotTable") && out.len() < 10_000 {
-                    out.extend(self.read_pivot(sheet, &target).ok().flatten());
+                    match self.read_pivot(sheet, &target) {
+                        Ok(pivot) => out.extend(pivot),
+                        Err(e) if self.pkg.spent_all() => return Err(e),
+                        Err(_) => {}
+                    }
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn read_pivot(&mut self, sheet: usize, part: &str) -> Result<Option<BookPivot>, String> {

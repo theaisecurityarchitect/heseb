@@ -93,9 +93,14 @@ closest one.
   handed over may be at most 64 MB, and there may be at most 4096 of them.
 - Existing workbooks: `workbook_bytes` for the file (256 MB), and
   `unpacked_bytes` for all parts unpacked together (2 GB). Both are counted
-  while unpacking, not taken from what the file says.
+  while unpacking, not taken from what the file says. A part that is read
+  several times counts each time, and so does one that was refused or is damaged; once the
+  bound is reached, the call ends with an error.
 - Counts: `sheets`, `cells`, `merges`, `tables`, `charts`, `series`,
   `drawings`, `pivots`, `names`, `styles`, `text_bytes`.
+- `heseb::embedded::chart_book` takes no `Limits`. A chart has up to 100,000
+  categories and 255 series, and together up to 1,048,576 values (categories
+  times series) and 16 MB of names and categories that are texts.
 - Calculation: `calc_steps` (400 million) always applies. `calc_time` is an
   optional wall-clock bound; without it the same input always gives the same
   bytes.

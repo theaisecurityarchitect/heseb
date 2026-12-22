@@ -203,7 +203,7 @@ impl Work<'_, '_> {
                 });
             }
         }
-        let known = self.book.pivots();
+        let known = self.book.pivots()?;
         for p in &mut out {
             let hit = known.iter().find(|k| k.cache == p.cache);
             p.source = hit.and_then(|k| k.source_in(&self.book));

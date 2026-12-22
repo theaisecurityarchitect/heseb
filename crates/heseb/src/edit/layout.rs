@@ -1008,7 +1008,7 @@ impl Work<'_, '_> {
             let f = t.find("autoFilter").and_then(|f| attr(f.attrs, "ref"));
             f.and_then(|r| Range::parse(r.trim()))
         };
-        let pivots = self.book.pivots();
+        let pivots = self.book.pivots()?;
         let merged = super::graft::Cells::new(merged);
         let arrays: Vec<Range> = (sheet.cells.iter())
             .filter_map(|c| match c.formula.as_ref()?.kind {

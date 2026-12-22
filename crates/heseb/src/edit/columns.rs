@@ -349,7 +349,7 @@ impl Work<'_, '_> {
     ) -> Result<(), String> {
         // The sources: their fields that change, by the part.
         let mut fields: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
-        for p in self.book.pivots() {
+        for p in self.book.pivots()? {
             let Some((sheet, range)) = p.source_in(&self.book) else {
                 continue;
             };
