@@ -266,7 +266,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "medu-template"
 version = "0.0.1"
-source = "git+https://github.com/theaisecurityarchitect/medu.git?rev=f627cdd8c1ebcc9feb91020bf41f19544f0bd762#f627cdd8c1ebcc9feb91020bf41f19544f0bd762"
+source = "git+https://github.com/theaisecurityarchitect/medu.git?rev=910b194c9a797223918624ba6f05d975b1882999#910b194c9a797223918624ba6f05d975b1882999"
 dependencies = [
  "serde_json",
 ]
