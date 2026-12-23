@@ -27,6 +27,13 @@ fn part(xlsx: &[u8], name: &str) -> String {
     text
 }
 
+fn names(xlsx: &[u8]) -> Vec<String> {
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(xlsx)).expect("an archive");
+    zip.file_names()
+        .map(|n| n.expect("a name").into_owned())
+        .collect()
+}
+
 /// The number format of a cell on the first sheet.
 fn code(xlsx: &[u8], cell: &str) -> String {
     let sheet = part(xlsx, "xl/worksheets/sheet1.xml");
@@ -560,4 +567,228 @@ fn input_cells_in_the_middle_and_odd_rules_count() {
         told(&done.warnings),
         ["/cells/A/C2: the formula in C2 reads F2, which is empty"]
     );
+}
+
+/// A workbook whose cells have these formats.
+fn with_formats(formats: &[&str]) -> Vec<u8> {
+    let row: Vec<Value> = formats
+        .iter()
+        .map(|f| json!({ "value": 1.5, "format": f }))
+        .collect();
+    book(json!({ "heseb": 1, "sheets": [{ "name": "A", "rows": [["k", "v"], ["a", 2], row] }] }))
+        .xlsx
+}
+
+#[test]
+fn the_currency_of_a_workbook_is_taken_where_none_is_named() {
+    let change = json!({ "heseb": 1,
+        "styles": { "sum": { "format": "accounting" } },
+        "cells": { "A": { "E1": { "value": 0, "format": "currency" }, "E2": { "value": 5, "style": "sum" } } },
+        "columns": { "A": { "G": { "format": "currency" } } },
+        "add": { "A": {
+            "charts": [{ "type": "column", "data": "A1:B2", "at": "K9", "y_axis": { "format": "currency" } }],
+            "pivots": [{ "source": "A1:B2", "at": "K1", "rows": ["k"],
+                "values": [{ "field": "v", "format": "currency" }] }] } } });
+    for (formats, sign, want) in [
+        (vec!["#,##0.00 \"€\"", "0%"], "€", "#,##0.00 &quot;€&quot;"),
+        // The same currency, spelled in two ways; that of more cells counts.
+        (
+            vec!["#,##0 [$€-407]", "#,##0 [$€-407]", "\"EUR\" 0.00"],
+            "€",
+            "#,##0.00 &quot;€&quot;",
+        ),
+        (
+            vec!["[$CHF-807] #,##0.00"],
+            "CHF",
+            "&quot;CHF &quot;#,##0.00",
+        ),
+        (vec!["$#,##0.00"], "$", "&quot;$&quot;#,##0.00"),
+        (vec!["\"¥\"#,##0"], "¥", "&quot;¥&quot;#,##0"),
+    ] {
+        let done = edited(&with_formats(&formats), change.clone());
+        assert_eq!(done.currency.as_deref(), Some(sign));
+        assert!(done.warnings.is_empty(), "{:?}", told(&done.warnings));
+        assert_eq!(code(&done.xlsx, "E1"), want, "{formats:?}");
+        let styles = part(&done.xlsx, "xl/styles.xml");
+        assert!(
+            sign == "$" || !styles.contains('$') || formats[0].contains('$'),
+            "{styles}"
+        );
+        let pivot = names(&done.xlsx)
+            .into_iter()
+            .find(|n| n.starts_with("xl/pivotTables/pivot"));
+        assert!(pivot.is_some());
+        assert!(part(&done.xlsx, "xl/charts/chart1.xml").contains(sign));
+    }
+}
+
+#[test]
+fn a_currency_that_is_not_plain_is_asked_for() {
+    let change = json!({ "heseb": 1,
+        "cells": { "A": { "E1": { "value": 0, "format": "Currency" } } } });
+    for (formats, why) in [
+        (
+            vec!["0.00"],
+            "the cells of the workbook show none that Heseb knows",
+        ),
+        (
+            vec!["0.00 \"€\"", "$0.00"],
+            "the workbook uses several: €, $",
+        ),
+    ] {
+        let done = edited(&with_formats(&formats), change.clone());
+        assert_eq!(done.currency, None);
+        assert_eq!(done.warnings.len(), 1, "{:?}", told(&done.warnings));
+        assert!(
+            done.warnings[0].message.contains(why),
+            "{:?}",
+            told(&done.warnings)
+        );
+        assert!(
+            done.warnings[0]
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("\"currency\": \"EUR\"")
+        );
+        assert_eq!(code(&done.xlsx, "E1"), "&quot;$&quot;#,##0.00");
+    }
+    // Who names it is not asked, and nor is who needs none.
+    let old = with_formats(&["$0.00", "0.00 \"€\""]);
+    for (key, value) in [("currency", "GBP"), ("lang", "de"), ("region", "CH")] {
+        let mut said = change.clone();
+        said[key] = json!(value);
+        let done = edited(&old, said);
+        assert!(done.warnings.is_empty() && done.currency.is_none(), "{key}");
+    }
+    let none = edited(
+        &old,
+        json!({ "heseb": 1, "data": { "x": [{ "format": "currency" }] },
+        "cells": { "A": { "E1": { "value": 0.5, "format": "number" } } } }),
+    );
+    assert!(none.warnings.is_empty() && none.currency.is_none());
+}
+
+#[test]
+fn spellings_of_a_currency_are_told_apart() {
+    let change = json!({ "heseb": 1,
+        "cells": { "A": { "E1": { "value": 1234.5, "format": "currency" } } } });
+    // What is written, or what the warning says.
+    for (formats, want) in [
+        (vec!["0.00 \"NOK\"", "0.00 \"SEK\""], "several: NOK, SEK"),
+        (
+            vec!["0.00 \"kr\"", "0.00 \"NOK\"", "0.00 \"SEK\""],
+            "several: kr, NOK, SEK",
+        ),
+        (
+            vec!["0.00 \"kr\"", "0.00 \"kr\"", "0.00 \"NOK\""],
+            "#,##0.00 \"kr\"",
+        ),
+        (vec!["[$JPY] 0", "[$CNY] 0.00"], "several: JPY, CNY"),
+        (vec!["\"￥\"#,##0", "\"¥\"#,##0"], "\"￥\"#,##0"),
+        (vec!["\"C$\"0.00", "\"CA$\"0.00"], "\"C$\"#,##0.00"),
+        (vec!["0.00 \"₽\"", "0.00 [$RUB]"], "#,##0.00 \"₽\""),
+        (vec!["\"HK$\"0.00", "\"HKD\" 0.00"], "\"HK$\"#,##0.00"),
+        (vec!["\"BZ$\"0.00", "[$BZD] 0.00"], "\"BZ$\"#,##0.00"),
+        (
+            vec!["0.00 \"€\"", "\"TOP \"0", "\"R\"0.0"],
+            "#,##0.00 \"€\"",
+        ),
+        (vec!["#,##0 \"TEUR\""], "#,##0.00 \"EUR\""),
+        (vec!["#,##0.00 \"R\""], "#,##0.00 \"R\""),
+        (vec!["\"R\"#,##0.00"], "\"R\"#,##0.00"),
+        (vec!["#,##0.00\\ \"kr.\""], "#,##0.00 \"kr.\""),
+        (vec!["#,##0 \"₫\""], "#,##0 \"₫\""),
+        (vec!["[$ISK] #,##0"], "\"ISK \"#,##0"),
+        // Others in the workbook leave out the cents, the change does not.
+        (vec!["#,##0 \"€\""], "#,##0.00 \"€\""),
+        // A rate is no amount, and a kilogram no currency.
+        (vec!["0.00 \"€\"", "0.0000 \"$/€\""], "#,##0.00 \"€\""),
+        (vec!["0 [$kg-407]"], "none that Heseb knows"),
+        (vec!["0 \"€\";-0 \"$\""], "several: €, $"),
+        (
+            vec![
+                "0 [$AED]", "0 [$AFN]", "0 [$ALL]", "0 [$AMD]", "0 [$ANG]", "0 [$AOA]",
+            ],
+            "several: AED, AFN, ALL, AMD, ANG and others",
+        ),
+    ] {
+        let done = edited(&with_formats(&formats), change.clone());
+        if done.currency.is_some() {
+            assert!(done.warnings.is_empty(), "{:?}", told(&done.warnings));
+            let got = code(&done.xlsx, "E1").replace("&quot;", "\"");
+            assert_eq!(got, want, "{formats:?}");
+        } else {
+            let said = &done.warnings[0].message;
+            assert!(said.contains(want), "{formats:?}: {said}");
+        }
+    }
+}
+
+#[test]
+fn sheets_that_go_have_no_say_in_the_currency() {
+    let sheet = |name: &str, format: &str| json!({ "name": name, "rows": [[{ "value": 1, "format": format }]] });
+    let old =
+        book(json!({ "heseb": 1, "sheets": [sheet("A", "0.00 \"€\""), sheet("B", "\"£\"0.00")] }));
+    let done = edited(
+        &old.xlsx,
+        json!({ "heseb": 1, "sheets": [{ "remove": "B" }],
+            "cells": { "A": { "D1": { "value": 1, "format": "currency" } } } }),
+    );
+    assert_eq!(done.currency.as_deref(), Some("€"));
+    assert!(done.warnings.is_empty(), "{:?}", told(&done.warnings));
+}
+
+#[test]
+fn a_currency_is_spoken_of_only_where_one_is_written() {
+    for old in [
+        with_formats(&["0.00"]),
+        with_formats(&["0.00 \"€\""]),
+        with_formats(&["0.00 \"€\"", "$0.00"]),
+    ] {
+        for change in [
+            json!({ "styles": { "m": { "format": "currency" } }, "cells": { "A": { "E2": 3 } } }),
+            json!({ "styles": { "m": { "format": "currency" } },
+                "cells": { "A": { "E2": { "value": 1, "style": "m", "format": "0.00" } } } }),
+            json!({ "styles": { "default": { "format": "currency" } },
+                "add": { "A": { "charts": [{ "type": "column", "data": "A1:B2", "at": "K9" }] } } }),
+            json!({ "add": { "A": { "charts": [{ "type": "pie", "data": "A1:B2", "at": "K9",
+                "y_axis": { "format": "currency" } }] } } }),
+            json!({ "add": { "A": { "charts": [{ "type": "column", "data": "A1:B2", "at": "K9",
+                "y2_axis": { "format": "currency" } }] } } }),
+            json!({ "styles": { "m": { "format": "currency" } },
+                "add": { "A": { "charts": [{ "type": "column", "data": "A1:B2", "at": "K9" }] } } }),
+        ] {
+            let mut change = change;
+            change["heseb"] = json!(1);
+            let done = edited(&old, change.clone());
+            assert_eq!(done.currency, None, "{change}");
+            let said = told(&done.warnings).join("\n");
+            assert!(!said.contains("which currency"), "{change}: {said}");
+        }
+    }
+    // Rows of a table hold content, whatever its columns are called.
+    let old = book(
+        json!({ "heseb": 1, "sheets": [{ "name": "A", "tables": [{ "name": "T",
+        "at": "A1", "columns": ["format", "P"], "rows": [["x", 1]] }] }] }),
+    );
+    let done = edited(
+        &old.xlsx,
+        json!({ "heseb": 1, "tables": { "T": { "add": [{ "format": "currency", "P": 1 }] } } }),
+    );
+    assert_eq!(done.rows_added, 1);
+    assert!(!told(&done.warnings).join("\n").contains("which currency"));
+    // Where only a chart or a rule asks for it, it counts.
+    for add in [
+        json!({ "charts": [{ "type": "column", "data": "A1:B2", "at": "K9",
+            "y_axis": { "format": "currency" } }] }),
+        json!({ "conditional": [{ "range": "B2:B3", "when": ">", "value": 1,
+            "format": "currency" }] }),
+    ] {
+        let done = edited(
+            &with_formats(&["0.00"]),
+            json!({ "heseb": 1, "add": { "A": add } }),
+        );
+        assert!(told(&done.warnings).join("\n").contains("which currency"));
+    }
 }

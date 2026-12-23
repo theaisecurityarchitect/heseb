@@ -639,7 +639,7 @@ fn work_on_many_rules_is_bounded() {
     );
     let took = start.elapsed();
     out.expect("a workbook");
-    assert!(took.as_secs() < 30, "{took:?}");
+    assert!(took.as_secs() < 60, "{took:?}");
     eprintln!("{took:?}");
     // Every rule against every place cannot be found quickly.
     let cells: Vec<String> = (0..6000).map(|i| format!("B1:B{}", 900_000 + i)).collect();

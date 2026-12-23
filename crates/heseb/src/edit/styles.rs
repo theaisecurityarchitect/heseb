@@ -903,6 +903,26 @@ impl StyleBook {
         })
     }
 
+    /// The number of the format a look has.
+    pub(super) fn format_of(
+        &mut self,
+        book: &mut Book<'_>,
+        look: u32,
+    ) -> Result<Option<u32>, String> {
+        let styles = self.open(book)?;
+        Ok(styles.and_then(|s| s.number(look, "numFmtId")))
+    }
+
+    /// The code of a format, if the file has it or it is the same for all.
+    pub(super) fn code_of(
+        &mut self,
+        book: &mut Book<'_>,
+        id: u32,
+    ) -> Result<Option<String>, String> {
+        let styles = self.open(book)?;
+        Ok(styles.and_then(|s| s.code(id).map(str::to_owned)))
+    }
+
     /// What a look shows numbers as.
     pub(crate) fn shows(
         &mut self,

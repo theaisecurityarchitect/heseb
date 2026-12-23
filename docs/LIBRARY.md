@@ -60,7 +60,8 @@ how to put it right. Warnings have the same form (`warnings_json`).
 ```rust
 let done = heseb::edit::edit_with_files(&xlsx, &changes_json, handed, &files, &limits)?;
 // done.xlsx, done.warnings, done.changed, done.rows_added, done.restyled,
-// done.rows_removed, done.recalculated, done.unchecked, done.kept, done.left_to_excel
+// done.rows_removed, done.recalculated, done.unchecked, done.kept, done.left_to_excel,
+// done.currency
 let seen: serde_json::Value = heseb::edit::inspect(&xlsx, &limits)?;
 ```
 

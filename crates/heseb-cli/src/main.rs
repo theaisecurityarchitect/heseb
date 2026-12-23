@@ -637,11 +637,15 @@ fn run() -> Result<ExitCode, String> {
                             "unchecked": done.unchecked,
                             "kept": done.kept,
                             "left_to_excel": done.left_to_excel,
+                            "currency": done.currency,
                             "warnings": heseb::warnings_json(&done.warnings),
                         });
                         err!("{}", plain(&report.to_string()));
                     } else {
                         print_warnings(&done.warnings);
+                        if let Some(sign) = &done.currency {
+                            err!("currency: {} (read from the workbook)", plain(sign));
+                        }
                     }
                     Ok(ExitCode::SUCCESS)
                 }

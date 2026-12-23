@@ -2014,7 +2014,7 @@ fn what_a_workbook_brings_along_is_listed() {
 fn long_texts_count_as_work() {
     let start = std::time::Instant::now();
     let limits = Limits {
-        calc_steps: 40_000_000,
+        calc_steps: 10_000_000,
         ..Limits::default()
     };
     let same = "IF(SEQUENCE(100000)>0,REPT(\"a\",32000))";
@@ -2051,7 +2051,7 @@ fn long_texts_count_as_work() {
     let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S", "cells": cells }] });
     let done = heseb::render(&doc.to_string(), &limits).expect("written");
     assert!(done.warnings.iter().any(|w| w.message.contains("budget")));
-    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 45, "{:?}", start.elapsed());
 }
 
 /// A formula that reaches out by a name of the template, or as a copy of one
@@ -2173,7 +2173,7 @@ fn short_rows_and_objects_are_counted_first() {
 fn work_found_in_the_seventeenth_review_is_counted() {
     let start = std::time::Instant::now();
     let limits = Limits {
-        calc_steps: 40_000_000,
+        calc_steps: 10_000_000,
         ..Limits::default()
     };
     let run = |cells: serde_json::Value| {
@@ -2229,7 +2229,7 @@ fn work_found_in_the_seventeenth_review_is_counted() {
             "{f}: {got}"
         );
     }
-    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 45, "{:?}", start.elapsed());
 }
 
 /// What people do with long texts still fits into the budget.

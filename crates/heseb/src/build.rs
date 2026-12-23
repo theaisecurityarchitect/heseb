@@ -737,6 +737,10 @@ pub(crate) struct Host {
     pub(crate) ready: HashMap<(usize, usize), (SlicerOf, String)>,
     /// The same for timelines.
     pub(crate) ready_timed: HashMap<(usize, usize), (SlicerOf, String)>,
+    /// Its currency, where nobody named one.
+    pub(crate) money: Option<crate::edit::currency::Money>,
+    /// Marked when a format with a currency is written.
+    pub(crate) asked: crate::style::Asked,
 }
 
 /// A cell of an existing workbook that is read.
@@ -793,11 +797,17 @@ pub(crate) fn build_on(
         );
         return None;
     }
-    let fmt = FormatContext::new(
+    let mut fmt = FormatContext::new(
         wb.lang.as_deref(),
         wb.region.as_deref(),
         wb.currency.as_deref(),
     );
+    if let Some(h) = &host {
+        fmt.asked = h.asked.clone();
+        if let Some(m) = &h.money {
+            m.lay_over(&mut fmt);
+        }
+    }
     let named = cx.key("styles", |cx| StyleSheet::decode(&wb.styles, cx));
     let mut host = host;
     let mut sorting = Sorting::default();
@@ -1975,6 +1985,7 @@ impl Builder<'_> {
         }
         // Named styles: check their formats once, where they are written.
         let style_names: Vec<String> = self.named.names().iter().map(|s| (*s).to_owned()).collect();
+        let asked = self.fmt.asked.get();
         for name in style_names {
             if let Some(p) = self.named.get(&name).cloned() {
                 self.intern(p, &format!("/styles/{}", esc(&name)));
@@ -2028,6 +2039,9 @@ impl Builder<'_> {
         for si in 0..wb.sheets.len() {
             self.sheet_frame(si);
         }
+        // Styles that are only described, and the default one, give nothing in
+        // a workbook that is there its look.
+        self.fmt.asked.set(asked);
         if let Some(host) = host {
             self.join(host);
         }
@@ -4177,10 +4191,13 @@ impl Builder<'_> {
         Some(a)
     }
 
-    fn check_axis(&mut self, axis: &Axis, path: &str) -> Axis {
+    /// Checks what is said of an axis, which a chart may not have.
+    fn check_axis(&mut self, axis: &Axis, there: bool, path: &str) -> Axis {
         let mut a = axis.clone();
         if let Some(f) = &a.format {
+            let asked = self.fmt.asked.get();
             let code = self.fmt.resolve(f);
+            self.fmt.asked.set(asked || there && self.fmt.asked.get());
             if numfmt::validate(&code).is_err() {
                 self.err(
                     &format!("{path}/format"),
@@ -4822,9 +4839,14 @@ impl Builder<'_> {
             None => None,
         };
         let alt = self.alt(c.alt.as_ref(), &format!("{path}/alt"));
-        let x_axis = self.check_axis(&c.x_axis, &format!("{path}/x_axis"));
-        let y_axis = self.check_axis(&c.y_axis, &format!("{path}/y_axis"));
-        let y2_axis = self.check_axis(&c.y2_axis, &format!("{path}/y2_axis"));
+        let (x, y) = newer::axes(c.kind);
+        let second = c
+            .series
+            .iter()
+            .any(|s| s.axis == crate::model::AxisSide::Secondary);
+        let x_axis = self.check_axis(&c.x_axis, x, &format!("{path}/x_axis"));
+        let y_axis = self.check_axis(&c.y_axis, y, &format!("{path}/y_axis"));
+        let y2_axis = self.check_axis(&c.y2_axis, y && second, &format!("{path}/y2_axis"));
         let labels = self.check_labels(
             c.labels.as_ref(),
             c.kind,

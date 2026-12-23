@@ -736,6 +736,29 @@ pub struct FormatContext {
     pub currency: String,
     /// How many decimals the currency has.
     pub currency_decimals: u8,
+    /// Whether a format with a currency was asked for.
+    pub(crate) asked: Asked,
+}
+
+/// A mark that is shared by all who have a copy of it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Asked(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Asked {
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(&self, to: bool) {
+        self.0.store(to, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl PartialEq for Asked {
+    /// It says nothing about how formats come out.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Default for FormatContext {
@@ -791,6 +814,7 @@ impl FormatContext {
             locale,
             currency: sign,
             currency_decimals: decimals,
+            asked: Asked::default(),
         }
     }
 
@@ -803,6 +827,9 @@ impl FormatContext {
         } else {
             format!(".{}", "0".repeat(self.currency_decimals as usize))
         };
+        if matches!(key.as_str(), "currency" | "accounting") {
+            self.asked.set(true);
+        }
         match key.as_str() {
             "general" => "General".into(),
             "integer" => "#,##0".into(),

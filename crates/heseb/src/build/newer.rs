@@ -155,6 +155,16 @@ pub(crate) fn find_totals(plan: &mut Plan) -> Vec<Problem> {
     out
 }
 
+/// Whether charts of a kind have an axis below and one at the side.
+pub(super) fn axes(kind: ChartKind) -> (bool, bool) {
+    use ChartKind as K;
+    match kind {
+        K::Pie | K::Doughnut => (false, false),
+        K::Funnel => (!of_parts(kind), false),
+        k => (!of_parts(k), !of_parts(k)),
+    }
+}
+
 impl Builder<'_> {
     /// Warns of what a chart of the newer kinds does not know.
     fn idle_new_words(&mut self, c: &Chart, path: &str) {
@@ -516,8 +526,9 @@ impl Builder<'_> {
             None => None,
         };
         let alt = self.alt(c.alt.as_ref(), &format!("{path}/alt"));
-        let mut x_axis = self.check_axis(&c.x_axis, &format!("{path}/x_axis"));
-        let mut y_axis = self.check_axis(&c.y_axis, &format!("{path}/y_axis"));
+        let (x, y) = axes(c.kind);
+        let mut x_axis = self.check_axis(&c.x_axis, x, &format!("{path}/x_axis"));
+        let mut y_axis = self.check_axis(&c.y_axis, y, &format!("{path}/y_axis"));
         // A label of the only series may stand at the series.
         let (own, lp) = match (&c.labels, c.series.first().and_then(|s| s.labels.as_ref())) {
             (None, Some(l)) => (Some(l), format!("{path}/series/0/labels")),

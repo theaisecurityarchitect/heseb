@@ -177,8 +177,19 @@ rows of `tables` and in rows put in under `rows`.
   height; sums of what is seen follow.
 - Looks are changed first: rows that a table grows by, that are repeated or put
   in take them over.
-- Theme colours are those of the workbook. The formats `currency` and `accounting` use `currency`,
-  else what is usual for `lang` and `region`.
+- Theme colours are those of the workbook. The formats `currency` and
+  `accounting` use `currency`, else what is usual for `lang` and `region`. If a
+  change gives none of the three, the currency is read from the workbook: if the
+  cells and columns of the sheets that stay show exactly one, that one is taken,
+  spelled as most cells spell it and with its sign on the same side, and the
+  result says so (`currency`). `€` and `EUR` are one currency, `NOK` and `SEK`
+  two; `kr` goes with either of them. Rates such as `USD/EUR` do not count, and codes
+  that are words too, such as `TOP`, only beside what looks like an amount
+  (`#,##0.00`) or as Excel itself writes them (`[$TOP]`).
+  Amounts are written with two decimals even if the workbook leaves them out,
+  except in currencies without, such as the yen. If the cells show none that
+  Heseb knows, or several, or have the format of Excel that follows the system
+  of the reader, a warning asks to name it, and dollars are written.
 - A look stays with the cell, not with its value; for that see conditional
   formats, which [`add`](#add-charts-pictures-shapes-and-rules) puts in.
 
@@ -586,7 +597,7 @@ again. The price: after step 3 some cells may be empty in
 programs that do not calculate, until the file has been opened and saved in
 Excel. Heseb names those cells in a warning, and the report of `edit --json`
 counts them: `changed`, `restyled`, `rows_added`, `rows_removed`, `recalculated`, `unchecked`,
-`kept`, `left_to_excel`.
+`kept`, `left_to_excel`. `currency` is the one read from the workbook, or null.
 
 Charts hold a copy of the numbers and labels they draw, and shapes that show a
 cell a copy of its text. Where the cells say something else now, the copies are

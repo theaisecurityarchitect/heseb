@@ -457,6 +457,8 @@ impl Work<'_, '_> {
             names: names.collect(),
             sheets,
             from_1904: self.book.date1904,
+            money: self.money.clone(),
+            asked: self.fmt.asked.clone(),
             ..Host::default()
         })
     }

@@ -47,6 +47,7 @@ use crate::{Error, Handed, Limits, Problem, date};
 
 mod add;
 mod columns;
+pub(crate) mod currency;
 mod drawn;
 mod fill;
 mod filters;
@@ -278,6 +279,9 @@ pub struct Edited {
     pub kept: usize,
     /// The formulas left without a stored result, for Excel to calculate.
     pub left_to_excel: usize,
+    /// The currency of the formats `currency` and `accounting`, if the change
+    /// asked for one without naming it and it was read from the workbook.
+    pub currency: Option<String>,
 }
 
 /// The most cells of one array formula that Heseb follows one by one.
@@ -435,6 +439,8 @@ struct Work<'a, 'l> {
     named: StyleSheet,
     /// How named formats come out.
     fmt: FormatContext,
+    /// The currency read from the workbook, which `fmt` has too.
+    money: Option<currency::Money>,
 }
 
 /// A text whose pieces have looks of their own.
@@ -1817,7 +1823,7 @@ fn read_edit(
     json: &str,
     data: Handed<'_>,
     limits: &Limits,
-) -> Result<(Edit, Option<Json>, StyleSheet), Error> {
+) -> Result<(Edit, Option<Json>, StyleSheet, bool), Error> {
     let bytes = json.len();
     if bytes > limits.input_bytes {
         return Err(Error::Invalid(vec![Problem {
@@ -1861,7 +1867,9 @@ fn read_edit(
                     hint: Some("write \"heseb\": 1".into()),
                 }]));
             }
-            Ok((e, words, named))
+            // Who says the language or the region means their currency.
+            let silent = e.currency.is_none() && e.lang.is_none() && e.region.is_none();
+            Ok((e, words, named, silent && currency::is_asked(&value)))
         }
         _ => Err(Error::Invalid(problems)),
     }
@@ -2037,7 +2045,7 @@ fn change(
     files: &Files,
     limits: &Limits,
 ) -> Result<Edited, Error> {
-    let (mut edit, words, named) = read_edit(json, data, limits)?;
+    let (mut edit, words, named, which) = read_edit(json, data, limits)?;
     let xlsx = match xlsx {
         Some(xlsx) => xlsx,
         None => named_workbook(edit.edit.as_deref(), files)?,
@@ -2050,12 +2058,21 @@ fn change(
     let mut filters = filters::Asked::of(&edit);
     let rest = pivots.rest();
     let last = pivots.is_empty() && filters.is_empty();
+    let asked = crate::style::Asked::default();
     let first = run(
         xlsx,
         (edit, words, named),
         files,
         limits,
         &Step::First { last },
+        &(
+            if which {
+                Currency::Asked
+            } else {
+                Currency::Said
+            },
+            asked.clone(),
+        ),
     )?;
     let Ran {
         mut edited,
@@ -2064,7 +2081,11 @@ fn change(
         slicers,
         timelines,
         renamed,
+        money,
+        unclear,
     } = first;
+    let sign = money.as_ref().map(|m| m.sign.clone());
+    let money = (money.map_or(Currency::Said, Currency::Found), asked);
     filters.opened = opened;
     let mut steps = Vec::new();
     let mut copies = Vec::new();
@@ -2094,7 +2115,7 @@ fn change(
     }
     while let Some((step, copy)) = queue.pop_front() {
         let rest = (rest.clone(), None, StyleSheet::default());
-        let then = match (run(&edited.xlsx, rest, files, limits, &step), copy) {
+        let then = match (run(&edited.xlsx, rest, files, limits, &step, &money), copy) {
             (Err(Error::Invalid(p)), Some(name)) => {
                 if name.is_empty() && copies.len() > 1 {
                     // One of them cannot be made: the others can.
@@ -2128,6 +2149,10 @@ fn change(
         edited.warnings.extend(then.edited.warnings);
         tail = then.tail;
     }
+    if money.1.get() {
+        edited.currency = sign;
+        edited.warnings.extend(unclear);
+    }
     edited.warnings.extend(tail);
     // Several steps may find the same.
     let mut said = HashSet::new();
@@ -2150,6 +2175,16 @@ enum Step {
     Columns(Vec<columns::Renamed>),
 }
 
+/// Where the currency of named formats comes from.
+enum Currency {
+    /// The change says it, or needs none.
+    Said,
+    /// The workbook is asked.
+    Asked,
+    /// The workbook was asked.
+    Found(currency::Money),
+}
+
 /// A changed workbook, and what is to be said last.
 struct Ran {
     edited: Edited,
@@ -2161,6 +2196,10 @@ struct Ran {
     timelines: Vec<(String, crate::model::Timeline)>,
     /// The columns of tables that get another name.
     renamed: Vec<columns::Renamed>,
+    /// The currency read from the workbook.
+    money: Option<currency::Money>,
+    /// What is to be said if a currency is needed and could not be read.
+    unclear: Option<Problem>,
 }
 
 fn run(
@@ -2169,12 +2208,14 @@ fn run(
     files: &Files,
     limits: &Limits,
     step: &Step,
+    (currency, asked): &(Currency, crate::style::Asked),
 ) -> Result<Ran, Error> {
-    let fmt = FormatContext::new(
+    let mut fmt = FormatContext::new(
         edit.lang.as_deref(),
         edit.region.as_deref(),
         edit.currency.as_deref(),
     );
+    fmt.asked = asked.clone();
     let mut bounds = read_limits(limits);
     if !matches!(step, Step::First { .. }) {
         bounds = roomy_limits(limits, xlsx.len());
@@ -2211,6 +2252,7 @@ fn run(
             .collect(),
         named,
         fmt,
+        money: None,
     };
     if let Some(now) = &edit.now {
         match date::parse_iso(now) {
@@ -2241,6 +2283,10 @@ fn run(
     w.index_arrays().map_err(Error::Input)?;
 
     let mut style_book = styles::StyleBook::new();
+    if let Currency::Found(m) = currency {
+        m.lay_over(&mut w.fmt);
+        w.money = Some(m.clone());
+    }
     let made = match step {
         Step::Pivots(asked) => {
             let made = w.pivot_tables(asked, files, &mut style_book);
@@ -2283,6 +2329,17 @@ fn run(
     let shaped = w.shape(&edit.sheets, names).map_err(Error::Input)?;
     if !w.problems.is_empty() {
         return Err(Error::Invalid(w.problems));
+    }
+    // Sheets that go have no say in the currency.
+    let mut unclear = None;
+    if matches!(currency, Currency::Asked) {
+        match w.find_currency(&mut style_book).map_err(Error::Input)? {
+            Ok(m) => {
+                m.lay_over(&mut w.fmt);
+                w.money = Some(m);
+            }
+            Err(p) => unclear = Some(p),
+        }
     }
     let is_shaped = shaped.is_some();
     let (mut earlier, mut stirred, mut broken) = match shaped {
@@ -3397,6 +3454,7 @@ fn run(
         unchecked,
         kept,
         left_to_excel: left.len(),
+        currency: None,
     };
     Ok(Ran {
         edited,
@@ -3405,6 +3463,8 @@ fn run(
         slicers: w.slicers_again,
         timelines: w.timelines_again,
         renamed: w.renamed,
+        money: w.money,
+        unclear,
     })
 }
 
