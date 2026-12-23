@@ -435,8 +435,10 @@ fn either(cx: &Cx, v: Option<&Value>) -> R<bool> {
 fn delimiters(cx: &Cx, v: &Value) -> R<Vec<String>> {
     let mut out = Vec::new();
     cx.each(v, &mut |x, _| {
-        // Read here, put into lower case and compared.
-        cx.eng.tick(length(x))?;
+        // Read here, put into lower case and compared. A number is written
+        // out first.
+        let written = if matches!(x, Value::Num(_)) { 12 } else { 1 };
+        cx.eng.tick(length(x) + written)?;
         out.push(to_text(x)?);
         Ok(())
     })?;
@@ -496,10 +498,11 @@ fn before_after(cx: &mut Cx, a: &[Value], before: bool) -> R<Value> {
         None => Err(ErrKind::NA.into()),
     };
     let long = |s: &str| s.encode_utf16().count() as u64;
+    let size = long(&text);
     if text.is_empty()
         || instance == 0
-        || instance.unsigned_abs() > long(&text)
-        || delims.iter().any(|d| long(d) > long(&text))
+        || instance.unsigned_abs() > size
+        || delims.iter().any(|d| long(d) > size)
     {
         return Err(ErrKind::Value.into());
     }

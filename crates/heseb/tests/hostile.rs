@@ -2591,6 +2591,31 @@ fn no_function_works_uncounted() {
     assert_eq!(slow, 0);
 }
 
+/// Numbers among the delimiters are written out for each call, which is work:
+/// uncounted, a formula of one line ran for minutes.
+#[test]
+fn delimiters_that_are_numbers_count() {
+    let limits = Limits {
+        calc_steps: 4_000_000,
+        ..Limits::default()
+    };
+    let n = "SEQUENCE(300)";
+    for f in [
+        format!("TEXTBEFORE({n},{n},{n})"),
+        format!("TEXTAFTER({n},{n})"),
+        format!("TEXTSPLIT({n},{n},{n})"),
+    ] {
+        let doc = serde_json::json!({ "heseb": 1, "sheets": [{ "name": "S", "cells":
+            { "A1": { "formula": format!("SUM(MAP(SEQUENCE(10),LAMBDA(x,ROWS({f}))))") } } }] });
+        let done = heseb::render(&doc.to_string(), &limits).expect("written");
+        assert!(
+            done.warnings.iter().any(|w| w.message.contains("budget")),
+            "{f}: {:?}",
+            done.warnings
+        );
+    }
+}
+
 /// Groups cost what they read: shares, many crossings and deep levels cannot
 /// make a short formula run for long or take all the memory.
 #[test]
