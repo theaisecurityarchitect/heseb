@@ -27,12 +27,16 @@ fn with_input(mut cmd: Command, input: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("the command starts");
-    child
+    let written = child
         .stdin
         .take()
         .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("input is written");
+        .write_all(input.as_bytes());
+    // A command that turns down its other files ends without reading this;
+    // what it says and its status are looked at all the same.
+    if let Err(e) = written {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().expect("the command ends")
 }
 
