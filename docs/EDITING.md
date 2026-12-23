@@ -131,6 +131,10 @@ New content is written as in a new workbook:
 An object holds exactly one of these properties, or only properties of the
 look: see [Looks](#looks).
 
+A new formula that points to cells in which nothing stands gives a warning with
+the address, as in a new workbook. `"format": "percent"` shows the decimals
+that the values of the change need.
+
 A cell keeps the look it has. A cell that did not exist takes the look of
 its row or of its column, as it does when somebody types into it. A date
 needs a look that shows dates: if the cell has none, Heseb adds one to the

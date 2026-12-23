@@ -219,7 +219,7 @@ impl fmt::Display for Area {
 }
 
 /// The sheet in front of a `!`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SheetRef {
     /// One sheet.
     One(String),

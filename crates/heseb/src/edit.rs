@@ -33,11 +33,13 @@ use crate::formula::check::{
     NameGraph, NameIn, calls_unknown, check, first_way_out, name_key, note_copy, note_text,
     outside_warning, sound,
 };
+use crate::formula::empty::{Empties, looked_at};
 use crate::formula::engine::{Engine, NO_CLOCK, Outcome, TableInfo};
 use crate::formula::eval::Cx as EvalCx;
 use crate::formula::functions::{self, file_prefix};
 use crate::formula::parse::{bound_names, parse_stored, parse_with};
 use crate::formula::settle::settled;
+use crate::formula::value::AreaRef;
 use crate::model::{DataSet, TableFilter};
 use crate::object;
 use crate::style::{FormatContext, StyleProps, StyleSheet};
@@ -2934,6 +2936,54 @@ fn run(
         if !w.problems.is_empty() {
             return Err(Error::Invalid(w.problems));
         }
+        // New formulas that point to cells in which nothing stands.
+        let filled_by_pivots: Vec<(usize, Range)> = (pivots.iter().map(|p| (p.sheet, p.place)))
+            .chain(made.iter().flat_map(|m| &m.rooms).copied())
+            .collect();
+        let any = |op: &SetOp| matches!(op.body, Body::Formula(_)) && op.from.is_none();
+        let inputs = match w.ops.values().any(any) {
+            true => w.inputs(),
+            false => Vec::new(),
+        };
+        let (sheets, book) = (&w.sheets, &mut w.book);
+        let mut looks: Vec<Option<Vec<Option<u32>>>> = vec![None; sheets.len()];
+        let mut open = |a: AreaRef| {
+            let si = a.sheet as usize;
+            let here = |p: &(usize, Range)| p.0 == si && p.1.overlaps(&a.range);
+            if filled_by_pivots.iter().chain(&inputs).any(here) {
+                return (true, (filled_by_pivots.len() + inputs.len()) as u64);
+            }
+            let cells = looked_at(a);
+            let unlocked = sheets
+                .get(si)
+                .and_then(Option::as_ref)
+                .is_some_and(|sheet| {
+                    let cols = looks[si].get_or_insert_with(|| column_looks(sheet));
+                    cells.iter().any(|at| {
+                        let look = match sheet.cell(at.row, at.col) {
+                            Some(c) => c.style,
+                            None => default_look(sheet, cols, at.row, at.col),
+                        };
+                        style_book.is_unlocked(book, look)
+                    })
+                });
+            let work = filled_by_pivots.len() + inputs.len() + cells.len();
+            (unlocked, work as u64)
+        };
+        let mut found = Empties::new(&after.eng, &mut open, true);
+        if w.ops.values().any(any) {
+            for f in &after.eng.formulas {
+                found.learn(&f.expr, f.sheet, f.cell);
+            }
+        }
+        for (key, op) in &w.ops {
+            if let (Body::Formula(expr), None) = (&op.body, op.from) {
+                found.formula(expr, key.0 as u32, CellRef::new(key.1, key.2), &op.path);
+            }
+        }
+        for p in found.warnings() {
+            w.warn(&p.path, p.message, p.hint);
+        }
         for (path, message) in unsure_size {
             w.warn(
                 &path,
@@ -3230,6 +3280,11 @@ fn run(
         let part = w.book.sheets[si].part.clone();
         w.book.pkg.write(&part, text.into_bytes());
         written.insert(si);
+    }
+    // In a fixed order, so that the file is always the same.
+    for si in &written.union(&dressed.sheets).collect::<BTreeSet<_>>() {
+        w.settle_percents(**si, &mut style_book)
+            .map_err(Error::Input)?;
     }
     for (si, auto) in &dressed.auto {
         w.fit(*si, auto, &mut style_book).map_err(Error::Input)?;

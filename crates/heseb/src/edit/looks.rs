@@ -23,7 +23,7 @@ use crate::formula::Value;
 use crate::model::Width;
 use crate::numfmt;
 use crate::object;
-use crate::style::{FORMAT_NAMES, StyleProps};
+use crate::style::{FORMAT_NAMES, StyleProps, is_percent, percent_code, percent_places};
 use crate::xml::{Attrs, Reader, Token, XmlError, attr, local};
 
 object! {
@@ -194,6 +194,13 @@ impl Cols {
             }
         }
         Ok(out)
+    }
+
+    /// The look of a column.
+    fn style(&self, col: u32) -> Option<u32> {
+        let kind = self.of.get(col as usize)?.checked_sub(1)?;
+        let mut kind = self.kinds[kind as usize].iter();
+        kind.find(|a| a.0 == "style")?.1.trim().parse().ok()
     }
 
     /// Changes the attributes of columns.
@@ -454,7 +461,10 @@ impl Work<'_, '_> {
             }
         }
         out = out.merged(props);
-        if let Some(f) = &out.format {
+        if out.format.as_deref().is_some_and(is_percent) {
+            // Its decimals follow the values of the cells.
+            out.format = Some("percent".into());
+        } else if let Some(f) = &out.format {
             let code = self.fmt.resolve(f);
             if let Err(e) = numfmt::validate(&code) {
                 let hint = format!(
@@ -789,6 +799,140 @@ impl Work<'_, '_> {
             self.again(si, text)?;
         }
         Ok(out)
+    }
+
+    /// Gives the cells of a sheet that were asked to show `percent` the
+    /// decimals their values need, those of a column the same.
+    pub(super) fn settle_percents(
+        &mut self,
+        si: usize,
+        book: &mut StyleBook,
+    ) -> Result<(), String> {
+        if !book.has_percent() {
+            return Ok(());
+        }
+        let Some(before) = self.sheets[si].take() else {
+            return Ok(());
+        };
+        let now = self.book.sheet_again(si, before.cells.len());
+        self.sheets[si] = Some(before);
+        let now = now?;
+        let mut places: HashMap<u32, usize> = HashMap::new();
+        let mut meant: Vec<(u32, u32, u32)> = Vec::new();
+        for c in &now.cells {
+            let Some(style) = c.style.filter(|s| book.is_percent(*s)) else {
+                continue;
+            };
+            meant.push((c.row, c.col, style));
+            if let Value::Num(n) = self.cached(&now, c) {
+                let most = places.entry(c.col).or_default();
+                *most = percent_places(n, c.formula.is_some()).max(*most);
+            }
+        }
+        places.retain(|_, n| *n > 0);
+        if places.is_empty() {
+            return Ok(());
+        }
+        let mut new: HashMap<(u32, usize), u32> = HashMap::new();
+        let mut look =
+            |book: &mut StyleBook, file: &mut crate::book::Book<'_>, old: u32, n: usize| {
+                if let Some(id) = new.get(&(old, n)) {
+                    return Ok::<u32, String>(*id);
+                }
+                let props = StyleProps {
+                    format: Some(percent_code(n).into()),
+                    ..StyleProps::default()
+                };
+                let id = book.changed(file, Some(old), &props)?;
+                new.insert((old, n), id);
+                Ok(id)
+            };
+        let mut writes: BTreeMap<(u32, u32), Write> = BTreeMap::new();
+        for (row, col, style) in meant {
+            if let Some(n) = places.get(&col) {
+                writes.insert(
+                    (row, col),
+                    Write::Look(look(book, &mut self.book, style, *n)?),
+                );
+            }
+        }
+        // The columns come before the cells: their place stays as it is.
+        let bad = |e: XmlError| format!("a sheet cannot be read: {e}");
+        let mut cols = Cols::read(&now).map_err(bad)?;
+        let mut columns: Vec<(u32, usize)> = places.into_iter().collect();
+        columns.sort_unstable();
+        let percents: HashSet<u32> = (columns.iter())
+            .filter_map(|c| cols.style(c.0))
+            .filter(|s| book.is_percent(*s))
+            .collect();
+        let mut turned = false;
+        for (col, n) in columns {
+            let Some(old) = cols.style(col).filter(|s| percents.contains(s)) else {
+                continue;
+            };
+            let id = look(book, &mut self.book, old, n)?;
+            cols.change((col, col), |kind| {
+                set(kind, "style", Some(id.to_string()));
+                Ok(())
+            })?;
+            turned = true;
+        }
+        let part = self.book.sheets[si].part.clone();
+        let mut text = rewrite_sheet(&now, &writes)?;
+        if turned {
+            self.book.pkg.write(&part, text.into_bytes());
+            let again = self.book.sheet_again(si, now.cells.len())?;
+            let place = Cols::read(&again).map_err(bad)?.place;
+            text = spliced(&again.text, &[(place, cols.xml())]);
+        }
+        self.book.pkg.write(&part, text.into_bytes());
+        Ok(())
+    }
+
+    /// The cells with a rule for what may be typed into them.
+    pub(super) fn inputs(&self) -> Vec<(usize, Range)> {
+        let mut out = Vec::new();
+        for (si, sheet) in self.sheets.iter().enumerate() {
+            let Some(sheet) = sheet else { continue };
+            // Rules stand behind the cells.
+            let from = match sheet.data {
+                SheetData::Open(_, b) => b as usize,
+                SheetData::Empty(..) => 0,
+            };
+            let rest = sheet.text.get(from..).unwrap_or_default();
+            // From the end tag of the cells on, inside an element of its own.
+            let rest = rest.split_once('>').map_or("", |r| r.1);
+            let text = format!("<x>{rest}");
+            let mut r = Reader::new(&text);
+            let (mut inside, mut place) = (false, false);
+            // It ends where the sheet does, as that was not opened here.
+            while let Ok(Some((t, span))) = r.next_token() {
+                let mut add = |list: &str| {
+                    let ranges = list.split_ascii_whitespace().filter_map(Range::parse);
+                    out.extend(ranges.map(|r| (si, r)));
+                };
+                match t {
+                    Token::Start { name, attrs, empty } => match local(name) {
+                        "dataValidation" => {
+                            inside = !empty;
+                            if let Some(list) = attr(attrs, "sqref") {
+                                add(&list);
+                            }
+                        }
+                        "sqref" => place = inside && !empty,
+                        _ => {}
+                    },
+                    Token::End { name } => match local(name) {
+                        "dataValidation" => inside = false,
+                        "sqref" => place = false,
+                        _ => {}
+                    },
+                    _ if place => add(&text[span]),
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     /// Fits columns of a sheet to what they show now.

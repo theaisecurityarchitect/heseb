@@ -1588,7 +1588,7 @@ object! {
         pub name: String,
         /// The cell where "rows" start. By default A1.
         pub at: Option<String>,
-        /// The content, row after row. A row is an array of cells.
+        /// The content, row after row. A row is an array of cells. For a list with a header use "tables": they set the header off, stripe the rows and get filters.
         pub rows: Vec<RowSpec>,
         /// Cells by their place, such as "D5". A range such as "D2:D20" puts the same cell in each; a formula is moved along as when it is filled down.
         pub cells: BTreeMap<String, CellSpec>,

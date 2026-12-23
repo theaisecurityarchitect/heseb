@@ -111,7 +111,7 @@ have them.
 | Property | Meaning |
 | --- | --- |
 | `name` | The name on the tab: up to 31 characters, without `/ \ ? * : [ ]`. |
-| `rows` | The content, row after row, starting at `at` (by default `A1`). |
+| `rows` | The content, row after row, starting at `at` (by default `A1`). Rows look as their cells say; a list with a header belongs in `tables`, which set the header off by themselves. |
 | `cells` | Cells by their place: `"D5": 12`, `"D2:D20": { "formula": "=B2*C2" }`. |
 | `columns` | Widths, looks and hiding of columns: a list from column A on, or an object by letters such as `"A"` and `"C:E"`. |
 | `row_heights` | Heights in points by row number: `{ "1": 30, "5:9": 18 }`. |
@@ -243,6 +243,13 @@ The names: `general`, `integer`, `number`, `currency`, `accounting`,
 `percent`, `percent1`, `percent2`, `date`, `date-long`, `time`,
 `time-seconds`, `datetime`, `duration`, `scientific`, `fraction`, `text`,
 `year-month`. `date` and `currency` follow `lang`, `region` and `currency`.
+`percent` shows as many decimals as the values need: 0.19 is 19% and 0.036 is
+3.6%. A given value that needs more than four, such as 0.1234567, shows two; a
+calculated one that does not come out even with two, such as a third, shows one,
+or two below 1%. The cells of a column that have the format show the same
+number of decimals. `percent1` and `percent2` always
+show one and two, `"0%"` none. In axes, labels and pivot tables, and under
+`conditional`, `percent` shows none.
 Dates, times and durations get their format by themselves.
 
 ## Formulas
@@ -255,6 +262,15 @@ Every formula is checked before anything is written: that it can be read,
 that its functions exist and get the right number of arguments, that the
 sheets, names, tables and columns it refers to exist, and that formulas do
 not need each other in a circle. Any of these is an error.
+
+A formula that reads a cell or a range in which nothing stands, and a name that
+stands for one, give a warning with the address, and with a number close by if
+there is one: mostly it is a slip by a row or a column. Nothing is said where
+the formula asks about the cell (`A1=""`, `A1>0`, `ISBLANK`, `COUNTA`), where
+the cell has a rule for input or is not locked, of a gap in a list, where
+another formula of the column reads the same way and finds something, and of
+references to columns of tables.
+Ten formulas and ten names are told one by one, the others are counted.
 
 A word that is right in itself but has no effect where it stands, such as an
 axis for a pie chart or `count` for a condition that does not count, gives a

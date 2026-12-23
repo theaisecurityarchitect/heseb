@@ -128,6 +128,11 @@ impl<K: Ord + Copy, V> Sorted<K, V> {
         self.blocks.iter().flatten().map(|(k, v)| (k, v))
     }
 
+    /// All entries in the order of the keys, the values to be changed.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
+        self.blocks.iter_mut().flatten().map(|(k, v)| (&*k, v))
+    }
+
     /// The keys in their order.
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> {
         self.iter().map(|e| e.0)

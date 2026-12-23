@@ -31,15 +31,17 @@ use crate::model::{
     TableRow, TotalFn, Trendline, Width, Workbook,
 };
 use crate::numfmt;
-use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpec};
+use crate::style::{FormatContext, Rotation, StyleProps, StyleSheet, UnderlineSpec, is_percent};
 
 mod comments;
 mod drawings;
+mod empties;
 mod extras;
 mod filter;
 mod headings;
 pub(crate) mod newer;
 mod pages;
+mod percents;
 mod pivot;
 mod pivot_calc;
 mod pivot_fill;
@@ -677,6 +679,10 @@ struct Builder<'a> {
     bare: HashMap<String, crate::files::FileBytes>,
     stripped: bool,
     link_style: u32,
+    /// Whether the decimals of the format `percent` are settled, and the looks
+    /// that have it.
+    percents_set: bool,
+    percents: HashSet<u32>,
 }
 
 /// What rows are sorted by that only the calculation tells. The workbook is
@@ -890,6 +896,8 @@ fn build_once(
         bare: HashMap::new(),
         stripped: false,
         link_style: 0,
+        percents_set: false,
+        percents: HashSet::new(),
     };
     b.style_ids
         .insert(format!("{:?}", StyleProps::default()), 0);
@@ -1005,7 +1013,10 @@ impl Builder<'_> {
 
     /// The index of a look. Names of number formats become format codes.
     fn intern(&mut self, mut props: StyleProps, path: &str) -> u32 {
-        if let Some(f) = &props.format {
+        if !self.percents_set && props.format.as_deref().is_some_and(is_percent) {
+            // Its decimals follow the values, see `settle_percents`.
+            props.format = Some("percent".into());
+        } else if let Some(f) = &props.format {
             let code = self.fmt.resolve(f);
             if let Err(e) = numfmt::validate(&code) {
                 self.err(
@@ -1077,6 +1088,18 @@ impl Builder<'_> {
             return id;
         }
         let props = self.styles[under as usize].merged(&self.styles[over as usize]);
+        let from = match self.styles[over as usize].format {
+            Some(_) => over,
+            None => under,
+        };
+        if self.percents.contains(&from) && self.styles.len() < self.limits.styles {
+            // It is settled with the others, so nothing else may share it.
+            let id = self.styles.len() as u32;
+            self.styles.push(props);
+            self.percents.insert(id);
+            self.merges.insert((under, over), id);
+            return id;
+        }
         // Formats are codes already and were checked; the path is not used.
         let id = self.intern(props, "");
         self.merges.insert((under, over), id);
@@ -1957,8 +1980,9 @@ impl Builder<'_> {
                 self.intern(p, &format!("/styles/{}", esc(&name)));
             }
         }
-        let base = self.named.get("default").cloned().unwrap_or_default();
-        if base.format.is_some() {
+        let mut base = self.named.get("default").cloned().unwrap_or_default();
+        if let Some(f) = &base.format {
+            base.format = Some(self.fmt.resolve(f));
             self.warn(
                 "/styles/default/format",
                 "the default style gives every cell this number format, texts and dates too",
@@ -2039,6 +2063,8 @@ impl Builder<'_> {
         self.pivot_slicers();
         self.pivot_timelines();
         self.fill_pivots();
+        self.settle_percents();
+        self.empty_reads();
         self.all_comments();
         // In a workbook that is there already the sheets are not known whole.
         let alone = !self.joins;
@@ -3809,6 +3835,9 @@ impl Builder<'_> {
             self.warn("", "the calculation was stopped at its limit; the formulas left are calculated by Excel when the file is opened", None);
         }
 
+        // From here on looks are read: filters go by what cells show.
+        self.settle_percents();
+
         // Pivot tables sum up the results, and formulas may read or ask
         // them.
         self.settle_pivots();
@@ -3936,6 +3965,8 @@ impl Builder<'_> {
                 pf.spill = spill;
             }
         }
+        // Filters, pivot tables and the cells that results fill count too.
+        self.settle_percents();
         if left_out > 0 {
             self.warn(
                 "",

@@ -14,7 +14,7 @@ use crate::color::Color;
 use crate::numfmt::{as_stored, is_date_format, is_time_format};
 use crate::style::{
     Border, BorderStyle, Borders, Fill, HAlign, Pattern, Rotation, Script, StyleProps, Underline,
-    VAlign,
+    VAlign, is_percent, percent_code,
 };
 use crate::xml::{Attrs, Reader, Token, attr, escape_attr, local};
 
@@ -64,6 +64,8 @@ struct Read {
     bytes: usize,
     /// The bytes read to make looks of others.
     work: usize,
+    /// The number of the format `percent`, if a change asked for it.
+    percent: Option<u32>,
 }
 
 /// The looks of a workbook with those added.
@@ -268,6 +270,7 @@ fn read(book: &mut Book<'_>) -> Result<Option<Read>, String> {
         inside,
         bytes: 0,
         work: 0,
+        percent: None,
     }))
 }
 
@@ -641,9 +644,29 @@ impl Read {
                 return Ok(i);
             }
         }
-        if let Some((i, _)) = self.codes.iter().find(|c| *c.1 == code) {
+        if let Some((i, _)) = self
+            .codes
+            .iter()
+            .find(|c| *c.1 == code && Some(*c.0) != self.percent)
+        {
             return Ok(*i);
         }
+        self.add_format(code)
+    }
+
+    /// The format of looks that show `percent` until it is settled how many
+    /// decimals their values need. It has a number of its own, by which they
+    /// are known.
+    fn percent(&mut self) -> Result<u32, String> {
+        if let Some(id) = self.percent {
+            return Ok(id);
+        }
+        let id = self.add_format(percent_code(0).into())?;
+        self.percent = Some(id);
+        Ok(id)
+    }
+
+    fn add_format(&mut self, code: String) -> Result<u32, String> {
         let id = self.codes.keys().copied().max().unwrap_or(0).max(163);
         let id = id
             .checked_add(1)
@@ -788,7 +811,10 @@ impl Read {
             set(&mut attrs, "borderId", "applyBorder", id);
         }
         if let Some(code) = &s.format {
-            let id = self.format(code)?;
+            let id = match is_percent(code) {
+                true => self.percent()?,
+                false => self.format(code)?,
+            };
             set(&mut attrs, "numFmtId", "applyNumberFormat", id);
         }
         let inside = children(&base);
@@ -847,6 +873,34 @@ impl StyleBook {
             self.read = Some(read(book)?);
         }
         Ok(self.read.as_mut().and_then(Option::as_mut))
+    }
+
+    fn there(&self) -> Option<&Read> {
+        self.read.as_ref().and_then(Option::as_ref)
+    }
+
+    /// Whether a change asked for the format `percent`.
+    pub(crate) fn has_percent(&self) -> bool {
+        self.there().is_some_and(|s| s.percent.is_some())
+    }
+
+    /// Whether a look has it.
+    pub(crate) fn is_percent(&self, look: u32) -> bool {
+        self.there()
+            .is_some_and(|s| s.percent.is_some() && s.number(look, "numFmtId") == s.percent)
+    }
+
+    /// Whether a look leaves a cell open where the sheet is protected.
+    pub(crate) fn is_unlocked(&mut self, book: &mut Book<'_>, look: Option<u32>) -> bool {
+        let Ok(Some(s)) = self.open(book) else {
+            return false;
+        };
+        let parts = s.entry(LOOKS, look.unwrap_or(0)).map(children);
+        parts.is_some_and(|parts| {
+            let of = parts.iter().find(|c| c.0 == "protection");
+            let said = of.map(|c| attributes(&c.1)).unwrap_or_default();
+            (said.iter()).any(|a| a.0 == "locked" && matches!(a.1.trim(), "0" | "false"))
+        })
     }
 
     /// What a look shows numbers as.

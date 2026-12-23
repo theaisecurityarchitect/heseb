@@ -620,7 +620,7 @@ object! {
         pub rotate: Option<Rotation>,
         /// How far the text is moved in from the edge, in steps of about three spaces, from 0 to 250.
         pub indent: Option<u8>,
-        /// The number format: a name such as "integer", "number", "currency", "accounting", "percent", "date", "time", "datetime", "duration", "scientific", "fraction", "text", or a format code such as "#,##0.00" or "yyyy-mm-dd".
+        /// The number format: a name such as "integer", "number", "currency", "accounting", "percent" (with the decimals the values need), "date", "time", "datetime", "duration", "scientific", "fraction", "text", or a format code such as "#,##0.00" or "yyyy-mm-dd".
         pub format: Option<String>,
         /// Whether the cell is locked when the sheet is protected. Cells are locked by default.
         pub locked: Option<bool>,
@@ -845,6 +845,34 @@ impl FormatContext {
             _ => format.to_owned(),
         }
     }
+}
+
+/// Whether a format is the name `percent`, whose decimals follow the values.
+pub(crate) fn is_percent(format: &str) -> bool {
+    format.trim().eq_ignore_ascii_case("percent")
+}
+
+/// How many decimals `percent` shows for a value: as many as it was given,
+/// up to four, and few for what was calculated and does not come out even.
+pub(crate) fn percent_places(v: f64, calculated: bool) -> usize {
+    let most = if calculated { 2 } else { 4 };
+    let mut hundredths = v.abs() * 100.0;
+    // Beyond this there is nothing behind the point that was meant.
+    if !hundredths.is_finite() || hundredths >= 1e9 {
+        return 0;
+    }
+    for places in 0..=most {
+        if (hundredths - hundredths.round()).abs() < 1e-6 {
+            return places;
+        }
+        hundredths *= 10.0;
+    }
+    if calculated && v.abs() >= 0.01 { 1 } else { 2 }
+}
+
+/// The code of `percent` with some decimals.
+pub(crate) fn percent_code(places: usize) -> &'static str {
+    ["0%", "0.0%", "0.00%", "0.000%", "0.0000%"][places.min(4)]
 }
 
 /// Named styles: each an object of properties that may extend others.

@@ -923,6 +923,59 @@ impl Engine {
         matches!(self.formulas[f as usize].outcome, Outcome::Value(_))
     }
 
+    /// Whether every cell of an area is empty after the calculation, and no
+    /// formula or pivot table may fill one. Also gives how many places were
+    /// looked at.
+    pub fn is_empty(&self, a: AreaRef) -> (bool, u64) {
+        let Some(s) = self.sheets.get(a.sheet as usize) else {
+            return (false, 1);
+        };
+        let mut work = 1;
+        for (_, rows) in s.cols.range(a.range.c1..=a.range.c2) {
+            work += 1;
+            for (_, slot) in rows.range(a.range.r1..=a.range.r2) {
+                work += 1;
+                if slot.formula.is_some()
+                    || slot.spill_of.is_some()
+                    || !matches!(slot.value, Value::Empty)
+                {
+                    return (false, work);
+                }
+            }
+        }
+        let mut pivots = self.pivots.iter().flatten();
+        if pivots.any(|p| p.room.sheet == a.sheet && p.room.range.overlaps(&a.range)) {
+            return (false, work);
+        }
+        let (by, more) = s.first_unsized(&a.range);
+        (by.is_none(), work + more)
+    }
+
+    /// The cell with a number closest to an empty area: up to three columns
+    /// beside it, or three rows above or below it.
+    /// `but` is a cell that is left out.
+    pub fn close_to(&self, a: AreaRef, but: Option<(u32, CellRef)>) -> Option<(CellRef, &Value)> {
+        let s = self.sheets.get(a.sheet as usize)?;
+        let r = a.range;
+        let of = |row: Option<u32>, col: Option<u32>| {
+            let (row, col) = (row?, col?);
+            let at = CellRef::new(row, col);
+            let slot = s.slot(row, col).filter(|_| but != Some((a.sheet, at)))?;
+            // A formula that gives 0 mostly reads the same empty cells.
+            let says = match slot.value {
+                Value::Num(n) => n != 0.0 || slot.formula.is_none(),
+                _ => false,
+            };
+            says.then_some((at, &slot.value))
+        };
+        (1..=3).find_map(|n| {
+            of(Some(r.r1), r.c1.checked_sub(n))
+                .or_else(|| of(Some(r.r1), r.c2.checked_add(n)))
+                .or_else(|| of(r.r1.checked_sub(n), Some(r.c1)))
+                .or_else(|| of(r.r2.checked_add(n), Some(r.c1)))
+        })
+    }
+
     /// The formulas whose results are not known and may fill a cell of a
     /// range.
     pub fn may_be_filled_by(&self, sheet: u32, range: &Range) -> Vec<u32> {
